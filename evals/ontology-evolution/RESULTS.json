@@ -1,0 +1,273 @@
+{
+  "status": "completed_bounded_qualification",
+  "date": "2026-12-03",
+  "scope": "bounded fictional ontology qualification; not public benchmark",
+  "fixture_version": "oe-synthetic-001",
+  "native_models_overridden": false,
+  "draft_cycles": {
+    "runtime": "0.9.0.dev1",
+    "codex": {
+      "people": {
+        "runs": 5,
+        "passes": 5
+      },
+      "equipment": {
+        "runs": 5,
+        "passes": 5
+      }
+    },
+    "claude": {
+      "people": {
+        "runs": 5,
+        "passes": 5
+      },
+      "equipment": {
+        "runs": 5,
+        "passes": 5
+      }
+    },
+    "schema_fit_before": 1,
+    "schema_fit_after": 3,
+    "claims_per_run": 3,
+    "promotion_review": "scripted independent fictional projection oracle"
+  },
+  "source_extraction": {
+    "dev1": {
+      "codex": {
+        "runs": 1,
+        "passes": 0
+      },
+      "claude": {
+        "runs": 1,
+        "passes": 0
+      }
+    },
+    "dev2": {
+      "codex": {
+        "runs": 5,
+        "passes": 5
+      },
+      "claude": {
+        "runs": 5,
+        "passes": 5
+      }
+    },
+    "claims_per_successful_run": 4,
+    "schema_promoted": false
+  },
+  "readers": {
+    "claude": {
+      "groups": {
+        "claude/people-employment/baseline": {
+          "runs": 5,
+          "completed": 5,
+          "incomplete": 0,
+          "passes": 5,
+          "integrity_pass": true,
+          "qualified": true
+        },
+        "claude/people-employment/candidate": {
+          "runs": 5,
+          "completed": 5,
+          "incomplete": 0,
+          "passes": 5,
+          "integrity_pass": true,
+          "qualified": true
+        },
+        "claude/equipment-inspections/baseline": {
+          "runs": 5,
+          "completed": 5,
+          "incomplete": 0,
+          "passes": 5,
+          "integrity_pass": true,
+          "qualified": true
+        },
+        "claude/equipment-inspections/candidate": {
+          "runs": 5,
+          "completed": 5,
+          "incomplete": 0,
+          "passes": 5,
+          "integrity_pass": true,
+          "qualified": true
+        }
+      },
+      "runtime_unchanged": true,
+      "semantic_review_required": true,
+      "scope": "fresh reader comparison; worker and promotion qualification recorded separately"
+    },
+    "codex": {
+      "groups": {
+        "codex/equipment-inspections/baseline": {
+          "runs": 5,
+          "completed": 5,
+          "incomplete": 0,
+          "passes": 5,
+          "integrity_pass": true,
+          "qualified": true
+        },
+        "codex/equipment-inspections/candidate": {
+          "runs": 5,
+          "completed": 5,
+          "incomplete": 0,
+          "passes": 5,
+          "integrity_pass": true,
+          "qualified": true
+        },
+        "codex/people-employment/baseline": {
+          "runs": 5,
+          "completed": 5,
+          "incomplete": 0,
+          "passes": 5,
+          "integrity_pass": true,
+          "qualified": true
+        },
+        "codex/people-employment/candidate": {
+          "runs": 5,
+          "completed": 5,
+          "incomplete": 0,
+          "passes": 5,
+          "integrity_pass": true,
+          "qualified": true
+        }
+      },
+      "scope": "Parser-only regrade; original reports and native traces preserved",
+      "runtime_unchanged": true
+    },
+    "totals": {
+      "sessions": 40,
+      "qualified_sessions": 40,
+      "question_answers": 160,
+      "correct_answers": 160,
+      "source_citation_review_passes": 40,
+      "failed_mcp_calls": 0,
+      "workspace_mutations": 0,
+      "five_run_groups_qualified": 8
+    }
+  },
+  "utility": "All baseline/candidate groups tie in answer accuracy; schema-fit gain does not establish answer improvement; overhead varies by client and case",
+  "raw_traces_committed": false,
+  "semantic_truth_verified": false,
+  "public_benchmark_executed": false,
+  "artifacts": {
+    "draft_reader": {
+      "version": "0.9.0.dev1",
+      "source_revision": "560b8ec20970ebb20b1ae23d86f37f4f23d1417e",
+      "wheel_sha256": "e908a351687a0447bf547d0f98ce0ab417394b47551959f750ef10b319cd6dfd"
+    },
+    "corrected_extraction": {
+      "version": "0.9.0.dev2",
+      "source_revision": "c76d8cdf4c785eb0ed976f56c84007b3e3957509",
+      "wheel_sha256": "b6dade39892f9a189207d95442a74be67332639fa0e6f0a908693d387b827b4b"
+    }
+  },
+  "reader_regrade": {
+    "reason": "Exact skip_host_skill_discovery informational warning was originally treated as unexpected tool access",
+    "original_codex_incomplete_classifications": 20,
+    "original_answer_checks_passed": 20,
+    "native_sessions_repeated": 0,
+    "original_reports_and_traces_preserved": true,
+    "answer_oracle_scores_changed": false,
+    "parser_sha256": "06952b8666a30efdeb62c4bc16000a02049b6149cb81d38b66b66d8fa1be38fb"
+  },
+  "reader_metrics": [
+    {
+      "client": "codex",
+      "case": "people-employment",
+      "arm": "baseline",
+      "n": 5,
+      "median_seconds": 27.966,
+      "median_total_input_tokens": 87771,
+      "median_uncached_input_tokens": 20059,
+      "median_tool_calls": 6
+    },
+    {
+      "client": "codex",
+      "case": "people-employment",
+      "arm": "candidate",
+      "n": 5,
+      "median_seconds": 35.768,
+      "median_total_input_tokens": 92109,
+      "median_uncached_input_tokens": 18931,
+      "median_tool_calls": 6
+    },
+    {
+      "client": "codex",
+      "case": "equipment-inspections",
+      "arm": "baseline",
+      "n": 5,
+      "median_seconds": 34.422,
+      "median_total_input_tokens": 109039,
+      "median_uncached_input_tokens": 22264,
+      "median_tool_calls": 8
+    },
+    {
+      "client": "codex",
+      "case": "equipment-inspections",
+      "arm": "candidate",
+      "n": 5,
+      "median_seconds": 32.633,
+      "median_total_input_tokens": 96465,
+      "median_uncached_input_tokens": 15441,
+      "median_tool_calls": 6
+    },
+    {
+      "client": "claude",
+      "case": "people-employment",
+      "arm": "baseline",
+      "n": 5,
+      "median_seconds": 14.292,
+      "median_total_input_tokens": 17358,
+      "median_uncached_input_tokens": 5441,
+      "median_tool_calls": 4
+    },
+    {
+      "client": "claude",
+      "case": "people-employment",
+      "arm": "candidate",
+      "n": 5,
+      "median_seconds": 15.209,
+      "median_total_input_tokens": 22556,
+      "median_uncached_input_tokens": 8913,
+      "median_tool_calls": 5
+    },
+    {
+      "client": "claude",
+      "case": "equipment-inspections",
+      "arm": "baseline",
+      "n": 5,
+      "median_seconds": 13.999,
+      "median_total_input_tokens": 17356,
+      "median_uncached_input_tokens": 5476,
+      "median_tool_calls": 4
+    },
+    {
+      "client": "claude",
+      "case": "equipment-inspections",
+      "arm": "candidate",
+      "n": 5,
+      "median_seconds": 17.732,
+      "median_total_input_tokens": 39679,
+      "median_uncached_input_tokens": 12887,
+      "median_tool_calls": 6
+    }
+  ],
+  "measurement_limits": [
+    "Small fictional fixtures; not real-world safety or broad utility evidence",
+    "Baseline-first order; no randomized timing control",
+    "Client-reported costs are not actual subscription/API bills",
+    "Existing named domains; arbitrary domain discovery not qualified",
+    "Scripted fixture approval is not human production review"
+  ],
+  "deterministic_checks": {
+    "core_ci": 255,
+    "qualification_ci": 16,
+    "engine": 19,
+    "installed_http": 11,
+    "installed_package_smoke": 4,
+    "prepared_install_smoke": 4,
+    "prepared_standalone_suite": 166,
+    "old_release_adapter_passed": 10,
+    "old_release_new_feature_skipped": 1,
+    "counts_overlap_do_not_sum": true
+  }
+}

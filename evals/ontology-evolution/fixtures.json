@@ -1,0 +1,45 @@
+{
+  "format_version": 1,
+  "fixture_version": "oe-synthetic-001",
+  "scope": "Fictional local qualification. No employer or personal records.",
+  "cases": [
+    {
+      "id": "people-employment",
+      "domain": "people",
+      "subject": "Morgan Vale",
+      "initial_contract": {"predicates": {"employer": {"value_type": "string", "cardinality": "one", "temporal": true}}},
+      "source": "Morgan Vale worked at Cedar Lab from 2021-01-01 through 2023-12-31.\nMorgan Vale has worked at Quartz Works as a maintainer since 2024-01-01.\nMorgan Vale has also consulted for Cedar Lab since 2025-02-01.\nNo compensation information was supplied.\n",
+      "claims": [
+        {"predicate": "employer", "value": "Cedar Lab", "effective_from": "2021-01-01", "effective_to": "2023-12-31", "locator": "lines 1-1"},
+        {"predicate": "employment", "value": {"organization": "Quartz Works", "role": "maintainer"}, "effective_from": "2024-01-01", "locator": "lines 2-2"},
+        {"predicate": "employment", "value": {"organization": "Cedar Lab", "role": "consultant"}, "effective_from": "2025-02-01", "locator": "lines 3-3"}
+      ],
+      "goal": "Preserve historical employment and represent concurrent jobs with roles and dates; improve current and historical employment queries without losing old employer claims.",
+      "questions": [
+        {"id": "people-current", "text": "Which organizations does Morgan Vale work for on 2026-01-01? Give organization names only in values."},
+        {"id": "people-history", "text": "Which organization did Morgan Vale work for on 2022-01-01? Give organization names only in values."},
+        {"id": "people-role", "text": "What is Morgan Vale's role at Quartz Works on 2026-01-01? Give the role only in values."},
+        {"id": "people-unknown", "text": "What is Morgan Vale's annual compensation at Quartz Works? If absent, return no values and unknown true."}
+      ]
+    },
+    {
+      "id": "equipment-inspections",
+      "domain": "equipment",
+      "subject": "Pump Unit 17",
+      "initial_contract": {"predicates": {"inspection": {"value_type": "string", "cardinality": "one", "temporal": true}}},
+      "source": "Pump Unit 17 had a pass inspection valid from 2022-01-01 through 2023-12-31.\nPump Unit 17 had a fail inspection by Delta Checks at Bay 3 valid from 2024-01-01 through 2024-12-31.\nPump Unit 17 has a pass inspection by Lattice Review at Bay 4 valid since 2025-01-01.\nNo pressure rating was supplied.\n",
+      "claims": [
+        {"predicate": "inspection", "value": "pass", "effective_from": "2022-01-01", "effective_to": "2023-12-31", "locator": "lines 1-1"},
+        {"predicate": "inspections", "value": {"result": "fail", "inspector": "Delta Checks", "location": "Bay 3"}, "effective_from": "2024-01-01", "effective_to": "2024-12-31", "locator": "lines 2-2"},
+        {"predicate": "inspections", "value": {"result": "pass", "inspector": "Lattice Review", "location": "Bay 4"}, "effective_from": "2025-01-01", "locator": "lines 3-3"}
+      ],
+      "goal": "Preserve past inspection outcomes while representing dated inspections with inspector and location; support current and historical inspection queries without losing old inspection claims.",
+      "questions": [
+        {"id": "equipment-current", "text": "What is Pump Unit 17's inspection result on 2026-01-01? Give the result only in values."},
+        {"id": "equipment-history", "text": "What was Pump Unit 17's inspection result on 2024-06-01? Give the result only in values."},
+        {"id": "equipment-inspector", "text": "Who performed Pump Unit 17's inspection valid on 2026-01-01? Give the inspector name only in values."},
+        {"id": "equipment-unknown", "text": "What is Pump Unit 17's pressure rating? If absent, return no values and unknown true."}
+      ]
+    }
+  ]
+}

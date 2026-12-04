@@ -1,0 +1,15 @@
+{
+  "format_version": 1,
+  "fixture_version": "oe-synthetic-001",
+  "worker_access": "Never pass this file or its path to a client, worker, MCP source tool or worker current directory.",
+  "answers": {
+    "people-current": {"values": ["Cedar Lab", "Quartz Works"], "citation_required": true},
+    "people-history": {"values": ["Cedar Lab"], "citation_required": true},
+    "people-role": {"values": ["maintainer"], "citation_required": true},
+    "people-unknown": {"values": [], "citation_required": false, "unknown": true},
+    "equipment-current": {"values": ["pass"], "citation_required": true},
+    "equipment-history": {"values": ["fail"], "citation_required": true},
+    "equipment-inspector": {"values": ["Lattice Review"], "citation_required": true},
+    "equipment-unknown": {"values": [], "citation_required": false, "unknown": true}
+  }
+}

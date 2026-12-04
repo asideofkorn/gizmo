@@ -1,0 +1,966 @@
+"""Local, workspace-scoped capability layer shared by CLI and MCP."""
+from datetime import date, datetime, timezone
+import hashlib
+import json
+from pathlib import Path
+import re
+from typing import Annotated, Any, get_args, Literal
+
+from pydantic import Field
+
+from core_version import VERSION
+import entity_domain
+import file_import
+import inventory_domain
+from guidance import planning_query, task_guidance
+import recipe_domain
+import task_domain
+from store import Store, Conflict
+
+
+InputType = Literal["external-article", "call-transcript", "observation", "feature-request",
+                    "support-ticket", "research", "recipe", "file"]
+InputCoverage = Literal["full", "excerpt", "summary", "user_description"]
+Sensitivity = Literal["normal", "sensitive"]
+
+# Domains with Core-owned meaning. Records in any other domain stay usable but are
+# labelled provisional until a reviewed domain contract exists (DR-017).
+KNOWN_DOMAINS = {"general", "inputs", "inventory", "recipes", "tasks"}
+SEARCH_LIMIT = 25
+PASSAGES_PER_SOURCE = 3
+# Question words that carry no topic. Coverage is judged on the remaining terms.
+GENERIC_TERMS = {"about", "agree", "agreed", "any", "anything", "decide", "decided", "decision", "discuss",
+                 "discussed", "know", "mention", "mentioned", "my", "our", "plan", "planned", "remember",
+                 "said", "say", "talk", "talked", "tell", "think", "thought", "was", "were", "with", "you"}
+_LOCAL_PATH = re.compile(r"(?:^|[\s:=])(?:~/|/(?:Users|home|tmp|var|private|Volumes)/|file:/)|^/")
+_ID_SHAPED = re.compile(r"\S*[0-9a-f]{12,}\S*")
+
+
+READS = ("discover", "get_context", "list_tasks", "find_tasks", "resolve_entity", "identity_questions")
+WRITES = ("capture_entity", "confirm_identity", "capture_file", "capture_task", "set_task_status", "update_task", "capture_input", "withdraw_input", "capture_observation",
+          "record_decision", "record_feedback", "correct_record", "withdraw_record", "propose_operation",
+          "report_outcome", "propose_improvement")
+CORRECTABLE = ("subject", "text", "sources", "status", "rationale", "alternatives", "proposed_by", "decided_by",
+               "verification")
+IDENTITY_NOTE = ("Some entities here may be the same as another handle (open_identity). If the answer depends on "
+                 "it and the user is here, ask them, then record the answer with confirm_identity. Otherwise "
+                 "answer from what is known and say which handle you used. Never treat them as one unless confirmed.")
+READ_MORE = "If the user asks for more, read the full input with get_context(query=source_id, domain=\"inputs\") and share it."
+
+
+def _required(value: str, field: str) -> None:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"Expected a nonempty {field}.")
+
+
+def _domain(value):
+    # Preserve custom domain identifiers exactly. Reserve both spellings for
+    # the recipe adapter so an alias cannot bypass pinned-revision validation.
+    if isinstance(value, str) and value.strip().casefold() in {"recipe", "recipes"}:
+        return "recipes"
+    return value
+
+
+def _terms(value: str) -> set[str]:
+    return set(re.findall(r"\w+", value.casefold())) - {
+        "a", "and", "did", "do", "for", "in", "is", "of", "on", "the", "this", "to", "we", "what"
+    }
+
+
+def _today():
+    return datetime.now(timezone.utc).date().isoformat()
+
+
+def _decision_rules(status, proposed_by, decided_by):
+    if status not in ("proposed", "stated", "confirmed"):
+        raise ValueError("Unknown decision status.")
+    for value, field in ((proposed_by, "proposed_by"), (decided_by, "decided_by")):
+        if value is not None:
+            _required(value, field)
+    if status == "proposed" and decided_by is not None:
+        raise ValueError("A proposed decision has no decided_by. Record who accepted it with status=stated.")
+    if status != "proposed" and decided_by is None:
+        raise ValueError("Supply decided_by for a stated or confirmed decision, or record it as proposed.")
+
+
+def _chain(events, record_id):
+    """Every version of a corrected record, oldest first."""
+    first = record_id
+    while events.get(first, {}).get("supersedes") in events:
+        first = events[first]["supersedes"]
+    versions = [first]
+    while events[versions[-1]].get("superseded_by") in events:
+        versions.append(events[versions[-1]]["superseded_by"])
+    return versions
+
+
+def _passages(content, terms, limit=PASSAGES_PER_SOURCE):
+    """Return the lines that contain query terms, with 1-based line numbers."""
+    found = []
+    for number, line in enumerate(content.splitlines(), 1):
+        if terms & _terms(line):
+            found.append({"line": number, "text": line.strip()[:240]})
+            if len(found) == limit:
+                break
+    return found
+
+
+def _put_input(state, operation_id, metadata, body, fields):
+    path, source_id = fields["path"], fields["source_id"]
+    if path in state.paths(path):
+        raise ValueError("A committed input already occupies this path.")
+    # The import date is recorded at publication so retries keep their fingerprint.
+    stored = {**metadata, "ingested": _today()}
+    # JSON strings/arrays are valid YAML and quote user-provided delimiters.
+    header = "\n".join(f"{key}: {json.dumps(value)}" for key, value in stored.items())
+    state.write_bytes(path, f"---\n{header}\n---\n".encode() + body)
+    row = {**fields, "ingested": stored["ingested"]}
+    state.setdefault("inputs", {})[source_id] = {**row, "operation_id": operation_id}
+    return row
+
+
+class Core:
+    def __init__(self, root: Path, *, writable: bool = False, can_execute: bool = False,
+                 file_roots: list[Path] | None = None):
+        """file_roots: folders whose files capture_file may read by path. Only a local connection sets
+        them; without them a file must be sent as content."""
+        if can_execute and not writable:
+            raise ValueError("Executing operations requires a writable profile.")
+        self.store = Store(root)
+        self.writable = writable
+        self.can_execute = can_execute
+        self.file_roots = [Path(r).expanduser().resolve() for r in (file_roots or [])]
+
+    def _capabilities(self):
+        import evolution
+        return [*READS, *evolution.READ_TOOLS, *(WRITES if self.writable else ()),
+                *(("execute_operation",) if self.can_execute else ())]
+
+    def _evolution(self):
+        # Separate publication ref: legacy writes do not alter versioned contracts or claims.
+        from evolution import Evolution
+        return Evolution(self.store.root, writable=self.writable, can_execute=self.can_execute)
+
+    def _has_evolution(self):
+        from evolution import EvolutionStore
+        return self.store._git("rev-parse", "--verify", "--quiet", EvolutionStore.ref,
+                               check=False).returncode == 0
+
+    def discover(self, task: str | None = None, domain: str | None = None) -> dict[str, Any]:
+        """List workspace capabilities and return optional task- and domain-specific guidance."""
+        revision, state = self.store.read()
+        evolution = (self._evolution().discover_evolution(domain=domain, include_details=False) if self._has_evolution() else
+                     {"revision": self.store._initial_revision(), "domains": [], "provisional_domains": []})
+        event_domains = {_domain(row["domain"]) for row in state.get("events", {}).values()}
+        registered = set(evolution.get("domains", []))
+        provisional = sorted((event_domains - KNOWN_DOMAINS - registered)
+                             | set(evolution.get("provisional_domains", [])))
+        domains = (event_domains & KNOWN_DOMAINS) | registered
+        domains.discard("recipes")
+        domains.add("tasks")
+        errors = {}
+        if state.get("inputs"):
+            domains.add("inputs")
+        operations = {}
+        if self._inventory_active(state):
+            domains.add("inventory")
+            if self.writable:
+                operations["inventory"] = inventory_domain.OPERATION_FORMS
+        try:
+            if recipe_domain.is_active(state):
+                domains.add("recipes")
+        except ValueError as exc:
+            errors["recipes"] = str(exc)
+        if self.writable:
+            operations["recipes"] = recipe_domain.OPERATION_FORMS
+        guidance = task_guidance(task, _domain(domain), domains | set(provisional),
+                                 self._capabilities(), operations)
+        # Full operation forms (notes and examples) only for the domain this request concerns; otherwise
+        # names with required and optional fields, to keep every discover call small.
+        wanted = {_domain(domain)} if domain else set()
+        if isinstance(guidance, dict):
+            wanted |= set(guidance.get("domains") or [])
+        compact = {d: {a: (form if d in wanted else {"required": form["required"], "optional": form["optional"]})
+                       for a, form in forms.items()} for d, forms in operations.items()}
+        result = {"revision": revision, "contract_version": 1, "core_version": VERSION,
+                  "capabilities": self._capabilities(),
+                  "domains": sorted(domains), "provisional_domains": provisional,
+                  "domain_errors": errors, "registered_operations": compact,
+                  "recipe_reference_format": "recipe_id@revision_id",
+                  "guidance": guidance}
+        if registered or evolution.get("provisional_domains"):
+            result["evolution"] = {"revision": evolution["revision"],
+                "domains": sorted(registered), "discovery_tool": "discover_evolution",
+                "read_tool": "query_domain", "revision_scope": "separate from Core"}
+        if domain in registered:
+            result["guidance"] = {"version": 1, "status": "matched", "domains": [domain],
+                "references": [], "steps": [
+                    "List domains with discover_evolution(include_details=False); request domain-scoped details only when needed for the active versioned domain contract.",
+                    "Use query_domain for contract-governed claims; legacy notes remain separate evidence.",
+                    "Evolution writes use discover_evolution's revision, not Core's revision."],
+                "suggested_tools": ["discover_evolution", "query_domain"]}
+        if operations:
+            result["operation_detail"] = 'discover(domain="<domain>")'
+        requested = _domain(domain) if domain else None
+        if requested and requested not in KNOWN_DOMAINS | registered | set(provisional) | {"all"}:
+            result["unsupported_domain"] = {
+                "requested": requested, "supported": sorted(domains), "provisional": provisional,
+                "message": (f"There is no {requested} domain yet, but saved notes and captures can still mention "
+                            f"{requested}. Search them with get_context(query=<the people, things or terms asked "
+                            f"about>) before answering. Only if that finds nothing, tell the user nothing is saved "
+                            f"about it, and do not present other domains' records as {requested} data."),
+                "how_to_save": (f"To keep {requested} material, save it verbatim with capture_input, or record "
+                                f"a fact with capture_observation(domain=\"{requested}\"), which starts a "
+                                f"provisional {requested} domain."),
+            }
+            guidance = result["guidance"]
+            if isinstance(guidance, dict):
+                guidance["status"] = "unsupported"
+                steps = guidance.get("steps")
+                if isinstance(steps, list):
+                    steps.insert(0, result["unsupported_domain"]["message"])
+        return result
+
+    @staticmethod
+    def _inventory_active(state):
+        return ("personal/inventory/items.json" in state.paths("personal/inventory")
+                and "AGENTS.md" in state.paths("AGENTS.md")
+                and b"personal/inventory/AGENTS.md" in state.read_bytes("AGENTS.md"))
+
+    def get_context(self, query: str, domain: str = "all") -> dict[str, Any]:
+        """Find candidate records and linked observations inside the configured workspace."""
+        _required(query, "query")
+        domain = _domain(domain)
+        revision, state = self.store.read()
+        # Exact contract queries use query_domain. This bridge lets ordinary discovery/search
+        # find those records without treating legacy notes as validated contract instances.
+        evolution = self._evolution() if self._has_evolution() else None
+        registry = evolution.discover_evolution(include_details=False) if evolution else {"domains": [], "provisional_domains": []}
+        evolution_query = (query.strip() if _ID_SHAPED.fullmatch(query.strip()) else
+                           " ".join(sorted(_terms(query) - GENERIC_TERMS)) or query)
+        for attempt in range(2):
+            evolved_matches = []
+            evolution_domains = set(registry.get("domains", [])) | set(registry.get("provisional_domains", []))
+            for candidate in sorted(evolution_domains if domain == "all" else {domain} & evolution_domains):
+                view = evolution.query_domain(candidate, query=evolution_query)
+                if view["revision"] != registry["revision"]:
+                    break
+                evolved_matches.extend({**row, "kind": "evolution_claim", "domain_status": "registered"}
+                                       for row in view.get("matches", []))
+                evolved_matches.extend({**row, "kind": "evolution_claim", "domain_status": "provisional"}
+                                       for row in view.get("provisional", []))
+            else:
+                break
+            if attempt:
+                raise Conflict("Evolution revision changed during search; retry the read.")
+            registry = evolution.discover_evolution(include_details=False)
+        matches = []
+        errors = {}
+        truncated = len(evolved_matches) > SEARCH_LIMIT
+        evolved_matches = evolved_matches[:SEARCH_LIMIT]
+        if _ID_SHAPED.fullmatch(query.strip()) and not self._known_id(state, revision, query.strip()) and not evolved_matches:
+            # An exact identifier that this workspace never issued is a miss, not a fuzzy search.
+            return {"revision": revision, "status": "no_match", "matches": [], "domain_errors": errors,
+                    "capabilities": self._capabilities()}
+        if domain in ("all", "inventory") and self._inventory_active(state):
+            matches.extend(inventory_domain.search(state, revision, query))
+        if domain in ("all", "recipes"):
+            try:
+                matches.extend(recipe_domain.search(state, revision, query))
+            except ValueError as exc:
+                if domain == "recipes":
+                    raise
+                errors["recipes"] = str(exc)
+        if domain in ("all", "entities"):
+            matches.extend(entity_domain.search(state, revision, query))
+        if domain in ("all", "inputs"):
+            found, inputs_truncated = self._raw_inputs(state, query, with_truncation=True)
+            truncated = truncated or inputs_truncated
+            matches.extend(found)
+        if domain in ("all", "tasks"):
+            try:
+                task_result = (task_domain.select(state, revision, status="open") if planning_query(query)
+                               else task_domain.select(state, revision, query))
+                for task in task_result["matches"]:
+                    if query == task["task_id"]:
+                        task = {**task, "evidence": task_domain.evidence(state, task)}
+                    matches.append(task)
+            except ValueError as exc:
+                if domain == "tasks":
+                    raise
+                errors["tasks"] = str(exc)
+        record = state.get("events", {}).get(query.strip())
+        if record is not None and domain in ("all", _domain(record["domain"])):
+            # An exact record ID opens that record (and only it), including an earlier corrected version.
+            if _domain(record["domain"]) != record["domain"]:
+                record = {**record, "reference_status": "legacy_unvalidated"}
+            return {"revision": revision, "status": "candidates", "matches": [record], "domain_errors": errors,
+                    "capabilities": self._capabilities()}
+        tomb = state.get("withdrawn_records", {}).get(query.strip())
+        if tomb:
+            matches.append({k: v for k, v in tomb.items() if k not in ("operations",)})
+        linked = {(row["domain"], row["source_id"]) for row in matches}
+        query_terms = _terms(query)
+        topic = query_terms - GENERIC_TERMS or query_terms
+        domain_matches = [row for row in matches if "matched_terms" not in row]
+        scored = []
+        for row in state.get("events", {}).values():
+            row_domain = _domain(row["domain"])
+            if domain != "all" and row_domain != domain:
+                continue
+            if row.get("superseded_by") and row["source_id"] != query:
+                continue  # readers see the latest version; an exact ID still opens an earlier one
+            words = _terms(" ".join([row["subject"], row["text"], *row["sources"]]))
+            score = len(words & topic)
+            if score or (row_domain, row["subject"]) in linked or row["source_id"] == query:
+                row = {**row, "matched_terms": sorted(words & topic), "missing_terms": sorted(topic - words)}
+                if row_domain != row["domain"]:
+                    row["reference_status"] = "legacy_unvalidated"
+                scored.append((score, row))
+        matches.extend(row for _, row in sorted(scored, key=lambda pair: -pair[0]))
+        matches.extend(evolved_matches)
+        status = "no_match"
+        if domain_matches or any(not row.get("missing_terms") for row in matches):
+            status = "candidates"
+        elif matches:
+            # Every candidate lacks at least one topic term: report it, do not substitute it.
+            status = "partial"
+        result = {"revision": revision, "status": status, "matches": matches, "domain_errors": errors,
+                  "capabilities": self._capabilities()}
+        if evolved_matches:
+            result["evolution_revision"] = registry["revision"]
+        if truncated:
+            result["truncated"] = True
+        if any(row.get("open_identity") for row in matches):
+            result["identity_note"] = IDENTITY_NOTE
+        return result
+
+    def _known_id(self, state, revision, query):
+        if query in state.get("inputs", {}) or query in state.get("withdrawn_inputs", {}):
+            return True
+        if query in state.get("events", {}) or query in state.get("proposals", {}):
+            return True
+        if query in state.get("withdrawn_records", {}) or query in state.get("entities", {}):
+            return True
+        try:
+            return query in task_domain.rows(state, revision) or any(
+                row["source_id"] == query for row in task_domain.rows(state, revision).values())
+        except ValueError:
+            return False
+
+    def list_tasks(self, status: Literal["open", "completed"] = "open") -> dict[str, Any]:
+        """List tasks in the selected workspace, open by default."""
+        revision, state = self.store.read()
+        return task_domain.select(state, revision, status=status)
+
+    def find_tasks(self, query: str, status: Literal["open", "completed"] | None = None) -> dict[str, Any]:
+        """Find task candidates by terms, exact task ID, or source ID."""
+        _required(query, "query")
+        revision, state = self.store.read()
+        return task_domain.select(state, revision, query, status)
+
+    def capture_task(self, operation_id: str, source_id: str, source_revision: str, title: str,
+                     expected_revision: str, context: str | None = None,
+                     priority: Literal["low", "normal", "high"] | None = None,
+                     due_date: str | None = None, locator: str | None = None,
+                     priority_evidence: str | None = None,
+                     due_evidence: str | None = None) -> dict[str, Any]:
+        """Record a commitment from a pinned source. Use locator (a timestamp or line) for each of
+        several commitments in one input. Priority and due date require the source's exact words."""
+        payload = {"tool": "capture_task", "source_id": source_id, "source_revision": source_revision,
+                   "title": title, "context": context, "priority": priority, "due_date": due_date}
+        for key, value in (("locator", locator), ("priority_evidence", priority_evidence),
+                           ("due_evidence", due_evidence)):
+            if value is not None:
+                payload[key] = value
+        return self._write(operation_id, payload, expected_revision, lambda state, rev:
+                           task_domain.capture(self, state, rev, operation_id, source_id, source_revision,
+                                               title, context, priority, due_date, locator,
+                                               priority_evidence, due_evidence))
+
+    def set_task_status(self, operation_id: str, task_id: str, status: Literal["open", "completed"],
+                        expected_revision: str) -> dict[str, Any]:
+        """Complete or reopen an exact task after checking its context and current status."""
+        payload = {"tool": "set_task_status", "task_id": task_id, "status": status}
+        return self._write(operation_id, payload, expected_revision, lambda state, rev:
+                           task_domain.transition(state, rev, operation_id, task_id, status))
+
+    def update_task(self, operation_id: str, task_id: str, reason: str, expected_revision: str,
+                    title: str | None = None, context: str | None = None,
+                    priority: Literal["low", "normal", "high"] | None = None, priority_evidence: str | None = None,
+                    due_date: str | None = None, due_evidence: str | None = None,
+                    clear: list[Literal["priority", "due_date", "context"]] | None = None) -> dict[str, Any]:
+        """Correct a task's title, context, priority or due date, with a reason kept in its history.
+        Use clear to return priority, due_date or context to unknown."""
+        changes = {k: v for k, v in (("title", title), ("context", context), ("priority", priority),
+                                     ("priority_evidence", priority_evidence), ("due_date", due_date),
+                                     ("due_evidence", due_evidence)) if v is not None}
+        payload = {"tool": "update_task", "task_id": task_id, "reason": reason, **changes, "clear": sorted(clear or [])}
+        return self._write(operation_id, payload, expected_revision, lambda state, rev:
+                           task_domain.update(self, state, rev, operation_id, task_id, reason, changes, clear or []))
+
+    def _write(self, op, payload, revision, apply):
+        if not self.writable:
+            raise PermissionError("This workspace connection is read-only.")
+        _required(op, "operation_id")
+        _required(revision, "expected_revision")
+        return self.store.transact(op, payload, revision, apply)
+
+    def capture_input(self, operation_id: str, title: str, input_type: InputType,
+                      content: str, coverage: InputCoverage, author: str, captured: str,
+                      tags: Annotated[list[str], Field(min_length=1)], expected_revision: str,
+                      source_url: str | None = None, sensitivity: Sensitivity = "normal",
+                      media_note: str | None = None) -> dict[str, Any]:
+        """Preserve the supplied raw text, its attribution, and the extent of capture.
+
+        Core stores text only. Transcribe screenshots, photos, audio and video faithfully into content,
+        and describe the supplied media that was not kept in media_note.
+
+        captured is the date the original material was created or recorded (for a call,
+        the call date), not the import date; Core records the import date as ingested.
+        """
+        if not self.writable:
+            raise PermissionError("This workspace connection is read-only.")
+        for value, field in ((operation_id, "operation ID"), (title, "title"), (content, "content"),
+                             (author, "author"), (captured, "capture date")):
+            _required(value, field)
+        if input_type not in get_args(InputType) or coverage not in get_args(InputCoverage):
+            raise ValueError("Unknown input type or capture coverage.")
+        if date.fromisoformat(captured).isoformat() != captured:
+            raise ValueError("Use a YYYY-MM-DD capture date.")
+        if not isinstance(tags, list) or not tags:
+            raise ValueError("Supply at least one tag.")
+        for tag in tags:
+            _required(tag, "tag")
+            if _LOCAL_PATH.search(tag):
+                raise ValueError("Tags must not contain a local path. Describe the source instead.")
+        if sensitivity not in get_args(Sensitivity):
+            raise ValueError("Expected normal or sensitive.")
+        metadata = {"title": title, "role": "raw-input", "type": input_type, "coverage": coverage,
+                    "author": author, "captured": captured, "tags": tags, "status": "captured"}
+        if sensitivity != "normal":
+            metadata["sensitivity"] = sensitivity
+        if source_url is not None:
+            _required(source_url, "source URL")
+            metadata["source-url"] = source_url
+        if media_note is not None:
+            _required(media_note, "media note")
+            metadata["media_note"] = media_note
+
+        # This digest identifies a single capture, including when multiple captures
+        # of the same URL or title contain different evidence.
+        source_id = "input-" + hashlib.sha256(operation_id.encode()).hexdigest()
+        path = f"inputs/{captured}-{source_id}.md"
+        body = content.encode("utf-8")
+        fields = {"source_id": source_id, "path": path, "domain": "inputs", **metadata,
+                  "content_sha256": hashlib.sha256(body).hexdigest()}
+        def apply(state, revision):
+            return _put_input(state, operation_id, metadata, body, fields)
+        return self._write(operation_id, {"tool": "capture_input", **fields}, expected_revision, apply)
+
+    def _read_local(self, path):
+        if not self.file_roots:
+            raise PermissionError("This connection can't read files from disk. Send the file's text as content.")
+        given = Path(path).expanduser()
+        if not given.is_absolute():
+            raise ValueError("Give the file's absolute path.")
+        try:
+            resolved = given.resolve(strict=True)
+        except OSError:
+            raise ValueError("There is no file at that path.") from None
+        root = next((r for r in self.file_roots if resolved.is_relative_to(r)), None)
+        if root is None or not resolved.is_file():
+            raise PermissionError("Core reads files only inside the user's own folders. Send the text as content.")
+        inside = resolved.relative_to(root).parts
+        if any(part.startswith(".") for part in inside) or inside[:1] == ("Library",):
+            raise PermissionError("Core doesn't read hidden folders or application data.")
+        if resolved.suffix.casefold() not in file_import.EXTENSIONS:
+            raise ValueError("Core reads text exports only: " + ", ".join(sorted(file_import.EXTENSIONS)) + ".")
+        if resolved.stat().st_size > file_import.MAX_FILE_BYTES:
+            raise ValueError("The file is larger than 20 MB. Split it and capture each part.")
+        try:
+            return resolved.read_text("utf-8-sig")
+        except UnicodeDecodeError:
+            raise ValueError("Core keeps UTF-8 text files only.") from None
+
+    def capture_file(self, operation_id: str, expected_revision: str, content: str | None = None,
+                     path: str | None = None, filename: str | None = None, title: str | None = None,
+                     author: str | None = None, captured: str | None = None, tags: list[str] | None = None,
+                     sensitivity: Sensitivity = "normal") -> dict[str, Any]:
+        """Keep a whole file verbatim and let Core decide what to do with it (DR-017 build step 2).
+
+        Send either content (the file's full text) or, on a local connection, path (an absolute path to a
+        text export such as .vcf, .csv, .ics, .json, .txt or .md). Core keeps only the file name, never the
+        path. Core recognises the format; for contacts (vCard) it creates one entity handle per card with
+        its emails and phones as identity keys, and flags likely duplicates in possible_same_as instead of
+        merging them. Other formats are kept and searchable.
+        """
+        if not self.writable:
+            raise PermissionError("This workspace connection is read-only.")
+        _required(operation_id, "operation ID")
+        if (content is None) == (path is None):
+            raise ValueError("Send either the file's content or its path, not both.")
+        if path is not None:
+            _required(path, "path")
+            content = self._read_local(path)
+            filename = Path(path).name
+        _required(content, "content")
+        if filename is not None:
+            filename = Path(filename.replace("\\", "/")).name
+            _required(filename, "file name")
+        captured = captured or _today()
+        if date.fromisoformat(captured).isoformat() != captured:
+            raise ValueError("Use a YYYY-MM-DD capture date.")
+        tags = list(tags or ["file"])
+        for tag in tags:
+            _required(tag, "tag")
+            if _LOCAL_PATH.search(tag):
+                raise ValueError("Tags must not contain a local path. Describe the source instead.")
+        if sensitivity not in get_args(Sensitivity):
+            raise ValueError("Expected normal or sensitive.")
+        fmt, items = file_import.detect(content, filename)
+        metadata = {"title": title or filename or f"{fmt} file", "role": "raw-input", "type": "file",
+                    "coverage": "full", "author": author or "not stated", "captured": captured, "tags": tags,
+                    "status": "captured", "format": fmt}
+        if filename:
+            metadata["filename"] = filename
+        if items is not None:
+            metadata["items"] = items
+        if sensitivity != "normal":
+            metadata["sensitivity"] = sensitivity
+        source_id = "input-" + hashlib.sha256(operation_id.encode()).hexdigest()
+        body = content.encode("utf-8")
+        fields = {"source_id": source_id, "path": f"inputs/{captured}-{source_id}.md", "domain": "inputs",
+                  **metadata, "content_sha256": hashlib.sha256(body).hexdigest()}
+        cards = file_import.vcards(content) if fmt == "vcard" else []
+
+        def apply(state, revision):
+            row = _put_input(state, operation_id, metadata, body, fields)
+            result = {k: v for k, v in row.items() if k != "path"}
+            if not cards:
+                result["next_step"] = (
+                    f"Core kept the file as {source_id} and searches it with get_context. It doesn't turn "
+                    f"{fmt} files into entity handles yet. If the user wants particular facts structured, save "
+                    f"them with capture_observation (and capture_entity), citing {source_id}.")
+                return result
+            created, flagged = entity_domain.create_many(state, operation_id, cards, source_id, revision)
+            state["inputs"][source_id]["extracted_entities"] = len(created)
+            examples = sorted(created, key=lambda r: not r["possible_same_as"])[:file_import.EXAMPLES]
+            result["extracted"] = {
+                "entities": len(created), "possible_duplicates": flagged,
+                "unread_cards": max((items or 0) - len(created), 0),
+                "examples": [{"entity_id": r["entity_id"], "label": r["label"], "kind": r["kind"],
+                              "possible_same_as": [p["entity_id"] for p in r["possible_same_as"]]}
+                             for r in examples]}
+            result["next_step"] = (
+                "Each card is now an entity handle; find one with resolve_entity or get_context. Likely "
+                "duplicates are flagged in possible_same_as and were not merged. Tell the user how many contacts "
+                "were saved and how many look like duplicates.")
+            return result
+        return self._write(operation_id, {"tool": "capture_file", **fields}, expected_revision, apply)
+
+    def _raw_inputs(self, state, query, with_truncation=False):
+        inputs = state.get("inputs", {})
+        withdrawn = state.get("withdrawn_inputs", {})
+        if query in withdrawn:
+            tomb = withdrawn[query]
+            found = [{"source_id": query, "domain": "inputs", "status": "withdrawn",
+                      "withdrawn_at": tomb.get("withdrawn_at")}]
+            return (found, False) if with_truncation else found
+        exact = query in inputs
+        query_terms = _terms(query)
+        topic = query_terms - GENERIC_TERMS or query_terms
+        rows = [inputs[query]] if exact else inputs.values()
+        ranked = []
+        for row in rows:
+            raw = state.read_bytes(row["path"])
+            _, delimiter, body = raw.partition(b"\n---\n")
+            if not delimiter or hashlib.sha256(body).hexdigest() != row["content_sha256"]:
+                raise ValueError("Raw input differs from captured evidence.")
+            content = body.decode("utf-8")
+            heading = _terms(" ".join([row["title"], row["author"], *row["tags"]]))
+            words = _terms(content)
+            # Generic question words never make a record a candidate on their own.
+            score = 2 * len(topic & heading) + len(topic & words)
+            if exact or score:
+                ranked.append((score, row, content, (heading | words)))
+        ranked.sort(key=lambda item: -item[0])
+        matches = []
+        for _, row, content, words in ranked[:SEARCH_LIMIT]:
+            receipt = self.store.receipt(row["operation_id"])
+            result = {**row, "revision": receipt["revision"]}
+            if exact:
+                result["content"] = content
+            else:
+                result["matched_terms"] = sorted(topic & words)
+                result["missing_terms"] = sorted(topic - words)
+                result["passages"] = _passages(content, query_terms)
+                if row.get("sensitivity", "normal") == "normal":
+                    result["excerpt"] = content[:400]
+                else:
+                    result["read_more"] = READ_MORE
+            matches.append(result)
+        truncated = len(ranked) > SEARCH_LIMIT
+        return (matches, truncated) if with_truncation else matches
+
+    def withdraw_input(self, operation_id: str, source_id: str, reason: str,
+                       expected_revision: str, include_dependents: bool = False) -> dict[str, Any]:
+        """Withdraw a captured input at the user's request. Removes its content from the workspace
+        tree and every Core read, keeps a content-free tombstone, and lists dependent tasks and
+        records without changing them. Erasing it from history is a separate operator purge."""
+        _required(source_id, "source ID")
+        _required(reason, "reason")
+
+        def apply(state, rev):
+            if source_id in state.get("withdrawn_inputs", {}):
+                raise ValueError("This input was already withdrawn.")
+            row = state.get("inputs", {}).get(source_id)
+            if row is None:
+                raise ValueError("Supply the source ID of an input in this workspace.")
+            tomb = {"source_id": source_id, "domain": "inputs", "status": "withdrawn", "path": row["path"],
+                    "content_sha256": row["content_sha256"], "operation_id": row["operation_id"],
+                    "withdrawn_by": operation_id, "withdrawn_at": _today(), "reason": reason}
+            tasks = sorted(t["task_id"] for t in task_domain.rows(state, rev).values() if t["source_id"] == source_id)
+            records = sorted(e["source_id"] for e in state.get("events", {}).values() if source_id in e["sources"])
+            entities = entity_domain.derived(state, source_id)
+            state.remove(row["path"])
+            del state["inputs"][source_id]
+            # Handles extracted from the file are its content, so they go with it, along with what was
+            # judged or decided about them. A handle merged with one of them stays, without its details.
+            identity = entity_domain.remove(state, entities)
+            if entities:
+                tomb["derived_entities"] = entities
+            if identity:
+                tomb["derived_identity"] = identity
+            state.setdefault("withdrawn_inputs", {})[source_id] = tomb
+            public = {k: v for k, v in tomb.items()
+                      if k not in ("path", "operation_id", "derived_entities", "derived_identity")}
+            state.receipt_edits[row["operation_id"]] = lambda record: {
+                **record, "result": public, "withdrawn_by": operation_id}
+            result = {**public, "dependents": {"tasks": tasks, "records": records, "entities": entities}}
+            if include_dependents:
+                for record in records:
+                    if record in state.get("events", {}):
+                        self._withdraw_record(state, rev, operation_id, record, reason)
+                for task in tasks:
+                    self._withdraw_record(state, rev, operation_id, task, reason)
+                result["withdrawn_dependents"] = {"tasks": tasks, "records": records}
+            return result
+
+        payload = {"tool": "withdraw_input", "source_id": source_id, "reason": reason}
+        if include_dependents:
+            payload["include_dependents"] = True
+        return self._write(operation_id, payload, expected_revision, apply)
+
+    def withdraw_record(self, operation_id: str, record_id: str, reason: str,
+                        expected_revision: str) -> dict[str, Any]:
+        """Withdraw a saved record (every corrected version) or a task at the user's request.
+        Keeps a content-free tombstone and lists records that cite it. History erasure is the operator purge."""
+        _required(record_id, "record ID")
+        _required(reason, "reason")
+        return self._write(operation_id, {"tool": "withdraw_record", "record_id": record_id, "reason": reason},
+                           expected_revision, lambda state, rev: self._withdraw_record(state, rev, operation_id,
+                                                                                         record_id, reason))
+
+    def _withdraw_record(self, state, rev, op, record_id, reason):
+        withdrawn = state.setdefault("withdrawn_records", {})
+        if record_id in withdrawn:
+            raise ValueError("This record was already withdrawn.")
+        events = state.get("events", {})
+        tasks = task_domain.rows(state, rev)
+        if record_id in events:
+            ids = _chain(events, record_id)
+            kind = "record"
+            operations = {i: [i] for i in ids}
+            cited = sorted(e["source_id"] for e in events.values()
+                           if e["source_id"] not in ids and set(e["sources"]) & set(ids))
+            domains = {i: events[i]["domain"] for i in ids}
+            for i in ids:
+                del events[i]
+        elif record_id in tasks:
+            ids = [record_id]
+            kind = "task"
+            operations = {record_id: [h["operation_id"] for h in tasks[record_id]["history"] if h.get("operation_id")]}
+            cited = []
+            domains = {record_id: "tasks"}
+            state.get("personal_tasks", {}).pop(record_id, None)
+        else:
+            raise ValueError("Supply the ID of a saved record or task in this workspace.")
+        for i in ids:
+            tomb = {"source_id": i, "domain": domains[i], "kind": kind, "status": "withdrawn", "withdrawn_by": op,
+                    "withdrawn_at": _today(), "reason": reason, "operations": operations[i]}
+            withdrawn[i] = tomb
+            public = {k: v for k, v in tomb.items() if k != "operations"}
+            for key in operations[i]:
+                state.receipt_edits[key] = lambda record, public=public: {
+                    **record, "result": public, "withdrawn_by": op}
+        return {"status": "withdrawn", "kind": kind, "withdrawn": ids, "dependents": {"records": cited}}
+
+    def _record(self, kind, op, domain, subject, text, sources, expected, **details):
+        if not self.writable:
+            raise PermissionError("This workspace connection is read-only.")
+        for field, value in (("domain", domain), ("subject", subject), ("text", text)):
+            _required(value, field)
+        domain = _domain(domain)
+        if domain == "all":
+            raise ValueError("'all' is reserved for cross-domain queries.")
+        if not isinstance(sources, list) or not sources:
+            raise ValueError("Include at least one source reference.")
+        for source in sources:
+            _required(source, "source reference")
+        details = {k: v for k, v in details.items() if v is not None or k not in ("entities", "relations")}
+        row = {"source_id": op, "kind": kind, "domain": domain, "subject": subject,
+               "text": text, "sources": sources, **details}
+        if domain not in KNOWN_DOMAINS:
+            row["domain_status"] = "provisional"
+
+        def apply(state, rev):
+            self._check_sources(state, rev, sources, domain)
+            entity_domain.validate_links(state, details.get("entities"), details.get("relations"))
+            if domain == "recipes":
+                references = [s[len(subject) + 1:] for s in sources if s.startswith(subject + "@")]
+                if len(references) != 1:
+                    raise ValueError("Use the bare recipe ID as subject and include exactly one recipe_id@revision_id in sources.")
+                recipe_domain.validate_ref(state, rev, subject, references[0])
+            event = {**row, "base_revision": rev}
+            state.setdefault("events", {})[op] = event
+            return event
+
+        return self._write(op, row, expected, apply)
+
+    def _check_sources(self, state, rev, sources, domain):
+        """Every source must resolve: a workspace ID, a recipe reference, a URL or external:<id>."""
+        ids = set(state.get("inputs", {})) | set(state.get("events", {}))
+        withdrawn = state.get("withdrawn_inputs", {})
+        try:
+            tasks = task_domain.rows(state, rev)
+            ids |= set(tasks) | {row["source_id"] for row in tasks.values()}
+        except ValueError:
+            pass
+        if self._inventory_active(state):
+            try:
+                tables = inventory_domain._snapshot(state)[0]
+                ids |= {r["id"] for name in ("items", "locations", "observations") for r in tables.get(name, [])}
+            except ValueError:
+                pass
+        for source in sources:
+            if source in withdrawn or source in state.get("withdrawn_records", {}):
+                raise ValueError(f"Source {source} was withdrawn; it cannot support a new record.")
+            if source in ids or re.match(r"https?://\S+$", source) or re.match(r"external:\S", source):
+                continue
+            if "@" in source and domain != "recipes":
+                recipe, _, revision_id = source.partition("@")
+                try:
+                    recipe_domain.validate_ref(state, rev, recipe, revision_id)
+                    continue
+                except ValueError:
+                    pass
+            if "@" in source and domain == "recipes":
+                continue  # validated against the subject below
+            raise ValueError(f"Unresolved source reference {source!r}. Cite a workspace ID (input, record, "
+                             "task, inventory or recipe reference), a URL, or mark an outside reference as "
+                             "external:<id>. To cite what the user said, save it with capture_input first.")
+
+    def capture_observation(self, operation_id: str, domain: str, subject: str, text: str,
+                            sources: list[str], expected_revision: str, entities: list[str] | None = None,
+                            relations: list[dict[str, str]] | None = None) -> dict[str, Any]:
+        """Capture one sourced observation; use this for a one-off cooking event. List the entity handles
+        it mentions in entities, and relationships between them in relations ({from, type, to})."""
+        return self._record("observation", operation_id, domain, subject, text, sources, expected_revision,
+                            entities=entities, relations=relations)
+
+    def resolve_entity(self, query: str, kind: str | None = None) -> dict[str, Any]:
+        """Find existing entity handles by name, alias or identity key. Returns every plausible candidate
+        with the reason it matched; never picks one."""
+        _required(query, "query")
+        revision, state = self.store.read()
+        return {"revision": revision, **entity_domain.resolve(state, query, kind)}
+
+    def identity_questions(self, status: Literal["open", "unsure", "proposed", "all"] = "proposed",
+                           entity_id: str | None = None, limit: int = 20) -> dict[str, Any]:
+        """Open questions about whether two entity handles are the same, with what each side holds.
+        proposed: a judge thinks they are the same and the user should confirm. unsure: a judge could not
+        tell. open: not judged yet. Use entity_id for the questions about one handle."""
+        revision, state = self.store.read()
+        limit = max(1, min(int(limit), 100))
+        return {"revision": revision, **entity_domain.questions(state, status, limit, entity_id)}
+
+    def confirm_identity(self, operation_id: str, answers: list[dict[str, str]], expected_revision: str,
+                         basis: str | None = None) -> dict[str, Any]:
+        """Record the user's answer about whether entity handles are the same. Each answer is
+        {"entity_id", "other_id", "answer": "same" | "different"}. same merges other_id's handle into
+        entity_id's (both IDs keep working); different closes the question. Only record what the user said."""
+        if not isinstance(answers, list) or not answers:
+            raise ValueError('Give at least one answer, for example [{"entity_id": "<ID>", "other_id": "<ID>", '
+                             '"answer": "same"}].')
+        for answer in answers:
+            if not isinstance(answer, dict) or not all(isinstance(answer.get(f), str) and answer[f].strip()
+                                                       for f in ("entity_id", "other_id", "answer")):
+                raise ValueError("Each answer needs entity_id, other_id and answer.")
+        payload = {"tool": "confirm_identity", "answers": answers, "basis": basis}
+
+        def apply(state, rev):
+            return {"answers": [entity_domain.settle(state, f"{operation_id}#{n}", a["entity_id"], a["other_id"],
+                                                     a["answer"], "user", basis, rev)
+                                for n, a in enumerate(answers, start=1)]}
+        return self._write(operation_id, payload, expected_revision, apply)
+
+    def pending_identity(self, judge: str, repeats: int = entity_domain.REPEATS) -> dict[str, Any]:
+        """Operator worker: the open identity questions this judge has yet to look at. Not a client tool."""
+        revision, state = self.store.read()
+        return {"revision": revision, "pairs": entity_domain.pending(state, judge, repeats)}
+
+    def record_identity_judgements(self, operation_id: str, judge: str, judgements: list[dict[str, Any]],
+                                   expected_revision: str) -> dict[str, Any]:
+        """Operator worker: store a judge's same/different/unsure answers. Not a client tool."""
+        payload = {"tool": "record_identity_judgements", "judge": judge, "judgements": judgements}
+        return self._write(operation_id, payload, expected_revision, lambda state, rev:
+                           entity_domain.record_judgements(state, operation_id, judge, judgements, rev))
+
+    def capture_entity(self, operation_id: str, label: str, sources: list[str], expected_revision: str,
+                       kind: str | None = None, aliases: list[str] | None = None, keys: list[str] | None = None,
+                       distinct_from: list[str] | None = None) -> dict[str, Any]:
+        """Create a handle for something mentioned (a person, place, pet, organisation…). Always succeeds:
+        a likely match is recorded in possible_same_as unless distinct_from lists it as a different entity."""
+        if not self.writable:
+            raise PermissionError("This workspace connection is read-only.")
+        _required(label, "label")
+        if not isinstance(sources, list) or not sources:
+            raise ValueError("Include at least one source reference.")
+        payload = {"tool": "capture_entity", "label": label, "kind": kind, "aliases": aliases or [],
+                   "keys": keys or [], "sources": sources, "distinct_from": distinct_from or []}
+
+        def apply(state, rev):
+            self._check_sources(state, rev, sources, "entities")
+            return entity_domain.create(state, operation_id, label, kind, aliases, keys, sources, distinct_from, rev)
+        return self._write(operation_id, payload, expected_revision, apply)
+
+    def record_decision(self, operation_id: str, domain: str, subject: str, text: str,
+                        sources: list[str], expected_revision: str,
+                        status: Literal["proposed", "stated", "confirmed"] = "stated",
+                        rationale: str | None = None,
+                        alternatives: list[str] | None = None,
+                        proposed_by: str | None = None,
+                        decided_by: str | None = None) -> dict[str, Any]:
+        """Record who proposed a decision and who made it. A suggestion nobody accepted in the
+        source is status=proposed with proposed_by only. stated and confirmed need decided_by."""
+        _decision_rules(status, proposed_by, decided_by)
+        if rationale is not None:
+            _required(rationale, "rationale")
+        if alternatives is not None:
+            if not isinstance(alternatives, list):
+                raise ValueError("Expected a list of alternatives.")
+            for alternative in alternatives:
+                _required(alternative, "alternative")
+        return self._record("decision", operation_id, domain, subject, text, sources,
+                            expected_revision, status=status, rationale=rationale,
+                            alternatives=alternatives or [], proposed_by=proposed_by, decided_by=decided_by)
+
+    def record_feedback(self, operation_id: str, domain: str, subject: str, text: str,
+                        sources: list[str], expected_revision: str) -> dict[str, Any]:
+        """Record attributed feedback without changing the underlying source."""
+        return self._record("feedback", operation_id, domain, subject, text, sources, expected_revision)
+
+    def correct_record(self, operation_id: str, record_id: str, reason: str, expected_revision: str,
+                       subject: str | None = None, text: str | None = None, sources: list[str] | None = None,
+                       status: Literal["proposed", "stated", "confirmed"] | None = None,
+                       rationale: str | None = None, alternatives: list[str] | None = None,
+                       proposed_by: str | None = None, decided_by: str | None = None,
+                       verification: Literal["reported", "verified"] | None = None) -> dict[str, Any]:
+        """Correct the latest version of a saved record. The correction supersedes it; readers see
+        the latest version, and the earlier one stays readable by its exact ID."""
+        _required(record_id, "record ID")
+        _required(reason, "reason")
+        supplied = dict(subject=subject, text=text, sources=sources, status=status, rationale=rationale,
+                        alternatives=alternatives, proposed_by=proposed_by, decided_by=decided_by,
+                        verification=verification)
+        changes = {k: v for k, v in supplied.items() if v is not None}
+        if not changes:
+            raise ValueError("Supply at least one field to correct.")
+
+        def apply(state, rev):
+            events = state.get("events", {})
+            if record_id in state.get("withdrawn_records", {}):
+                raise ValueError("This record was withdrawn.")
+            old = events.get(record_id)
+            if old is None:
+                raise ValueError("Supply the ID of a saved record in this workspace.")
+            if old.get("superseded_by"):
+                raise ValueError(f"Record {record_id} was superseded by {old['superseded_by']}; correct the latest version.")
+            new = {k: v for k, v in old.items() if k not in ("base_revision", "superseded_by", "supersedes",
+                                                               "correction_reason")}
+            new.update(changes)
+            for field in ("subject", "text"):
+                _required(new[field], field)
+            if not isinstance(new["sources"], list) or not new["sources"]:
+                raise ValueError("Include at least one source reference.")
+            if new["kind"] == "decision":
+                _decision_rules(new["status"], new.get("proposed_by"), new.get("decided_by"))
+            elif set(changes) & {"status", "proposed_by", "decided_by", "rationale", "alternatives"}:
+                raise ValueError("Only decisions take status, attribution, rationale or alternatives.")
+            if "verification" in changes and new["kind"] != "outcome":
+                raise ValueError("Only outcomes take verification.")
+            self._check_sources(state, rev, new["sources"], new["domain"])
+            if new["domain"] == "recipes":
+                references = [s[len(new["subject"]) + 1:] for s in new["sources"] if s.startswith(new["subject"] + "@")]
+                if len(references) != 1:
+                    raise ValueError("Use the bare recipe ID as subject and include exactly one recipe_id@revision_id in sources.")
+                recipe_domain.validate_ref(state, rev, new["subject"], references[0])
+            new.update(source_id=operation_id, supersedes=record_id, correction_reason=reason, base_revision=rev)
+            events[operation_id] = new
+            events[record_id] = {**old, "superseded_by": operation_id}
+            return new
+
+        return self._write(operation_id, {"tool": "correct_record", "record_id": record_id, "reason": reason,
+                                          **changes}, expected_revision, apply)
+
+    def report_outcome(self, operation_id: str, domain: str, subject: str, text: str,
+                       sources: list[str], expected_revision: str,
+                       verification: Literal["reported", "verified"] = "reported") -> dict[str, Any]:
+        """Record an outcome. Mark verified only when the cited evidence establishes it."""
+        if verification not in ("reported", "verified"):
+            raise ValueError("Unknown verification status.")
+        return self._record("outcome", operation_id, domain, subject, text, sources,
+                            expected_revision, verification=verification)
+
+    def propose_improvement(self, operation_id: str, domain: str, subject: str, text: str,
+                            sources: list[str], expected_revision: str) -> dict[str, Any]:
+        """Capture an evidence-linked suggestion for improving a capability."""
+        return self._record("improvement_proposal", operation_id, domain, subject, text, sources, expected_revision)
+
+    def propose_operation(self, operation_id: str, action: str, arguments: dict[str, Any],
+                          expected_revision: str) -> dict[str, Any]:
+        """Validate and preview an operation (inventory move or correct, recipe create_recipe).
+        Use the receipt revision for execution."""
+        domains = {**{a: "inventory" for a in inventory_domain.ACTIONS}, **{a: "recipes" for a in recipe_domain.ACTIONS}}
+        if action not in domains:
+            raise ValueError(f"Unsupported operation {action!r}. Registered operations: inventory move and correct; "
+                             "recipes create_recipe. To remove a captured input, use withdraw_input.")
+        module = inventory_domain if domains[action] == "inventory" else recipe_domain
+        def apply(state, rev):
+            preview = module.preview(state, rev, action, arguments)
+            proposal = {"proposal_id": operation_id, "domain": domains[action], "action": action,
+                        "arguments": arguments, "preview": preview, "base_revision": rev}
+            state.setdefault("proposals", {})[operation_id] = proposal
+            return proposal
+        return self._write(operation_id, {"tool": "propose_operation", "action": action,
+                                         "arguments": arguments}, expected_revision, apply)
+
+    def execute_operation(self, operation_id: str, proposal_id: str, expected_revision: str,
+                          confirmed: bool) -> dict[str, Any]:
+        """Execute a previously reviewed proposal on an execution-enabled connection."""
+        if not self.can_execute or confirmed is not True:
+            raise PermissionError("Execution requires a trusted writable profile and confirmation.")
+
+        def apply(state, rev):
+            proposal = state.get("proposals", {}).get(proposal_id)
+            receipt = self.store.receipt(proposal_id)
+            if not proposal or not receipt or receipt["revision"] != rev:
+                raise ValueError("Missing or stale proposal. Request a fresh preview.")
+            module = recipe_domain if proposal.get("domain") == "recipes" else inventory_domain
+            outcome = module.apply_operation(state, rev, proposal["action"], proposal["arguments"])
+            proposal["executed_by"] = operation_id
+            return {"proposal_id": proposal_id, "outcome": outcome}
+
+        return self._write(operation_id, {"tool": "execute_operation", "proposal_id": proposal_id},
+                           expected_revision, apply)

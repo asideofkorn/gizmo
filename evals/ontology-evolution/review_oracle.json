@@ -1,0 +1,21 @@
+{
+  "format_version": 1,
+  "fixture_version": "oe-synthetic-001",
+  "worker_access": "Operator-only fixture review criteria; never supplied to workers or readers.",
+  "cases": {
+    "people-employment": {
+      "projected_values": [
+        {"organization": "Cedar Lab"},
+        {"organization": "Quartz Works", "role": "maintainer"},
+        {"organization": "Cedar Lab", "role": "consultant"}
+      ]
+    },
+    "equipment-inspections": {
+      "projected_values": [
+        {"result": "pass"},
+        {"result": "fail", "inspector": "Delta Checks", "location": "Bay 3"},
+        {"result": "pass", "inspector": "Lattice Review", "location": "Bay 4"}
+      ]
+    }
+  }
+}
