@@ -1,0 +1,363 @@
+"""Git-backed local workspace. One dedicated ref publishes data and receipts together."""
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+
+
+class Conflict(ValueError):
+    """Changed request or workspace revision; reload before submitting new work."""
+
+
+_STATE = ".gizmo-core/state.json"
+_REF = "refs/heads/gizmo-core-state"
+# Every supported release reads and writes this layout. A state document
+# without a marker is format 1. A future incompatible layout must declare a
+# higher format, so older runtimes refuse it instead of rewriting it.
+STORAGE_FORMAT = 1
+
+
+def _document(raw, path, revision):
+    doc = json.loads(raw)
+    found = doc.get("format", STORAGE_FORMAT)
+    if found != STORAGE_FORMAT:
+        raise Conflict(f"{path} at {revision} uses storage format {found}; this Core supports storage "
+                       f"format {STORAGE_FORMAT}. Install a Core release that supports it. Nothing was changed.")
+    return doc
+
+
+def _encode(value):
+    return (json.dumps(value, sort_keys=True, ensure_ascii=False, allow_nan=False,
+                       separators=(",", ":")) + "\n").encode()
+
+
+def _path(name):
+    if not isinstance(name, str) or not name or "\\" in name or "\0" in name:
+        raise ValueError("Invalid workspace path.")
+    parts = name.split("/")
+    if any(part in {"", ".", ".."} or part.casefold().startswith(".git")
+           for part in parts) or parts[0] in {".gizmo-core", ".gizmo-workspace"}:
+        raise ValueError("Invalid workspace path.")
+    return name
+
+
+class Snapshot(dict):
+    """State and canonical domain files pinned to a single commit."""
+
+    def __init__(self, store, revision, state):
+        super().__init__(state)
+        self._store = store
+        self._revision = revision
+        self._changes = {}
+        self.receipt_edits = {}
+
+    def source_revision(self, path):
+        """Pin a committed file to the revision that last changed it in this snapshot."""
+        path = _path(path)
+        return self._store._git("log", "-1", "--format=%H", self._revision, "--", path).stdout.decode().strip()
+
+    def source_bytes(self, path, revision):
+        """Read an earlier version of a file on this workspace snapshot's lineage."""
+        if not self._store._ancestor(revision, self._revision):
+            raise ValueError("Source revision is outside this workspace history.")
+        return self._store._blob(revision, _path(path))
+
+    def paths(self, prefix=""):
+        if prefix:
+            _path(prefix.rstrip("/"))
+        names = self._store._git("ls-tree", "-r", "--name-only", "-z", self._revision).stdout
+        visible = {name.decode() for name in names.split(b"\0") if name}
+        visible.update(self._changes)
+        visible.difference_update(name for name, raw in self._changes.items() if raw is None)
+        return sorted(name for name in visible if name.startswith(prefix)
+                      and not name.startswith(".gizmo-core/") and name != ".gizmo-workspace")
+
+    def read_bytes(self, path):
+        _path(path)
+        if path in self._changes:
+            if self._changes[path] is None:
+                raise FileNotFoundError(path)
+            return self._changes[path]
+        return self._store._blob(self._revision, path)
+
+    def read_json(self, path):
+        return json.loads(self.read_bytes(path))
+
+    def write_bytes(self, path, value):
+        _path(path)
+        if not isinstance(value, bytes):
+            raise TypeError("Expected bytes.")
+        self._changes[path] = value
+
+    def write_json(self, path, value):
+        self.write_bytes(path, _encode(value))
+
+    def remove(self, path):
+        """Remove a committed file from the next publication. History keeps it until purged."""
+        _path(path)
+        self._changes[path] = None
+
+
+class Store:
+    ref = _REF
+    state_path = _STATE
+    follow_head = True
+
+    def __init__(self, root):
+        self.root = Path(root).resolve(strict=True)
+        top = self._git("rev-parse", "--show-toplevel", check=False)
+        if top.returncode or Path(os.fsdecode(top.stdout.rstrip(b"\n"))) != self.root:
+            raise ValueError("Expected the root of a dedicated Git workspace.")
+        self._check_workspace()
+
+    def _git(self, *args, data=None, index=None, check=True):
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        if index:
+            env["GIT_INDEX_FILE"] = str(index)
+        return subprocess.run(["git", "-C", str(self.root), *args], input=data,
+                              capture_output=True, env=env, check=check)
+
+    def _blob(self, rev, path):
+        blob = self._git("show", f"{rev}:{path}", check=False)
+        if blob.returncode:
+            raise FileNotFoundError(path)
+        return blob.stdout
+
+    def _check_workspace(self):
+        entry = self._git("ls-tree", "HEAD", "--", ".gizmo-workspace", check=False)
+        if not entry.stdout.startswith(b"100644 blob "):
+            raise ValueError("Commit a regular .gizmo-workspace marker in this dedicated workspace.")
+        trees = self._git("worktree", "list", "--porcelain", "-z").stdout.split(b"\0")
+        if f"branch {self.ref}".encode() in trees:
+            raise ValueError("Keep the Core publication ref separate from checked-out branches.")
+
+    def _initial_revision(self):
+        return self._git("rev-parse", "HEAD").stdout.decode().strip()
+
+    def _ancestor(self, older, newer):
+        return self._git("merge-base", "--is-ancestor", older, newer, check=False).returncode == 0
+
+    def _load(self):
+        self._check_workspace()
+        tip = self._git("rev-parse", "--verify", self.ref, check=False)
+        previous = tip.stdout.decode().strip() if tip.returncode == 0 else None
+        revision = previous or self._initial_revision()
+        if self.follow_head and previous:
+            head = self._initial_revision()
+            if not self._ancestor(head, previous):
+                if not self._ancestor(previous, head):
+                    raise Conflict(f"Workspace HEAD and {self.ref} diverged. Review and merge "
+                                   "the Core branch into the seed branch before continuing.")
+                if self._git("diff", "--quiet", previous, head, "--", self.state_path,
+                             check=False).returncode != 0:
+                    raise Conflict("Reserved Core state changed on the seed branch. Restore "
+                                   "the published state file before continuing.")
+                revision = head
+        try:
+            doc = _document(self._blob(revision, self.state_path), self.state_path, revision)
+        except FileNotFoundError:
+            doc = {"data": {}, "receipts": {}}
+        return revision, previous, Snapshot(self, revision, doc["data"]), doc["receipts"]
+
+    def read(self):
+        rev, _, state, _ = self._load()
+        return rev, state
+
+    def _receipt(self, key, record, tip, receipts=None):
+        # A withdrawn capture answers retries with its tombstone, published by
+        # the withdrawal. It never points back at the commit holding the content.
+        if record.get("withdrawn_by"):
+            if receipts is None:
+                receipts = self._load()[3]
+            withdrawal = receipts[record["withdrawn_by"]]
+            published = self._receipt(record["withdrawn_by"], withdrawal, tip, receipts)
+            return {"operation_id": key, "revision": published["revision"], "result": record["result"]}
+        # HEAD can incorporate the publication ref through a merge's second
+        # parent. Identify the original single-parent publication, not the merge.
+        parent = record["parent"]
+        lineage = self._git("rev-list", "--ancestry-path", "--parents", f"{parent}..{tip}")
+        for line in lineage.stdout.decode().splitlines():
+            candidate, *parents = line.split()
+            if parents == [parent]:
+                try:
+                    doc = json.loads(self._blob(candidate, self.state_path))
+                except FileNotFoundError:
+                    continue
+                if doc["receipts"].get(key) == record:
+                    return {"operation_id": key, "revision": candidate, "result": record["result"]}
+        raise Conflict("Original operation publication is missing from the workspace history.")
+
+    def receipt(self, operation_id):
+        tip, _, _, receipts = self._load()
+        if operation_id in receipts:
+            return self._receipt(operation_id, receipts[operation_id], tip, receipts)
+        return None
+
+    def transact(self, operation_id, payload, expected_revision, apply):
+        if not isinstance(operation_id, str) or not operation_id.strip():
+            raise ValueError("A stable operation ID is required.")
+        base, previous_oid, state, receipts = self._load()
+        fingerprint = hashlib.sha256(_encode(payload)).hexdigest()
+        previous = receipts.get(operation_id)
+        if previous is not None:
+            if previous["fingerprint"] != fingerprint:
+                raise Conflict("Operation ID already used for a different request.")
+            return self._receipt(operation_id, previous, base, receipts)
+        if expected_revision is not None and expected_revision != base:
+            raise Conflict("Workspace revision changed.")
+        result = apply(state, base)
+        receipts[operation_id] = {"parent": base, "fingerprint": fingerprint, "result": result}
+        for key, edit in state.receipt_edits.items():
+            receipts[key] = edit(receipts[key])
+        changes = {**state._changes, self.state_path: _encode({"data": dict(state), "receipts": receipts})}
+        with tempfile.TemporaryDirectory() as directory:
+            index = Path(directory) / "index"
+            self._git("read-tree", base, index=index)
+            for path, raw in changes.items():
+                if raw is None:
+                    self._git("update-index", "--force-remove", "--", path, index=index)
+                    continue
+                blob = self._git("hash-object", "-w", "--stdin", data=raw).stdout.decode().strip()
+                self._git("update-index", "--add", "--cacheinfo", "100644", blob, path, index=index)
+            tree = self._git("write-tree", index=index).stdout.decode().strip()
+        revision = self._git("-c", "user.name=Gizmo Core", "-c", "user.email=gizmo@localhost",
+                             "commit-tree", tree, "-p", base, "-m", "Apply local workspace operation").stdout.decode().strip()
+        commands = []
+        if self.follow_head:
+            head = self._initial_revision()
+            if not self._ancestor(head, base):
+                raise Conflict("Workspace HEAD advanced during the operation; reload and revalidate.")
+            commands.append(f"verify HEAD {head}")
+        expected = previous_oid or "0" * len(base)
+        commands.append(f"update {self.ref} {revision} {expected}")
+        publish = self._git("update-ref", "--stdin", data=("\n".join(commands) + "\n").encode(),
+                            check=False)
+        if publish.returncode:
+            tip, _, _, latest = self._load()
+            record = latest.get(operation_id)
+            if record and record["fingerprint"] == fingerprint:
+                return self._receipt(operation_id, record, tip, latest)
+            raise Conflict("Concurrent workspace publication; reload and revalidate.")
+        return {"operation_id": operation_id, "revision": revision, "result": result}
+
+    def purge_withdrawn(self):
+        """Operator-only: rewrite the publication history without withdrawn inputs and records.
+
+        Every Core commit after the seed is rebuilt without the withdrawn input paths, the
+        withdrawn inputs' metadata, withdrawn records and tasks, and the original receipts
+        that carried their content. Commit IDs held in the state (receipt parents, pinned
+        task and event revisions) are remapped, so other receipts and pinned evidence keep
+        working. Reflogs are expired and unreachable objects pruned, and the report confirms
+        the withdrawn content is gone. Refuses, changing nothing, while any other ref can
+        still reach it. Running it again with nothing left to erase changes nothing.
+        """
+        tip, previous, state, receipts = self._load()
+        withdrawn = dict(state.get("withdrawn_inputs", {}))
+        records = dict(state.get("withdrawn_records", {}))
+        report = {"rewritten_commits": 0, "withdrawn_inputs": len(withdrawn), "withdrawn_records": len(records),
+                  "verified_absent": True}
+        if (not withdrawn and not records) or previous is None:
+            return report
+        head = self._initial_revision()
+        chain = self._git("rev-list", "--reverse", "--parents", previous, "^" + head).stdout.decode().split("\n")
+        commits = [line.split() for line in chain if line.strip()]
+        if any(len(entry) != 2 for entry in commits):
+            raise ValueError("The publication history contains merges; purge needs a linear Core history.")
+        paths = sorted(row["path"] for row in withdrawn.values())
+        blobs = set()
+        if paths:
+            for line in self._git("log", "--format=", "--raw", "--no-abbrev", previous, "--", *paths).stdout.decode().splitlines():
+                fields = line.split()
+                if len(fields) >= 4 and line.startswith(":"):
+                    blobs.update(f for f in fields[2:4] if set(f) != {"0"})
+        tombstones = {key: record for key, record in receipts.items() if record.get("withdrawn_by")}
+        task_ids = {key for key, row in records.items() if row.get("kind") == "task"}
+        event_ids = set(records) - task_ids
+        entity_ids = {e for row in withdrawn.values() for e in row.get("derived_entities", [])}
+        identity_ids = {e for row in withdrawn.values() for e in row.get("derived_identity", [])}
+        tables = (("inputs", set(withdrawn)), ("events", event_ids), ("personal_tasks", task_ids),
+                  ("entities", entity_ids), ("identity_judgements", identity_ids), ("identity_decisions", identity_ids))
+
+        def scrub(doc):
+            data, old = doc["data"], doc["receipts"]
+            for key, ids in tables:
+                if key in data:
+                    data[key] = {k: v for k, v in data[key].items() if k not in ids}
+            for row in data.get("entities", {}).values():
+                # Another handle's flag names the withdrawn one by label.
+                if any(p.get("entity_id") in entity_ids for p in row.get("possible_same_as", [])):
+                    row["possible_same_as"] = [p for p in row["possible_same_as"] if p.get("entity_id") not in entity_ids]
+            for key in tombstones:
+                if key in old:
+                    old[key] = tombstones[key]
+            return doc
+
+        def exposed(doc):
+            """Count withdrawn rows and original receipts still present in one state document."""
+            data, old = doc["data"], doc["receipts"]
+            rows = sum(len(ids & set(data.get(key, {}))) for key, ids in tables)
+            return rows + sum(1 for key in tombstones if key in old and not old[key].get("withdrawn_by"))
+
+        docs, needed = {}, bool(blobs)
+        for commit, _ in commits:
+            doc = _document(self._blob(commit, self.state_path), self.state_path, commit)
+            needed = needed or exposed(doc) > 0
+            docs[commit] = scrub(doc)
+        if not needed:
+            return report
+        oldest = commits[0][0]
+        holders = [ref for ref in self._git("for-each-ref", "--contains", oldest, "--format=%(refname)").stdout.decode().split()
+                   if ref != self.ref]
+        for ref in self._git("for-each-ref", "--format=%(refname)").stdout.decode().split():
+            if paths and ref != self.ref and self._git("log", "-1", "--format=%H", ref, "--", *paths).stdout.strip():
+                holders.append(ref)
+        if holders:
+            raise ValueError("Withdrawn content is still reachable from " + ", ".join(sorted(set(holders)))
+                             + ". Remove it there first; nothing was changed.")
+        mapping = {}
+
+        def remap(value):
+            if isinstance(value, str):
+                return mapping.get(value, value)
+            if isinstance(value, list):
+                return [remap(item) for item in value]
+            if isinstance(value, dict):
+                return {key: remap(item) for key, item in value.items()}
+            return value
+
+        for commit, parent in commits:
+            doc = remap(docs[commit])
+            message = self._git("show", "-s", "--format=%B", commit).stdout
+            with tempfile.TemporaryDirectory() as directory:
+                index = Path(directory) / "index"
+                self._git("read-tree", commit, index=index)
+                for path in paths:
+                    self._git("update-index", "--force-remove", "--", path, index=index)
+                blob = self._git("hash-object", "-w", "--stdin", data=_encode(doc)).stdout.decode().strip()
+                self._git("update-index", "--add", "--cacheinfo", "100644", blob, self.state_path, index=index)
+                tree = self._git("write-tree", index=index).stdout.decode().strip()
+            mapping[commit] = self._git("-c", "user.name=Gizmo Core", "-c", "user.email=gizmo@localhost",
+                                        "commit-tree", tree, "-p", mapping.get(parent, parent),
+                                        data=message).stdout.decode().strip()
+        new_tip = mapping[previous]
+        self._git("update-ref", self.ref, new_tip, previous)
+        self._git("reflog", "expire", "--expire=now", "--all")
+        self._git("gc", "--prune=now", "--quiet")
+        remaining = [b for b in blobs if self._git("cat-file", "-e", b, check=False).returncode == 0]
+        leaked = 0
+        for commit in self._git("rev-list", "--all").stdout.decode().split():
+            try:
+                leaked += exposed(json.loads(self._blob(commit, self.state_path)))
+            except FileNotFoundError:
+                continue
+        # Client-chosen operation IDs stay as receipt keys so retries never re-publish; they are
+        # reported so the operator knows identifiers remain even though content is gone.
+        report.update(rewritten_commits=len(commits), previous_tip=previous, new_tip=new_tip,
+                      verified_absent=not remaining and not leaked,
+                      kept_operation_ids=len(set(tombstones) | {r["withdrawn_by"] for r in tombstones.values()}))
+        if remaining or leaked:
+            report["remaining_objects"] = len(remaining) + leaked
+        return report
