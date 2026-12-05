@@ -292,3 +292,64 @@ context and a later worker handoff, not only an easy same-session sequence. No
 native comparison has run and no subscription savings are claimed. The legacy
 CLI adapter still lacks full strict model/budget enforcement; do not launch its
 implicit-default path as a newly registered benchmark.
+
+## Sealed evolution batches
+
+An authorized operator can call `enqueue_evolution_batch` with an opaque
+operation ID, one domain, the expected evolution revision, and one to five
+new root assignments. Each root specifies `work_type` (`claim-extract` or
+`claim-reconcile`), pinned `sources`, and, for reconciliation, `claim_ids`.
+Previously admitted assignments keep their original IDs and history. Open a
+batch after settling existing unfinished work in its domain.
+
+Use `get_evolution_batch(domain, batch_id)` to inspect membership, attempts,
+repair blockers, candidate lineage, and the next action. Omit `batch_id` to
+look up the active batch. Workers use the usual lease calls. The
+`list_evolution_work` response reports the worker's live batch leases in
+`in_flight`; the same worker ID can resume its checkpoint, or a worker can
+claim an expired lease with a new attempt. Recover a lost response by
+replaying the exact operation and original operation ID.
+
+While the batch is active, individual root admission and subsequent batches
+in that domain are deferred. Drafts and evaluation wait for settled roots
+and any required independently reviewed repairs. Manual source and claim
+corrections can still occur; source and claim fingerprints fence stale drafts
+and approvals. An operator can approve the current evaluated candidate if no
+model gaps remain. The batch also closes when the existing contract already
+covers all current claims and there are no source gaps. For unresolved
+evidence or exhausted attempts, an operator may use `close_evolution_batch`
+to abandon the batch, recording a reason and fencing its unfinished work.
+Historical receipts and claims stay accessible under existing permissions.
+No batch automatically grants execution authority or invokes a scheduler.
+
+Range values can retain their original nested keys, numeric bounds, units
+and qualifiers. A newer drafting assignment can declare a closed object field
+with one nested level and optional `ordered_bounds` that names its two
+required numeric fields in lower/upper order. The projected value stays
+unchanged. Unsupported shapes require an explicit blocker or source-grounded
+repair. If an older pinned assignment cannot express a nested value,
+`nominate_domain` can supersede it with a new assignment without rewriting
+the earlier specification. Shape checks do not establish semantic support.
+
+### Scoped extraction evidence
+
+An extraction root can name an existing `subject_entity` to associate claims
+from several documents with the same cohort. Supply distinct handles for
+distinct cohorts. `query_domain` supports exact entity labels or aliases and
+explicit subject IDs. Ambiguous aliases return choices for clarification.
+The document and its exact citation remain attached to each claim.
+
+Add up to four `context_sources` for the same document revision when a date
+or other qualification needs evidence outside the assigned fact span.
+Context is restricted to 16 lines and 4,000 characters in total. Workers
+receive fact spans and context separately. An optional `claim_date` can keep
+a month and day with an unknown year, or report a supported full date. Missing
+or conflicting context stays explicit.
+
+An operator can supply up to 64 `coverage_targets` with descriptions and
+pinned fact spans. Workers report covered, intentionally excluded or
+unresolved targets. `get_extraction_coverage(work_id)` also identifies
+declared targets that were omitted and reports current source availability.
+This measures coverage of the supplied inventory. Independent semantic
+review and schema validity are separate, and the coverage report alone does
+not automatically approve or block a batch.

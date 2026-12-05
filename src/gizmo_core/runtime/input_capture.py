@@ -1,0 +1,44 @@
+"""Describe what a stored input actually retains, including legacy captures."""
+import hashlib
+import re
+from typing import Literal
+
+
+CaptureKind = Literal["reference", "excerpt", "summary", "user_description", "retained_text", "original_media"]
+_WEB_LINK = re.compile(r"https?://[^\s<>]+", re.IGNORECASE)
+_MARKDOWN_LINK = re.compile(r"\[[^\]\n]*\]\((https?://[^\s<>]+)\)", re.IGNORECASE)
+
+
+def link_only(content):
+    body = content.strip()
+    if match := _MARKDOWN_LINK.fullmatch(body):
+        return match.group(1)
+    link = body[1:-1] if body.startswith("<") and body.endswith(">") else body
+    return link if _WEB_LINK.fullmatch(link) else None
+
+
+def kind(row, content):
+    if row.get("capture_kind") == "original_media":
+        return "original_media"
+    lines = [line for line in content.splitlines() if line.strip()]
+    if lines and all(link_only(line) for line in lines):
+        return "reference"
+    coverage = row["coverage"]
+    return "retained_text" if coverage == "full" else coverage
+
+
+def input_body(state, row):
+    raw = state.read_bytes(row["path"])
+    _, delimiter, body = raw.partition(b"\n---\n")
+    if not delimiter or hashlib.sha256(body).hexdigest() != row["content_sha256"]:
+        raise ValueError("Raw input differs from captured evidence.")
+    return body.decode("utf-8")
+
+
+def describe(row, content, requested=None):
+    actual = kind(row, content)
+    result = {**row, "capture_kind": actual}
+    if requested is not None:
+        result["requested_capture"] = requested
+        result["satisfies_requested_capture"] = actual == requested
+    return result

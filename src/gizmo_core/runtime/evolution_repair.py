@@ -5,7 +5,8 @@ Application is one fenced transaction; original claim versions never disappear.
 """
 import copy
 import jsonschema
-from evolution import digest, text, locator_span, now
+from evolution import digest, text, locator_span, now, worker_value_checked
+import evolution_batch
 
 MAX_ROUNDS = 2
 KINDS = ('claim-repair', 'repair-review')
@@ -47,7 +48,18 @@ def request(engine,state,claim_id,reason,sources=None,candidate_id=None):
     case_id='er-'+digest([claim_id,pin,sources])[:24]
     cases=state.setdefault('repairs',{})
     if case_id not in cases:
-        state['evolution_format']=4
+        state['evolution_format'] = max(4, state.get('evolution_format', 1))
+        batch = evolution_batch.active(state, claim['domain'])
+        if batch:
+            for previous_id in batch['repair_ids']:
+                previous = cases[previous_id]
+                if previous['claim_id'] != claim_id or previous['status'] in evolution_batch.RESOLVED_REPAIRS:
+                    continue
+                previous.update(status='superseded', superseded_by=case_id)
+                for job in state.get('jobs', {}).values():
+                    if job['inputs'].get('repair_id') == previous_id:
+                        evolution_batch.cancel_job(job, 'superseded')
+            batch['repair_ids'].append(case_id)
         cases[case_id]={'repair_id':case_id,'claim_id':claim_id,'domain':claim['domain'],
                         'base_version':claim['version'],'fingerprint':pin,'sources':sources,
                         'reason':reason,'candidate_id':candidate_id,'round':1,'status':'pending',
@@ -101,7 +113,7 @@ def context(engine,state,job):
 
 
 def accept(engine,state,job,result):
-    jsonschema.validate(result,result_schema(job['type']),format_checker=jsonschema.FormatChecker())
+    jsonschema.validate(result,job['spec']['output_schema'],format_checker=jsonschema.FormatChecker())
     text(result['reason'],'repair rationale',1200)
     case=state['repairs'][job['inputs']['repair_id']]
     if case['round']!=job['inputs']['round']:raise ValueError('Superseded repair round.')
@@ -117,6 +129,7 @@ def accept(engine,state,job,result):
         if result['action']=='replace':
             if replacement is None:raise ValueError('Replacement required.')
             scoped(engine,replacement['sources'],case['sources'])
+            worker_value_checked(replacement['value'])
             # Reuse canonical claim validation without publishing any claim.
             engine._put_claim({},'validation-only',case['domain'],**replacement)
         elif replacement is not None:raise ValueError('no_change requires a null replacement.')
@@ -148,6 +161,7 @@ def accept(engine,state,job,result):
     scoped(engine,replacement['sources'],case['sources'])
     # Approval must cite every replacement span, not just an unrelated available line.
     scoped(engine,replacement['sources'],result['evidence'])
+    worker_value_checked(replacement['value'])
     temp={};engine._put_claim(temp,'validation-only',case['domain'],**replacement)
     version=temp['claims']['validation-only']['versions'][0]
     row=state['claims'][case['claim_id']];previous=row['versions'][-1]

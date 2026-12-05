@@ -391,24 +391,30 @@ def run(evolution, handler=None, *, client=None, max_jobs=10, timeout=120, total
                 report["stop_reason"] = "pending_application"
                 break
             continue
+        in_flight = work.get("in_flight", [])
         offers = work["eligible"]
-        if not offers:
+        if in_flight:
+            claimed = in_flight[0]
+            work_id = claimed["work_id"]
+        elif offers:
+            work_id = offers[0]["work_id"]
+            try:
+                claimed = evolution.claim_evolution_work(uuid4().hex, work_id)["result"]
+            except ValueError:
+                report["rejected"] += 1
+                report["jobs"].append({"work_id": work_id, "status": "rejected", "error": "claim_unavailable"})
+                continue
+        else:
             report["stop_reason"] = "idle"
             break
-        work_id = offers[0]["work_id"]
-        try:
-            claimed = evolution.claim_evolution_work(uuid4().hex, work_id)["result"]
-        except ValueError:
-            report["rejected"] += 1
-            report["jobs"].append({"work_id": work_id, "status": "rejected", "error": "claim_unavailable"})
-            continue
         attempt = claimed["attempt"]
         result_row = {"work_id": work_id, "attempt": attempt}
         try:
             context = evolution.get_evolution_work(work_id, attempt)
             spec = context.get("spec", {})
             kind = context.get("type")
-            versions = (1, 2, 3) if kind == "domain-draft" else (1,)
+            scoped = kind == "claim-extract" and spec.get("context_format") == "extraction_evidence_v1"
+            versions = (1, 2, 3, 4) if kind == "domain-draft" else (2,) if scoped else (1,)
             if (kind not in WORK_TYPES or spec.get("type") != kind
                     or type(spec.get("version")) is not int or spec.get("version") not in versions):
                 raise AgentError("unsupported_spec")

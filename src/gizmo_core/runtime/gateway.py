@@ -18,10 +18,19 @@ import evolution
 from core import Core, READS
 from core_version import DESCRIPTION, VERSION
 from store import _REF
+from tool_annotations import mutation_annotations, read_annotations
 from work import Coordinator
 
 
 WORK_TOOLS = ("list_work", "claim_work", "get_work_context", "checkpoint_work", "submit_result", "report_blocker")
+WORK_READS = {"list_work", "get_work_context"}
+EVOLUTION_WORK_READS = {"list_evolution_work", "get_evolution_work", "get_evolution_worker_skill"}
+CORE_ADDITIVE = {
+    "capture_entity", "capture_file", "capture_image", "capture_input", "capture_observation", "capture_task",
+    "propose_improvement", "propose_operation", "record_decision", "record_feedback", "report_outcome",
+}
+EVOLUTION_ADDITIVE = {"bootstrap_domain", "enqueue_evolution_work", "enqueue_identity_reconciliation"}
+IMAGE_TOOLS = {"capture_image", "get_image_original"}
 
 
 DESCRIPTIONS = {
@@ -35,6 +44,22 @@ DESCRIPTIONS = {
         "matched_terms/missing_terms. Status partial means no record matched every topic term: report "
         "the miss instead of substituting a near match. To read a saved input in full, use its exact "
         'receipt source_id as query and domain="inputs". Label excerpts and passages as such.'
+    ),
+    "get_capture_receipt": (
+        "Reconcile a possibly committed capture by its original operation ID. A missing receipt is "
+        "a snapshot observation. If retrying an authorized call, reuse the original operation ID and arguments."
+    ),
+    "find_input_captures": (
+        "Look up prior captures by exact source URL. Use requested_capture to check whether stored "
+        "coverage meets the intended outcome before repeating or enriching a capture."
+    ),
+    "capture_image": (
+        "Retain authorized PNG or JPEG original bytes up to 524,288 bytes. Supply one configured local "
+        "path or inline standard base64, declared MIME and an operation ID. Keep interpretations "
+        "separate and cite the original source ID. Verify capture with get_capture_receipt."
+    ),
+    "get_image_original": (
+        "Retrieve and hash-verify the original base64 bytes for an active image source ID in this workspace."
     ),
     "list_tasks": "List open or completed commitments in this workspace. Use open tasks for planning.",
     "find_tasks": "Find candidate tasks, their source IDs, revisions and status history. Clarify ambiguous matches.",
@@ -56,9 +81,9 @@ DESCRIPTIONS = {
         "source URL when known, and coverage describing exactly what was supplied. "
         "captured is the date the original material was created or recorded, not today. "
         "Mark health, therapy and similar personal material sensitivity=sensitive. Tags must not "
-        "contain local file paths. Core stores text only: transcribe screenshots, photos, audio and "
-        "video faithfully into content, and say in media_note what media was supplied but not kept. "
-        "Return the source ID. Classify or route the saved input separately, for example a recipe with "
+        "contain local file paths. Use reference coverage for a URL alone. Use media_note when storing "
+        "a transcription of media rather than its original. Link enriched text using version_of_source_id. "
+        "Return the source ID and actual capture_kind. Classify or route the saved input separately, for example a recipe with "
         "propose_operation(action=\"create_recipe\")."
     ),
     "withdraw_input": (
@@ -222,7 +247,8 @@ def build_server(root, writable, can_execute, worker_id=None, client_label="cli"
             "a separate reviewer connection. Reuse operation IDs on retries."))
         for name in evolution.WORKER_TOOLS:
             server.add_tool(_instrument(getattr(worker, name), name, log, server,
-                client_label=client_label, content_free=True), name=name, structured_output=True)
+                client_label=client_label, content_free=True), name=name, structured_output=True,
+                annotations=read_annotations() if name in EVOLUTION_WORK_READS else mutation_annotations())
         server.call_log = log
         return server
     if worker_id is not None:
@@ -234,7 +260,8 @@ def build_server(root, writable, can_execute, worker_id=None, client_label="cli"
             "Reuse operation IDs on retry. Submit a sourced result or report a blocker."))
         for name in WORK_TOOLS:
             server.add_tool(_instrument(getattr(coordinator, name), name, log, server, None, client_label),
-                            name=name, structured_output=True)
+                            name=name, structured_output=True,
+                            annotations=read_annotations() if name in WORK_READS else mutation_annotations())
         server.call_log = log
         return server
     core = Core(root, writable=writable, can_execute=can_execute, file_roots=file_roots)
@@ -244,7 +271,9 @@ def build_server(root, writable, can_execute, worker_id=None, client_label="cli"
         "for verbatim source material and capture_observation for interpreted facts. "
         "For everyday planning, consult open commitments with list_tasks. "
         "Preserve the supplied coverage and provenance. Read with get_context and cite "
-        "evidence from this workspace. Report a miss when evidence is absent. Use the "
+        "evidence from this workspace. Report a miss when evidence is absent. A stored URL does not "
+        "satisfy a page-content request. Check prior coverage with find_input_captures. If capture "
+        "acknowledgment is missing, reconcile the original operation ID with get_capture_receipt. Use the "
         "current revision for mutations and reuse the original operation ID on retry. "
         "Keep operation IDs opaque (for example op-2026-11-30-7f3a): never put names, topics or "
         "content in them, because they stay as receipt keys and record IDs even after withdrawal. "
@@ -270,14 +299,21 @@ def build_server(root, writable, can_execute, worker_id=None, client_label="cli"
             continue
         if name == "execute_operation" and not can_execute:
             continue
-        server.add_tool(_instrument(getattr(core, name), name, log, server, root, client_label), name=name,
-                        description=description, structured_output=True)
+        annotations = (read_annotations() if name in READS
+                       else mutation_annotations(destructive=name not in CORE_ADDITIVE))
+        handler = _instrument(getattr(core, name), name, log, server, root, client_label,
+                              content_free=name in IMAGE_TOOLS)
+        server.add_tool(handler, name=name,
+                        description=description, structured_output=True, annotations=annotations)
     ontology = evolution.Evolution(root, writable=writable, can_execute=can_execute)
     names = (*evolution.READ_TOOLS, *(evolution.WRITE_TOOLS if writable else ()),
              *(evolution.REVIEW_TOOLS if can_execute else ()))
     for name in names:
+        annotations = (read_annotations() if name in evolution.READ_TOOLS
+                       else mutation_annotations(destructive=name not in EVOLUTION_ADDITIVE))
         server.add_tool(_instrument(getattr(ontology, name), name, log, server,
-            client_label=client_label, content_free=True), name=name, structured_output=True)
+            client_label=client_label, content_free=True), name=name, structured_output=True,
+            annotations=annotations)
     server.call_log = log
     return server
 

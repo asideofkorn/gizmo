@@ -70,8 +70,12 @@ def task_guidance(task, domain, domains, capabilities, operations):
                              "then capture the commitment with its source ID and revision. Keep inventory unchanged.")
         elif not query and (raw or (save and selected == ["inputs"])):
             references.append("skills/capture/SKILL.md")
-            tools.append("capture_input")
+            tools.extend(("find_input_captures", "capture_input", "get_capture_receipt"))
             steps.append("Preserve the supplied input verbatim and its source before interpreting or routing it.")
+            steps.append("Distinguish a URL reference from retained source text, an excerpt or a summary. "
+                         "For a URL, check existing coverage before writing. If requested content is unavailable, "
+                         "report what was actually retained. After an ambiguous write, check the original "
+                         "operation ID before considering an exact retry.")
         elif selected == ["recipes"]:
             steps.append("Keep source wording, URL and attribution separate from cooking history. "
                          'For writes, use subject=recipe_id and sources=["recipe_id@revision_id"].')
