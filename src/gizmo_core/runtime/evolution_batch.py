@@ -121,7 +121,7 @@ def view(state, batch, clock, max_attempts):
     result['blockers'] = waiting
     result['jobs'] = []
     for job in jobs:
-        row = {key: job[key] for key in ('work_id', 'type', 'status', 'attempt', 'expires_at') if key in job}
+        row = {key: job[key] for key in ('work_id', 'type', 'status', 'attempt', 'expires_at', 'replaces_work_id') if key in job}
         if 'extraction_coverage' in job:
             row['extraction_coverage'] = {key: copy.deepcopy(job['extraction_coverage'][key])
                                           for key in ('status', 'counts') if key in job['extraction_coverage']}

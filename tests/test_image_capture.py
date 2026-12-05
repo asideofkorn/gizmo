@@ -21,9 +21,9 @@ core_module = gizmo_core.load("core")
 image_capture = gizmo_core.load("image_capture")
 
 
-def fixture_image(image_format="PNG", size=(2, 3)):
+def fixture_image(image_format="PNG", size=(2, 3), **kwargs):
     with BytesIO() as encoded:
-        Image.new("RGB", size, color=(40, 60, 100)).save(encoded, format=image_format)
+        Image.new("RGB", size, color=(40, 60, 100)).save(encoded, format=image_format, **kwargs)
         return encoded.getvalue()
 
 
@@ -77,7 +77,7 @@ class OriginalImageTests(unittest.TestCase):
         self.assertEqual(result["original_integrity"], "verified")
 
         remote = core_module.Core(self.root, writable=True)
-        jpg = fixture_image("JPEG")
+        jpg = fixture_image("JPEG", progressive=True)
         index = remote.capture_image(**self.args(
             "fixture-image-inline", mime_type="image/jpeg", data_base64=inline(jpg)))
         reader = core_module.Core(self.root)
@@ -115,6 +115,7 @@ class OriginalImageTests(unittest.TestCase):
             {"data_base64": inline(self.raw[:-1])},
             {"data_base64": inline(self.raw[:-13] + bytes([self.raw[-13] ^ 1]) + self.raw[-12:])},
             {"data_base64": inline(jpeg[:-2]), "mime_type": "image/jpeg"},
+            {"data_base64": inline(jpeg + b"unframed data\xff\xd9"), "mime_type": "image/jpeg"},
             {"data_base64": inline(jpeg)},
             {"data_base64": inline(fixture_image(size=(image_capture.MAX_DIMENSION + 1, 1)))},
             {"mime_type": "image/gif"},
@@ -212,3 +213,22 @@ class OriginalImageTests(unittest.TestCase):
         final = restarted.capture_image(**args)
         self.assertEqual(final["result"]["status"], "withdrawn")
         self.assertFalse(orphan.exists())
+
+    def test_purge_fails_closed_until_interrupted_sidecar_erasure_succeeds(self):
+        result = self.core.capture_image(**self.args("fixture-purge-image"))
+        source = result["result"]["source_id"]
+        path = image_capture.Originals(self.core.store).root / source
+        with patch.object(image_capture.Originals, "erase", side_effect=PermissionError("fixture erase failure")):
+            with self.assertRaises(PermissionError):
+                self.core.withdraw_input("fixture-purge-withdraw", source, "Withdraw fixture bytes",
+                                         result["revision"])
+            revision = self.core.discover()["revision"]
+            with self.assertRaises(PermissionError):
+                self.core.store.purge_withdrawn()
+            self.assertEqual(self.core.discover()["revision"], revision)
+            self.assertTrue(path.exists())
+        receipt = self.core.get_capture_receipt("fixture-purge-image")
+        self.assertEqual(receipt["status"], "withdrawn")
+        report = self.core.store.purge_withdrawn()
+        self.assertTrue(report["verified_absent"])
+        self.assertFalse(path.exists())

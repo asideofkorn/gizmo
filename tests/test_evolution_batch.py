@@ -267,7 +267,16 @@ class SealedBatchTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'lease expired'):
             self.submit(first, current, self.extraction(1), replacement)
         self.assertEqual(self.operator.query_domain('learning')['provisional'], [])
-        self.open([self.root_spec(3)])
+        resumed = self.open([self.root_spec(1), self.root_spec(2)])
+        self.assertNotEqual(resumed['batch_id'], batch['batch_id'])
+        self.assertEqual([job['replaces_work_id'] for job in resumed['jobs']], batch['root_work_ids'])
+        new_first, _ = resumed['root_work_ids']
+        self.submit(new_first, self.claim(new_first), self.extraction(1))
+        self.operator.close_evolution_batch(self.op(), 'learning', 'Finish this fixture early.', self.revision())
+        with self.assertRaisesRegex(ValueError, 'distinct new assignments'):
+            self.open([self.root_spec(1)])
+        self.open([self.root_spec(2)])
+        self.assertEqual(len(self.operator.query_domain('learning')['provisional']), 1)
 
     def test_unavailable_legacy_root_can_still_queue_but_cannot_enter_a_new_batch(self):
         self.core.withdraw_input(operation_id='fixture-withdraw', source_id=self.source['source_id'],
@@ -290,10 +299,54 @@ class SealedBatchTests(unittest.TestCase):
         self.evaluate(drafted)
         self.core.withdraw_input(operation_id='fixture-withdraw', source_id=self.source['source_id'],
                                  reason='Fixture withdrawal.', expected_revision=self.core.discover()['revision'])
-        with self.assertRaisesRegex(ValueError, 'Candidate evidence or active contract changed'):
+        with self.assertRaisesRegex(ValueError, 'Pinned batch evidence is stale or unavailable'):
             self.operator.review_domain_change(self.op(), drafted['candidate_id'], True, 'Evidence is stale.', self.revision())
         self.assertEqual(self.view()['status'], 'active')
-        self.assertEqual(self.view()['next_action'], 'reconcile_stale_candidate')
+        self.assertEqual(self.view()['next_action'], 'reconcile_stale_batch_sources_or_close')
+
+    def supplemental_source(self):
+        saved = self.core.capture_input(
+            operation_id=self.op(), title='Synthetic supporting note', input_type='observation',
+            content='These are approximate study duration estimates.', author='Fictional editor',
+            coverage='full', tags=['fixture'], captured='2026-01-01', expected_revision=self.core.discover()['revision'],
+        )
+        return {'source_id': saved['result']['source_id'], 'revision': saved['revision'], 'locator': 'line 1'}
+
+    def withdraw(self, source):
+        self.core.withdraw_input(operation_id=self.op(), source_id=source['source_id'],
+                                 reason='Fixture withdrawal.', expected_revision=self.core.discover()['revision'])
+
+    def test_uncited_batch_pin_withdrawal_blocks_activation_but_allows_abandonment(self):
+        support = self.supplemental_source()
+        [work] = self.open([{'work_type': 'claim-extract', 'sources': [self.binding(1), support]}])['root_work_ids']
+        self.submit(work, self.claim(work), self.extraction(1))
+        drafted = self.draft()
+        self.assertTrue(self.evaluate(drafted)['validation']['passed'])
+        candidate_id = drafted['candidate_id']
+        _, state = self.operator.store.read()
+        original_fingerprint = state['candidates'][candidate_id]['base_fingerprint']
+        self.withdraw(support)
+        self.assertEqual(original_fingerprint, self.operator._fingerprint(state, 'learning'))
+        waiting = self.view()
+        self.assertEqual(waiting['blockers']['sources'], [{**support, 'status': 'withdrawn', 'assignments': [{'work_id': work}]}])
+        self.assertEqual(waiting['next_action'], 'reconcile_stale_batch_sources_or_close')
+        with self.assertRaisesRegex(ValueError, 'Pinned batch evidence is stale or unavailable'):
+            self.operator.review_domain_change(self.op(), candidate_id, True, 'Incorrect fixture approval.', self.revision())
+        self.assertEqual(self.operator.query_domain('learning')['provisional'][0]['sources'], [self.binding(1)])
+        self.operator.close_evolution_batch(self.op(), 'learning', 'Supporting input was withdrawn.', self.revision())
+        self.assertEqual(self.view(waiting['batch_id'])['status'], 'abandoned')
+
+    def test_uncited_batch_pin_withdrawal_blocks_no_model_gap_closure(self):
+        support = self.supplemental_source()
+        self.operator.bootstrap_domain(self.op(), 'learning', CONTRACT, 'Fixture approval.', self.revision())
+        batch = self.open([{'work_type': 'claim-extract', 'sources': [self.binding(1), support]}, self.root_spec(2)])
+        first, second = batch['root_work_ids']
+        self.submit(first, self.claim(first), self.extraction(1))
+        self.withdraw(support)
+        last = self.submit(second, self.claim(second), self.extraction(2))
+        self.assertEqual(last['nomination']['status'], 'deferred')
+        self.assertEqual(self.view(batch['batch_id'])['status'], 'active')
+        self.assertEqual(self.view()['next_action'], 'reconcile_stale_batch_sources_or_close')
 
     def test_legacy_nested_draft_is_superseded_without_changing_pinned_job(self):
         saved = self.operator.capture_claim(self.op(), 'learning', 'Workshop 1', 'study_time',

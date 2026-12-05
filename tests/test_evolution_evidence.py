@@ -191,3 +191,52 @@ class EvolutionEvidenceTests(unittest.TestCase):
         withdrawn = reader.get_extraction_coverage(assignment[0])
         self.assertEqual(withdrawn['source_check'], 'unavailable')
         self.assertNotIn('targets', withdrawn['coverage'])
+
+    def test_reviewed_range_repair_preserves_unchanged_calendar_evidence(self):
+        source = self.source('2031 workshop cohort\nOptional session notes\n'
+                             'Practice Dec 7 at 08:30 PST. Wait is 3–7 minutes.\nBring a notebook.')
+        subject = self.entity('Birch Strategy winter class', source)
+        assigned_fact = {**source, 'locator': 'lines 2-4'}
+        context = self.line(source, 1)
+        fact = self.line(source, 3)
+        original = {'title': 'Practice', 'time': '08:30 PST', 'wait': '3–7 minutes'}
+        assignment = self.assignment(assigned_fact, subject_entity=subject, context_sources=[context])
+        result = self.submit(assignment, [self.claim(subject, 'session', original, assigned_fact,
+                                                    claim_date={'month': 12, 'day': 7, 'year': 2031})])
+        claim_id = result['claim_ids'][0]
+        repair = self.operator.request_claim_repair(self.op(), claim_id, 'Represent the range with exact bounds.',
+                                                    self.revision())['result']['work_id']
+        attempt = self.worker.claim_evolution_work(self.op(), repair)['result']['attempt']
+        replacement = {
+            'subject': subject,
+            'predicate': 'session',
+            'value': {**original, 'wait': {'lower': 3, 'upper': 7, 'unit': 'minutes'}},
+            'sources': [fact, context],
+        }
+
+        def propose(update):
+            return self.worker.submit_evolution_result(self.op(), repair, attempt, {
+                'action': 'replace', 'reason': 'Only the time range representation changes.',
+                'replacement': {**replacement, **update},
+            })['result']
+
+        with self.assertRaisesRegex(ValueError, 'retain its supporting citations'):
+            propose({'sources': [self.line(source, 4), context]})
+        with self.assertRaisesRegex(ValueError, 'retain its supporting citations'):
+            propose({'sources': [fact]})
+        proposal = propose({})
+        reviewer = Evolution(self.root, writable=True, worker_id='reviewer', repair_reviewer=True)
+        review = proposal['next_work_id']
+        review_attempt = reviewer.claim_evolution_work(self.op(), review)['result']['attempt']
+        reviewer.submit_evolution_result(self.op(), review, review_attempt, {
+            'decision': 'approve', 'reason': 'Both witnesses support the exact date and range.',
+            'evidence': [fact, context],
+        })
+        view = self.operator.query_domain(DOMAIN, subject=subject)
+        claim = next(row for row in view['matches'] + view['provisional'] if row['claim_id'] == claim_id)
+        self.assertEqual(claim['version'], 2)
+        self.assertEqual(claim['sources'], [fact, context])
+        self.assertEqual(claim['date_evidence'], {'date': '2031-12-07', 'month': 12, 'day': 7, 'year': 2031,
+                                                 'status': 'year_in_context', 'context_sources': [context]})
+        self.assertEqual(claim['original_authors'], ['Fictional faculty'])
+        self.assertEqual(claim['value'], replacement['value'])

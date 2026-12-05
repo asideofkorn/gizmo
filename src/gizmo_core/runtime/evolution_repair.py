@@ -5,6 +5,7 @@ Application is one fenced transaction; original claim versions never disappear.
 """
 import copy
 import jsonschema
+from evolution_evidence import preserve_repair_date
 from evolution import digest, text, locator_span, now, worker_value_checked
 import evolution_batch
 
@@ -132,6 +133,8 @@ def accept(engine,state,job,result):
             worker_value_checked(replacement['value'])
             # Reuse canonical claim validation without publishing any claim.
             engine._put_claim({},'validation-only',case['domain'],**replacement)
+            previous = engine._latest(state['claims'][case['claim_id']])
+            preserve_repair_date(engine, previous, replacement)
         elif replacement is not None:raise ValueError('no_change requires a null replacement.')
         case.update(proposal=copy.deepcopy(result),proposed_by=engine.worker_id,status='awaiting_review')
         case['proposal_entities']=engine._entity_status(replacement) if replacement is not None else {}
@@ -165,6 +168,9 @@ def accept(engine,state,job,result):
     temp={};engine._put_claim(temp,'validation-only',case['domain'],**replacement)
     version=temp['claims']['validation-only']['versions'][0]
     row=state['claims'][case['claim_id']];previous=row['versions'][-1]
+    date_evidence = preserve_repair_date(engine, engine._latest(row), replacement)
+    if date_evidence is not None:
+        version['date_evidence'] = date_evidence
     version.update(subject=replacement['subject'],predicate=replacement['predicate'],
                    version=previous['version']+1,contributor=case['proposed_by'],
                    capture_method='reviewed_repair',repair_id=case['repair_id'],

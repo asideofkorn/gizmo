@@ -1,4 +1,5 @@
 """Bounded, operator-pinned evidence and coverage for directed extraction."""
+from calendar import month_abbr, month_name
 import copy
 from datetime import date
 import json
@@ -156,7 +157,7 @@ def normalize_claim(engine, inputs, claim, subject):
     fact = _available(engine, claim['sources'], include_content=True)
     direct_years = {int(token) for item in fact for token in YEAR.findall(item['content'])}
     selected_context = [source for source in inputs.get('context_sources', [])
-                        if any(_same_source(source, item) for item in fact)]
+                        if source not in claim['sources'] and any(_same_source(source, item) for item in fact)]
     contextual = _available(engine, selected_context, include_content=True)
     # Prefer direct evidence. A different year elsewhere in a source is not a conflict
     # when the exact fact span states its own year.
@@ -179,6 +180,69 @@ def normalize_claim(engine, inputs, claim, subject):
             result['sources'].append(source)
     return result, metadata
 
+
+
+_DATE_FIELDS = {'date', 'start_date', 'end_date', 'year', 'month', 'day', 'timezone', 'time_zone'}
+
+
+def _date_value_fields(value, prefix=()):
+    """Collect explicitly named calendar fields without reinterpreting arbitrary text."""
+    if not isinstance(value, dict):
+        return {}
+    fields = {}
+    for key, item in value.items():
+        path = (*prefix, key)
+        if key in _DATE_FIELDS:
+            fields[path] = item
+        else:
+            fields.update(_date_value_fields(item, path))
+    return fields
+
+
+def _calendar_marker(month, day):
+    # Recognize common month/day spellings when supporting spans narrow. Exact
+    # retained scopes work for other spellings and languages.
+    name = rf'(?:{re.escape(month_name[month])}|{re.escape(month_abbr[month])}\.?)'
+    number = rf'0?{day}(?:st|nd|rd|th)?'
+    return re.compile(rf'\b(?:{name}\s+{number}|{number}\s+{name}|0?{month}[-/.]0?{day})\b', re.IGNORECASE)
+
+
+def preserve_repair_date(engine, previous, replacement):
+    """Revalidate unchanged scoped date evidence against a repair's reviewed citations."""
+    saved = previous.get('date_evidence')
+    if saved is None:
+        return None
+    message = 'Repair would change pinned date evidence; retain its supporting citations or request newly scoped extraction.'
+    if (any(previous.get(key) != replacement.get(key)
+            for key in ('subject', 'predicate', 'effective_from', 'effective_to'))
+            or _date_value_fields(previous['value']) != _date_value_fields(replacement['value'])):
+        raise ValueError(message)
+
+    original_context = saved['context_sources']
+    original_facts = [source for source in previous['sources'] if source not in original_context] or previous['sources']
+    markers = _calendar_marker(saved['month'], saved['day'])
+    retained_facts = []
+    retained_context = []
+    for original in original_facts:
+        matches = [source for source in replacement['sources'] if _contains(original, source)]
+        if original not in matches and not any(markers.search(item['content']) for item in
+                                               _available(engine, matches, include_content=True)):
+            raise ValueError(message)
+        retained_facts.extend(source for source in matches if source not in retained_facts)
+    for original in original_context:
+        matches = [source for source in replacement['sources'] if _contains(original, source)]
+        if not matches:
+            raise ValueError(message)
+        retained_context.extend(source for source in matches if source not in retained_context)
+    claim_date = {key: saved[key] for key in ('month', 'day', 'year')}
+    try:
+        _, verified = normalize_claim(engine, {'context_sources': retained_context},
+                                      {**replacement, 'sources': retained_facts, 'claim_date': claim_date}, None)
+    except ValueError as error:
+        raise ValueError(message) from error
+    if verified['status'] != saved['status']:
+        raise ValueError(message)
+    return verified
 
 def coverage(inputs, claims, reports):
     """Account for operator-declared targets without claiming semantic completeness."""

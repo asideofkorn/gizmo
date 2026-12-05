@@ -684,6 +684,40 @@ class Evolution:
                                           'rationale': {'type':'string'}}}[work_type]
         return {'type':'object', 'properties':properties, 'required':list(properties), 'additionalProperties':False}
 
+    def _batch_source_blockers(self, state, batch):
+        root_bindings = [
+            ({'work_id': work_id}, state['jobs'][work_id]['inputs'])
+            for work_id in batch['root_work_ids']
+        ]
+        repair_bindings = [
+            ({'repair_id': repair_id}, state['repairs'][repair_id])
+            for repair_id in batch['repair_ids']
+            if state['repairs'][repair_id]['status'] not in ('superseded', 'rolled_back')
+        ]
+        pins = {}
+        for assignment, inputs in root_bindings + repair_bindings:
+            for source in [*inputs['sources'], *inputs.get('context_sources', [])]:
+                key = (source['source_id'], source['revision'], source['locator'])
+                pins.setdefault(key, (source, []))[1].append(assignment)
+        gaps = []
+        entries = list(pins.values())
+        for offset in range(0, len(entries), 16):
+            bounded = entries[offset:offset + 16]
+            evidence = self._sources([source for source, _ in bounded])
+            for (source, owners), checked in zip(bounded, evidence, strict=True):
+                if checked['availability'] != 'available':
+                    gaps.append({**source, 'status': checked['availability'], 'assignments': owners})
+        return gaps
+
+    def _batch_work_blocker(self, state, job):
+        blocker = evolution_batch.followup_blocker(state, job)
+        if blocker or job['type'] not in evolution_batch.FOLLOWUPS:
+            return blocker
+        batch = evolution_batch.active(state, job['domain'])
+        if batch and self._batch_source_blockers(state, batch):
+            return 'Pinned batch evidence is stale or unavailable. Inspect batch blockers before proceeding.'
+        return None
+
     def _nominate(self, state, domain, reason):
         matches, provisional, gaps = self._view(state, domain)
         fingerprint = self._fingerprint(state, domain)
@@ -702,6 +736,11 @@ class Evolution:
         if batch and not evolution_batch.ready(state, batch):
             return {'status': 'deferred', 'batch_id': batch['batch_id'],
                     'blockers': evolution_batch.blockers(state, batch)}
+        if batch:
+            stale_sources = self._batch_source_blockers(state, batch)
+            if stale_sources:
+                return {'status': 'deferred', 'batch_id': batch['batch_id'],
+                        'blockers': {**evolution_batch.blockers(state, batch), 'sources': stale_sources}}
         if not provisional:
             if batch and not gaps:
                 evolution_batch.close(state, batch, 'no_model_gap', reason, now())
@@ -945,7 +984,20 @@ class Evolution:
         # assignment cannot create another copy of every extracted claim.
         if work_type == 'claim-reconcile':
             inputs = {**inputs, 'fingerprint': self._reconciliation_fingerprint(state, domain, inputs)}
-        return self._job(state, work_type, domain, inputs, digest(inputs))
+        key = digest(inputs)
+        work_id = self._job(state, work_type, domain, inputs, key)
+        if not require_available:
+            return work_id
+        # Reviewed abandonment fences the old attempt forever. A cancelled
+        # root published no claim effects and can have a new incarnation.
+        while True:
+            previous = state['jobs'][work_id]
+            batch = state.get('batches', {}).get(previous.get('batch_id'))
+            if previous['status'] != 'cancelled' or not batch or batch['status'] != 'abandoned':
+                return work_id
+            replacement = self._job(state, work_type, domain, inputs, [key, work_id])
+            state['jobs'][replacement].setdefault('replaces_work_id', work_id)
+            work_id = replacement
 
     def enqueue_evolution_work(self, operation_id: str, work_type: str, domain: str,
                                sources: list[dict[str,str]], expected_revision: str,
@@ -1013,8 +1065,12 @@ class Evolution:
             return {'revision': revision, 'domain': domain, 'status': 'not_found'}
         view = evolution_batch.view(state, batch, self.clock(), MAX_ATTEMPTS)
         candidate = state.get('candidates', {}).get(batch.get('candidate_id'))
-        if (candidate and view['next_action'] in ('draft', 'evaluate', 'review', 'review_or_close')
-                and candidate['base_fingerprint'] != self._fingerprint(state, domain)):
+        stale_sources = self._batch_source_blockers(state, batch) if batch['status'] == 'active' else []
+        if stale_sources:
+            view['blockers']['sources'] = stale_sources
+            view['next_action'] = 'reconcile_stale_batch_sources_or_close'
+        elif (candidate and view['next_action'] in ('draft', 'evaluate', 'review', 'review_or_close')
+              and candidate['base_fingerprint'] != self._fingerprint(state, domain)):
             view['next_action'] = 'reconcile_stale_candidate'
         return {'revision': revision, **view}
 
@@ -1039,8 +1095,8 @@ class Evolution:
 
     def _eligible(self, state, job):
         return (self._allowed_work(job) and job['attempt'] < MAX_ATTEMPTS
-                and not evolution_batch.followup_blocker(state, job)
-                and (job['status'] == 'ready' or (job['status'] == 'claimed' and self.clock() >= job['expires_at'])))
+                and (job['status'] == 'ready' or (job['status'] == 'claimed' and self.clock() >= job['expires_at']))
+                and not self._batch_work_blocker(state, job))
 
     def enqueue_identity_reconciliation(self, operation_id: str, expected_revision: str,
                                        judge: str = 'rules', repeats: int = 2, limit: int = 50) -> dict[str, Any]:
@@ -1058,7 +1114,7 @@ class Evolution:
         return {'revision':revision,'eligible':[{'work_id':j['work_id'],'type':j['type']} for j in jobs if self._eligible(state,j)],
                 'in_flight':[{'work_id':j['work_id'],'type':j['type'],'attempt':j['attempt'],'expires_at':j['expires_at']}
                              for j in jobs if j.get('batch_id') and j['status']=='claimed' and j.get('worker')==self.worker_id
-                             and self.clock()<j['expires_at'] and not evolution_batch.followup_blocker(state,j)],
+                             and self.clock()<j['expires_at'] and not self._batch_work_blocker(state,j)],
                 'awaiting_apply':[{'work_id':j['work_id'],'type':j['type']} for j in state.get('jobs',{}).values() if j['status']=='awaiting_apply' and not self.repair_reviewer],
                 'blocked':[{'work_id':j['work_id'],'reason':j.get('reason','attempt budget exhausted')} for j in state.get('jobs',{}).values()
                            if j['status']=='blocked' or (j['status']=='claimed' and self.clock()>=j['expires_at'] and j['attempt']>=MAX_ATTEMPTS)]}
@@ -1094,7 +1150,7 @@ class Evolution:
         def claim(state,job):
             if job['type']=='repair-review' and state['repairs'][job['inputs']['repair_id']].get('proposed_by')==self.worker_id:
                 raise ValueError('A proposer cannot review their own repair.')
-            blocker = evolution_batch.followup_blocker(state, job)
+            blocker = self._batch_work_blocker(state, job)
             if blocker:
                 raise ValueError(blocker)
             if not self._eligible(state, job):raise ValueError('Work item is unavailable or attempt budget exhausted.')
@@ -1131,7 +1187,7 @@ class Evolution:
         _,state=self.store.read();job=state.get('jobs',{}).get(work_id)
         if not job:raise ValueError('Unknown work item.')
         self._owned(job,attempt)
-        blocker = evolution_batch.followup_blocker(state, job)
+        blocker = self._batch_work_blocker(state, job)
         if blocker:
             raise ValueError(blocker)
         if job['spec'].get('context_format')=='server_evaluation_receipt_v1':
@@ -1250,7 +1306,7 @@ class Evolution:
         if not isinstance(result,dict):raise ValueError('Expected structured result.')
         def submit(state,job):
             self._owned(job,attempt)
-            blocker = evolution_batch.followup_blocker(state, job)
+            blocker = self._batch_work_blocker(state, job)
             if blocker:
                 raise ValueError(blocker)
             schema = job['spec'].get('output_schema') or self._result_schema(job['type'])
@@ -1388,6 +1444,8 @@ class Evolution:
             batch = evolution_batch.active(state, candidate['domain'])
             if batch and (candidate_id != batch.get('candidate_id') or not evolution_batch.ready(state, batch)):
                 raise ValueError('The current batch candidate requires settled roots and repairs before review.')
+            if batch and approve and self._batch_source_blockers(state, batch):
+                raise ValueError('Pinned batch evidence is stale or unavailable. Inspect batch blockers before approval.')
             if not approve:
                 repairs=[]
                 if repair_claim_ids:

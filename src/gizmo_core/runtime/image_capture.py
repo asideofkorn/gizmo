@@ -68,6 +68,40 @@ def _png_ends_at_iend(raw):
     return False
 
 
+def _jpeg_ends_at_eoi(raw):
+    # Skip length-prefixed JPEG segments and scan entropy bytes for unstuffed
+    # markers. An EOI inside an APP payload is data, not the end of the image.
+    position, scanning, saw_scan = 2, False, False
+    while position < len(raw):
+        if scanning:
+            position = raw.find(b"\xff", position)
+            if position == -1:
+                return False
+        elif raw[position] != 0xff:
+            return False
+        while position < len(raw) and raw[position] == 0xff:
+            position += 1
+        if position == len(raw):
+            return False
+        marker = raw[position]
+        position += 1
+        if scanning and (marker == 0 or 0xd0 <= marker <= 0xd7):
+            continue
+        if marker == 0xd9:
+            return saw_scan and position == len(raw)
+        if marker == 0x01:
+            continue
+        if marker in (0, 0xd8) or 0xd0 <= marker <= 0xd7 or position + 2 > len(raw):
+            return False
+        length = int.from_bytes(raw[position:position + 2], "big")
+        if length < 2 or position + length > len(raw):
+            return False
+        position += length
+        scanning = marker == 0xda
+        saw_scan = saw_scan or scanning
+    return False
+
+
 def inspect(raw, mime_type):
     _check_size(raw)
     declared = _FORMATS.get(mime_type)
@@ -75,7 +109,7 @@ def inspect(raw, mime_type):
         raise ValueError("Original image signature must match the declared PNG or JPEG MIME type.")
     image_format = declared[0]
     if ((image_format == "PNG" and not _png_ends_at_iend(raw))
-            or (image_format == "JPEG" and not raw.endswith(b"\xff\xd9"))):
+            or (image_format == "JPEG" and not _jpeg_ends_at_eoi(raw))):
         raise ValueError("Original image is truncated or has excess container data.")
     try:
         with Image.open(BytesIO(raw), formats=[image_format]) as image:

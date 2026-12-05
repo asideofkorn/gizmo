@@ -319,8 +319,13 @@ model gaps remain. The batch also closes when the existing contract already
 covers all current claims and there are no source gaps. For unresolved
 evidence or exhausted attempts, an operator may use `close_evolution_batch`
 to abandon the batch, recording a reason and fencing its unfinished work.
-Historical receipts and claims stay accessible under existing permissions.
-No batch automatically grants execution authority or invokes a scheduler.
+Required root and repair pins are rechecked before draft, evaluation and
+completion, including authorized context that was not selected as a claim
+citation. Source changes can require explicit operator abandonment. A later
+batch can admit a cancelled root under a fresh work ID, linked to the previous
+attempt. Successfully completed roots remain deduplicated. Historical receipts
+and claims stay accessible under existing permissions. No batch automatically
+grants execution authority or invokes a scheduler.
 
 Range values can retain their original nested keys, numeric bounds, units
 and qualifiers. A newer drafting assignment can declare a closed object field
