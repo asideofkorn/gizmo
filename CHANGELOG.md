@@ -28,6 +28,9 @@ storage compatibility and rollback so the notes remain useful across jumps.
   Verify the build or commit as well as the reported version when comparing
   development builds. Test a fictional assignment and query its results from
   a separate reader before resuming approved live dispatch.
+- **Optional desktop dispatch.** The [direct-dispatch pilot](REPAIR.md#optional-direct-dispatch-for-codex-desktop-chats)
+  describes how a coordinator can test immediate handoffs between existing
+  Codex desktop chats. Upgrading leaves current schedules in place.
 - **MCP clients.** Adds SDK tool annotations, capture-receipt recovery and
   original PNG and JPEG handling. Hosted approval persistence and resumption
   and deployed image transport still require qualification. Include the

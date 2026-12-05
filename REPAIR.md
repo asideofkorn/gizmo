@@ -214,6 +214,10 @@ execution and source-connector access require testing in the actual account.
    coverage. A missing tool, mismatched digest or unavailable client is a
    blocker for that session. Keep its dispatch paused until reverified.
 
+Review the [optional desktop dispatch pilot](#optional-direct-dispatch-for-codex-desktop-chats)
+if you want to shorten the wait between worker stages. Keep the existing
+dispatch schedule while verifying the upgrade.
+
 To hand the refresh to a coordinating client agent:
 
 > Prepare the Gizmo worker upgrade from **[current build or commit]** to
@@ -239,6 +243,31 @@ Copy this handoff into each worker session after filling the placeholders:
 > Stop after this check. When work is authorized again, follow each
 > assignment's pinned specification, result schema and skill rather than
 > replacing them with these current onboarding instructions.
+
+### Optional direct dispatch for Codex desktop chats
+
+After verifying the upgrade, test one fictional batch with the existing
+proposer and reviewer roles in disposable sessions. Use this option when the
+coordinator has authorized access to the client tools for following up in
+existing chats and waiting for their turns, such as
+`send_message_to_thread` and `wait_threads`.
+
+1. Verify each chat's connection, role and worker ID. Read the sealed batch
+   and send one eligible work ID to an idle chat with the matching role.
+   Keep one active dispatch per chat and record which work ID it received.
+2. Wait for the turn to finish or need attention. Reconcile the result using
+   the Gizmo receipt and `get_evolution_batch`. If delivery is ambiguous or
+   the chat needs approval, check the outstanding dispatch before sending
+   another prompt. A completed desktop turn alone does not advance the batch.
+3. Dispatch the next eligible work ID after Gizmo confirms readiness.
+   Stop when the batch reaches its outcome, has a blocker, or has no eligible
+   work. Contract activation still goes through the operator profile.
+
+An active coordinator can start the next stage as soon as work is ready.
+Initial admissions still need a caller or a separate wake-up mechanism when
+all chats are idle. Keep a slower coordinator check for missed dispatches or
+expired leases if approved. Changing a live schedule is a separate rollout
+decision after the pilot.
 
 ## Entry points and authority
 

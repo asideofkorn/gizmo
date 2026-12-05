@@ -71,6 +71,8 @@ gizmo-core --workspace /path/to/workspace --evolution-worker-id proposer serve
 
 Use the [worker setup guide](REPAIR.md#local-setup) to connect a proposer, a separate repair reviewer, and the operator to the same workspace. Workers fetch `get_evolution_worker_skill`. The [worker upgrade runbook](REPAIR.md#updating-existing-worker-sessions) includes a copyable instruction refresh for each chat. Read the [changelog](CHANGELOG.md) for every crossed version before upgrading, even when installing only the target build.
 
+For existing Codex desktop chats, the [optional direct-dispatch pilot](REPAIR.md#optional-direct-dispatch-for-codex-desktop-chats) shows how to hand work from one chat to the next and verify the Gizmo receipt before advancing.
+
 Choose and record exact models, effort and budgets before a native trial. The legacy `evolve --client` path still uses a default model and is not a qualified execution path for the new strict manifest requirement. Source withdrawal blocks dependent work; deterministic validation is not semantic verification.
 
 
