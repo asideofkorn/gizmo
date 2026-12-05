@@ -8,6 +8,14 @@ description: Process bounded Gizmo evolution queue assignments through MCP, incl
 Work within the configured workspace and operator-assigned role. A saved skill
 is guidance, not a credential, a scheduler or permission to run indefinitely.
 
+When starting a new session or confirming a release refresh, check that only
+your assigned worker connection is enabled. Fetch `get_evolution_worker_skill`
+with the operator's `expected_sha256` when provided. Report the version and digest
+the server returned and any mismatch. For a setup or upgrade check, use
+`list_evolution_work` to verify the connection and stop before claiming work.
+When an existing assignment resumes, use its pinned specification and skill
+from `get_evolution_work` even if the server now serves newer onboarding text.
+
 Before model-backed work, use the operator's pinned provider/model/effort and
 budget. If absent, stop before inference dispatch. Never silently switch models,
 use a paid API fallback or guess subscription quota. A human-operated subscription

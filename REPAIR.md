@@ -7,12 +7,12 @@ judge semantic support; valid source references alone do not prove truth.
 ## Local setup
 
 Use Python 3.12+, Git and a local client that launches stdio MCP servers. This
-section targets dev8's Git-backed evolution queue. The separate `gizmo-context`
+section targets the Git-backed evolution queue. The separate `gizmo-context`
 SQLite refresh queue uses different commands and worker IDs.
 
 ### Install and create a workspace
 
-In the **prepared package root**:
+In the standalone Gizmo checkout containing `pyproject.toml`:
 
 ```sh
 python3.12 -m venv .venv
@@ -20,11 +20,9 @@ python3.12 -m venv .venv
 .venv/bin/gizmo-core --version
 ```
 
-Alternatively, install an inspected `.whl` with pip into your virtual environment.
-A wheel is Python's installable package: runtime code and the worker skill,
-without workspace data. The private development checkout is not a package root.
-There, run `python3 services/gizmo-core/release.py build --out /path/to/releases`
-and `python3 services/gizmo-core/release.py inspect /path/to/package.whl` first.
+You can also install an inspected release wheel into your virtual environment.
+It includes the runtime and worker skill. Record the intended release version
+and build or checkout commit with the installed executable path.
 
 Choose absolute paths and a **new** workspace outside the code repository. These
 commands create an empty store; do not run them against an existing workspace.
@@ -42,7 +40,7 @@ git -C "$GIZMO_WS" commit -m 'Initialize empty Gizmo workspace'
 "$GIZMO_BIN" --workspace "$GIZMO_WS" call discover_evolution
 ```
 
-Expect `core_version: 0.9.0.dev8` and no queued work. Capture and explicit
+Expect the installed target `core_version` and no queued work. Capture and explicit
 extraction/domain/repair requests create jobs; workers do not fabricate them.
 Optional seed schemas remain test fixtures, not an installer feature.
 
@@ -87,7 +85,10 @@ and these arguments:
 ```
 
 Enable only the intended role's connection in each worker session. Inspect `/mcp`
-and available tools before work. The setup is documented by
+and available tools before work. Use the same executable and workspace in the
+separate operator session with arguments
+`["--workspace", "/absolute/path/to/workspace", "--write", "--execute", "serve"]`.
+Keep the operator connection out of both worker sessions. The setup is documented by
 [OpenAI](https://learn.chatgpt.com/docs/extend/mcp); dev8 ordinary ChatGPT worker
 acceptance has not been run. Web ChatGPT uses hosted plugins and does not read
 local config. Gizmo's HTTP adapter omits evolution worker tools, so this release
@@ -174,7 +175,7 @@ Separate reviewer prompt:
 
 ### Verify the connection
 
-Confirm dev8 through an ordinary read connection. Workers should expose
+Confirm the intended Core version through an ordinary read connection. Workers should expose
 `list_evolution_work`, `claim_evolution_work`, `get_evolution_work`,
 `submit_evolution_result` and `get_evolution_worker_skill`, without
 `review_domain_change`, `correct_claim` or general capture tools. Reviewer tools
@@ -186,6 +187,58 @@ versions, citations and correction history. Repair and contract promotion have
 separate receipts. Closing the client stops its local server; leases/checkpoints
 support later recovery. No schedule or always-on agent is installed. Recurring
 execution and source-connector access require testing in the actual account.
+
+### Updating existing worker sessions
+
+1. Record the current build or commit, workspace, worker IDs, skill SHA-256
+   and any in-flight work IDs and attempts. Review the [changelog](CHANGELOG.md)
+   from the installed build through the target, including skipped entries.
+   Pause new dispatch, checkpoint or finish in-flight work under its existing
+   instructions, and record any ambiguous write with its original operation ID.
+2. Stop all MCP processes using the workspace and take a consistent backup
+   before installing the target. Include Git metadata and any private image
+   sidecar. Upgrade every writer before allowing evolution writes again.
+   Resume an existing lease with its original worker ID and attempt when
+   still valid. Leave older job pins and records intact.
+3. Restart the operator and worker connections with the target executable.
+   From an ordinary read connection, verify the target Core version and
+   workspace. On the target build, fetch `get_evolution_worker_skill` and
+   record the expected SHA-256. Refresh any separately saved client skill
+   from those verified bytes. For each session, send the handoff below
+   through an authorized client surface, or paste it into that session.
+   MCP serves instructions to clients, while updating a chat or its saved
+   instructions is a separate client action.
+4. Require a matching acknowledgment from each role before resuming approved
+   dispatch. Test one fictional assignment against a disposable workspace,
+   then use a separate reader to check claims, citations and applicable
+   coverage. A missing tool, mismatched digest or unavailable client is a
+   blocker for that session. Keep its dispatch paused until reverified.
+
+To hand the refresh to a coordinating client agent:
+
+> Prepare the Gizmo worker upgrade from **[current build or commit]** to
+> **[target build or commit]** for **[workspace alias]**. Read the changelog
+> entries across the jump. List the affected connections and roles, the
+> compatibility steps and the expected skill SHA-256 from the target build.
+> Use the runbook to prepare a separate handoff for each existing session.
+> Report verified acknowledgments, unreachable sessions and unresolved
+> leases separately. Apply changes and send handoffs only where authorized.
+
+Copy this handoff into each worker session after filling the placeholders:
+
+> Refresh your Gizmo worker instructions for **[target build or commit]**.
+> Use only **[connection name]** for **[workspace alias]**, with role
+> **[proposer or repair reviewer]** and worker ID **[existing ID]**. Verify
+> that the session exposes the worker tools and has no operator or other role
+> connection enabled. Call `get_evolution_worker_skill` with
+> `expected_sha256` set to **[expected SHA-256]**. Read the returned skill
+> and call `list_evolution_work` without claiming work. Reply with the
+> connection, role, worker ID, observed skill version and SHA-256, and any
+> visible in-flight batch work IDs and attempts. Report anything you cannot
+> verify. An empty list does not establish that earlier unbatched leases ended.
+> Stop after this check. When work is authorized again, follow each
+> assignment's pinned specification, result schema and skill rather than
+> replacing them with these current onboarding instructions.
 
 ## Entry points and authority
 

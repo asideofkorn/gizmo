@@ -228,8 +228,8 @@ whole workspace consistently; SQLite may have WAL sidecars while open. Retain
 operation IDs for exact retries after a lost response. Checkpoints and gaps are
 explicit state, not proof of completed coverage.
 
-To update code, pull reviewed `main` and reinstall in the environment, then
-restart the connection and check discovery again. Existing older workspace
-formats require the explicit backed-up upgrade path in README.md. Never lower a
-format marker. Keep code changes on feature branches and merge through PRs as
-specified in [CONTRIBUTING.md](CONTRIBUTING.md).
+Before reinstalling from a reviewed build, read the [changelog](CHANGELOG.md)
+for each crossed release. Follow the [worker upgrade runbook](REPAIR.md#updating-existing-worker-sessions)
+for Git-backed evolution workers and the [SQLite workspace upgrade](README.md#upgrading-an-earlier-pilot-workspace)
+for the reference profile. Never lower a format marker. Keep code changes on
+feature branches and merge through PRs as specified in [CONTRIBUTING.md](CONTRIBUTING.md).
