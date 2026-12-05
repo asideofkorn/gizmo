@@ -250,9 +250,9 @@ class Store:
         withdrawn inputs' metadata, withdrawn records and tasks, and the original receipts
         that carried their content. Commit IDs held in the state (receipt parents, pinned
         task and event revisions) are remapped, so other receipts and pinned evidence keep
-        working. Reflogs are expired and unreachable objects pruned, and the report confirms
-        the withdrawn content is gone. Refuses, changing nothing, while any other ref can
-        still reach it. Running it again with nothing left to erase changes nothing.
+        working. Withdrawn image originals are removed before the history is rewritten.
+        Reflogs are expired and unreachable objects pruned, and the report confirms
+        the withdrawn content is gone. Refuses while another ref can still reach it.
         """
         tip, previous, state, receipts = self._load()
         withdrawn = dict(state.get("withdrawn_inputs", {}))
@@ -306,17 +306,26 @@ class Store:
             doc = _document(self._blob(commit, self.state_path), self.state_path, commit)
             needed = needed or exposed(doc) > 0
             docs[commit] = scrub(doc)
+        if needed:
+            oldest = commits[0][0]
+            holders = [ref for ref in self._git("for-each-ref", "--contains", oldest, "--format=%(refname)").stdout.decode().split()
+                       if ref != self.ref]
+            for ref in self._git("for-each-ref", "--format=%(refname)").stdout.decode().split():
+                if paths and ref != self.ref and self._git("log", "-1", "--format=%H", ref, "--", *paths).stdout.strip():
+                    holders.append(ref)
+            if holders:
+                raise ValueError("Withdrawn content is still reachable from " + ", ".join(sorted(set(holders)))
+                                 + ". Remove it there first; nothing was changed.")
+        original_ids = sorted(source_id for source_id, row in withdrawn.items()
+                              if row.get("capture_kind") == "original_media")
+        if original_ids:
+            from image_capture import Originals
+            vault = Originals(self)
+            with vault.write_lock():
+                for source_id in original_ids:
+                    vault.erase(source_id)
         if not needed:
             return report
-        oldest = commits[0][0]
-        holders = [ref for ref in self._git("for-each-ref", "--contains", oldest, "--format=%(refname)").stdout.decode().split()
-                   if ref != self.ref]
-        for ref in self._git("for-each-ref", "--format=%(refname)").stdout.decode().split():
-            if paths and ref != self.ref and self._git("log", "-1", "--format=%H", ref, "--", *paths).stdout.strip():
-                holders.append(ref)
-        if holders:
-            raise ValueError("Withdrawn content is still reachable from " + ", ".join(sorted(set(holders)))
-                             + ". Remove it there first; nothing was changed.")
         mapping = {}
 
         def remap(value):

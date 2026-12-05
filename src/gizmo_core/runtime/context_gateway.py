@@ -12,11 +12,15 @@ from uuid import uuid4
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
 from reference_context import Context, initialize, upgrade
+from tool_annotations import mutation_annotations, read_annotations
 
 READS = ('discover', 'get_context', 'list_refresh')
 WRITES = ('register_source', 'record_check', 'save_finding', 'correct_finding',
           'enqueue_refresh', 'claim_refresh', 'get_refresh', 'checkpoint_refresh',
           'review_refresh', 'finish_refresh', 'block_refresh', 'requeue_refresh', 'configure_refresh')
+# Writer-role exposure is separate from whether the call modifies workspace state.
+LEASE_READS = {'get_refresh', 'review_refresh'}
+ADDITIVE = {'register_source', 'enqueue_refresh', 'configure_refresh'}
 INSTRUCTIONS = '''This is a reference-first workspace, not a source archive.
 Start with discover and get_context with a nonempty topic, e.g. query="document export".
 Use discover for orientation and list_refresh for assignments, not an empty query. Use separate authorized source connectors to
@@ -117,7 +121,10 @@ def build_server(root, writable=False, actor=None):
     for name in (*READS, *(WRITES if writable else ())):
         method = getattr(context, name)
         server.argument_fields[name] = set(inspect.signature(method).parameters)
-        server.add_tool(instrument(method, name), name=name, description=method.__doc__, structured_output=True)
+        annotations = (read_annotations() if name in READS or name in LEASE_READS
+                       else mutation_annotations(destructive=name not in ADDITIVE))
+        server.add_tool(instrument(method, name), name=name, description=method.__doc__,
+                        structured_output=True, annotations=annotations)
     return server
 
 

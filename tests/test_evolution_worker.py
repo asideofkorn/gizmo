@@ -112,7 +112,7 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(report["jobs"][0]["error"], "unsupported_spec")
 
     def test_future_or_wrong_kind_spec_versions_block_without_reasoning(self):
-        for kind,version in (("domain-draft",4),("domain-draft",True),("claim-extract",2)):
+        for kind,version in (("domain-draft",5),("domain-draft",True),("claim-extract",2)):
             evo=FakeEvolution((kind,))
             ctx=context(kind);ctx['spec']['version']=version
             with patch.object(evo,'get_evolution_work',return_value=ctx):

@@ -93,7 +93,87 @@ For a deterministic fictional installation check, run:
 The full suite is `.venv/bin/python run_tests.py`. Neither command starts model
 inference or reads your work sources.
 
+### Check MCP hints and diagnose approval behavior
+
+Discovery, context lookups and lease-scoped context reads advertise
+`readOnlyHint: true` through MCP `tools/list`. Mutations still require their
+original writer or reviewer role, revision or lease, and operation ID. The
+idempotency hint applies to exact operation-ID retries in the same authorized
+scope. The host decides whether to prompt and how long permission persists.
+
+Use these checks with the installed build:
+
+```sh
+.venv/bin/python -m unittest discover -s tests -p test_tool_annotations.py
+.venv/bin/python tests/test_approval_diagnostics.py
+```
+
+The first command checks actual SDK responses for the Core read, write, execute,
+worker, proposer and repair-reviewer profiles and both reference-first profiles.
+The second uses the same SDK with a temporary fictional workspace and a scripted
+reference approval policy. Its JSON records distinguish request, prompt, response,
+acceptance, dispatch, MCP result, durable readback and client acknowledgment.
+Sequence numbers provide causal order within the fixture. `commit_verified`
+records when durable readback occurred and carries no claim about the server's
+commit timestamp. The fixture exercises one-time, conversation and persistent
+scope, repeated responses, pending requests invalidated by a new turn or
+reconnect, and cancellation.
+
+Desktop and hosted approval behavior require a separately authorized run in a
+disposable client and fictional workspace. Record the client build, account mode,
+transport, server identity and reported Core version. After the host refreshes
+tool metadata, request `discover` then `get_context`, followed by an explicitly
+requested fictional `capture_input` on an authorized writer profile. Exercise
+only scopes the host actually offers. Check UI classification, whether the
+pending call resumes, whether the next tool invocation prompts, and whether
+permission crosses a new turn, conversation or reconnect. In separate runs,
+cancel or replace a pending request and try a delayed response. Correlate
+conversation, turn, request, approval target, tool-call ID and opaque operation ID
+with actual server results when available. Preserve sanitized metadata only.
+Score invocation, storage readback and acknowledgment independently. Record
+unavailable host events as unobserved.
+
 ## 5. Run a small useful pilot
+
+### Verify capture and recover a missing acknowledgment
+
+Use `find_input_captures(source_url, requested_capture)` before repeating a
+website capture. A URL-only input is a `reference`, even when an older record
+declares another coverage value. `excerpt`, `summary`, `user_description`,
+`retained_text` and `original_media` are distinct outcomes. For page text,
+use `requested_capture="retained_text"`. Report a reference or excerpt and
+the remaining capture work if a page is inaccessible or only partly available.
+The server verifies the stored text hash. Completeness of the external source
+depends on the evidence the client fetched and the coverage it declared.
+
+For enriched or changed source text, retain a new input with
+`version_of_source_id` pointing at the previous same-URL record. Keep each
+version's own authorship, coverage and content hash. If verified coverage and
+content already match the request, report the existing record.
+
+After an ambiguous write, call `get_capture_receipt` with the original
+operation ID. A captured result identifies the published revision, input and
+actual coverage. A missing receipt means no matching capture was visible at
+that revision. If the request is still pending, its outcome remains unknown.
+For an authorized retry, use the identical operation ID and original
+arguments. Never assign a second ID to the same attempted effect.
+
+### Keep an original image
+
+`capture_image` supports PNG and JPEG through a permitted local path or as
+standard base64 on a compatible MCP connection. Both modes accept at most
+524,288 decoded bytes. Inline data takes up to 699,052 base64 characters,
+plus the MCP request envelope. A host or proxy can impose a smaller limit.
+Core validates the declared MIME, image structure and decoder bounds, then
+stores the unchanged bytes in a private directory under the workspace's
+Git metadata. Git tracks the source, hash and receipt. Keep OCR and other
+interpretations as separate sourced records.
+
+Use `get_image_original(source_id)` on an authorized connection for
+hash-verified readback. Use the original operation ID to recover an interrupted
+capture. Git alone cannot restore original bytes. Back up the
+workspace's private original directory with its Git metadata. After a
+withdrawal, the original becomes inaccessible through Core.
 
 Choose three narrow questions whose answers you can verify: one direct lookup,
 one requiring two related sources, and one exception or later correction. Start
@@ -148,8 +228,8 @@ whole workspace consistently; SQLite may have WAL sidecars while open. Retain
 operation IDs for exact retries after a lost response. Checkpoints and gaps are
 explicit state, not proof of completed coverage.
 
-To update code, pull reviewed `main` and reinstall in the environment, then
-restart the connection and check discovery again. Existing older workspace
-formats require the explicit backed-up upgrade path in README.md. Never lower a
-format marker. Keep code changes on feature branches and merge through PRs as
-specified in [CONTRIBUTING.md](CONTRIBUTING.md).
+Before reinstalling from a reviewed build, read the [changelog](CHANGELOG.md)
+for each crossed release. Follow the [worker upgrade runbook](REPAIR.md#updating-existing-worker-sessions)
+for Git-backed evolution workers and the [SQLite workspace upgrade](README.md#upgrading-an-earlier-pilot-workspace)
+for the reference profile. Never lower a format marker. Keep code changes on
+feature branches and merge through PRs as specified in [CONTRIBUTING.md](CONTRIBUTING.md).

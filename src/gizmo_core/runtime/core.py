@@ -1,16 +1,22 @@
 """Local, workspace-scoped capability layer shared by CLI and MCP."""
+import base64
 from datetime import date, datetime, timezone
 import hashlib
 import json
 from pathlib import Path
 import re
 from typing import Annotated, Any, get_args, Literal
+from urllib.parse import urlsplit
 
 from pydantic import Field
 
 from core_version import VERSION
 import entity_domain
 import file_import
+import image_capture
+from image_capture import ImageMime
+import input_capture
+from input_capture import CaptureKind
 import inventory_domain
 from guidance import planning_query, task_guidance
 import recipe_domain
@@ -20,7 +26,7 @@ from store import Store, Conflict
 
 InputType = Literal["external-article", "call-transcript", "observation", "feature-request",
                     "support-ticket", "research", "recipe", "file"]
-InputCoverage = Literal["full", "excerpt", "summary", "user_description"]
+InputCoverage = Literal["full", "excerpt", "summary", "user_description", "reference"]
 Sensitivity = Literal["normal", "sensitive"]
 
 # Domains with Core-owned meaning. Records in any other domain stay usable but are
@@ -36,10 +42,11 @@ _LOCAL_PATH = re.compile(r"(?:^|[\s:=])(?:~/|/(?:Users|home|tmp|var|private|Volu
 _ID_SHAPED = re.compile(r"\S*[0-9a-f]{12,}\S*")
 
 
-READS = ("discover", "get_context", "list_tasks", "find_tasks", "resolve_entity", "identity_questions")
+READS = ("discover", "get_context", "list_tasks", "find_tasks", "resolve_entity", "identity_questions",
+         "get_capture_receipt", "find_input_captures", "get_image_original")
 WRITES = ("capture_entity", "confirm_identity", "capture_file", "capture_task", "set_task_status", "update_task", "capture_input", "withdraw_input", "capture_observation",
           "record_decision", "record_feedback", "correct_record", "withdraw_record", "propose_operation",
-          "report_outcome", "propose_improvement")
+          "report_outcome", "propose_improvement", "capture_image")
 CORRECTABLE = ("subject", "text", "sources", "status", "rationale", "alternatives", "proposed_by", "decided_by",
                "verification")
 IDENTITY_NOTE = ("Some entities here may be the same as another handle (open_identity). If the answer depends on "
@@ -410,11 +417,12 @@ class Core:
                       content: str, coverage: InputCoverage, author: str, captured: str,
                       tags: Annotated[list[str], Field(min_length=1)], expected_revision: str,
                       source_url: str | None = None, sensitivity: Sensitivity = "normal",
-                      media_note: str | None = None) -> dict[str, Any]:
+                      media_note: str | None = None, version_of_source_id: str | None = None) -> dict[str, Any]:
         """Preserve the supplied raw text, its attribution, and the extent of capture.
 
-        Core stores text only. Transcribe screenshots, photos, audio and video faithfully into content,
-        and describe the supplied media that was not kept in media_note.
+        This tool stores text. Use reference coverage for a URL alone. Excerpts, summaries and
+        transcriptions have different coverage from whole source text or original-media bytes.
+        Use version_of_source_id to link enriched or changed text from the same source URL.
 
         captured is the date the original material was created or recorded (for a call,
         the call date), not the import date; Core records the import date as ingested.
@@ -446,6 +454,9 @@ class Core:
         if media_note is not None:
             _required(media_note, "media note")
             metadata["media_note"] = media_note
+        if version_of_source_id is not None:
+            _required(version_of_source_id, "previous source ID")
+            metadata["version_of_source_id"] = version_of_source_id
 
         # This digest identifies a single capture, including when multiple captures
         # of the same URL or title contain different evidence.
@@ -454,13 +465,76 @@ class Core:
         body = content.encode("utf-8")
         fields = {"source_id": source_id, "path": path, "domain": "inputs", **metadata,
                   "content_sha256": hashlib.sha256(body).hexdigest()}
-        def apply(state, revision):
-            return _put_input(state, operation_id, metadata, body, fields)
-        return self._write(operation_id, {"tool": "capture_input", **fields}, expected_revision, apply)
+        actual = input_capture.kind(fields, content)
 
-    def _read_local(self, path):
+        def apply(state, revision):
+            if coverage == "reference" and (source_url is None or input_capture.link_only(content) != source_url):
+                raise ValueError("Reference coverage requires a URL-only body matching source_url.")
+            if coverage in {"full", "excerpt", "summary"} and actual == "reference":
+                raise ValueError("A URL alone has reference coverage. Supply retained source text for this coverage.")
+            if version_of_source_id is not None:
+                previous = state.get("inputs", {}).get(version_of_source_id)
+                if previous is None or source_url is None or previous.get("source-url") != source_url:
+                    raise ValueError("An enrichment or new version must link to an existing input with the same source URL.")
+                old_kind = input_capture.kind(previous, input_capture.input_body(state, previous))
+                if previous["content_sha256"] == fields["content_sha256"] and old_kind == actual:
+                    raise ValueError("This version retains the same input. Report the existing capture.")
+            return _put_input(state, operation_id, metadata, body, fields)
+        receipt = self._write(operation_id, {"tool": "capture_input", **fields}, expected_revision, apply)
+        if receipt["result"]["status"] == "captured":
+            receipt["result"] = input_capture.describe(receipt["result"], content)
+        return receipt
+
+    def get_capture_receipt(self, operation_id: str, requested_capture: CaptureKind | None = None) -> dict[str, Any]:
+        """Check whether the original operation ID has a durable, readable capture in this workspace.
+
+        A missing receipt is a snapshot observation, not proof that a pending call failed.
+        On an authorized retry, reuse the identical operation ID and original arguments.
+        """
+        _required(operation_id, "operation ID")
+        revision, _, state, receipts = self.store._load()
+        record = receipts.get(operation_id)
+        source_id = record["result"].get("source_id") if record else None
+        rows = state.get("inputs", {})
+        withdrawn = state.get("withdrawn_inputs", {})
+        row = rows.get(source_id) or withdrawn.get(source_id)
+        if not row or row.get("operation_id") != operation_id:
+            return {"revision": revision, "operation_id": operation_id, "status": "not_found"}
+        receipt = self.store._receipt(operation_id, record, revision, receipts)
+        if source_id in rows:
+            checked = self._verified_capture(state, row, requested_capture)
+            reports = ("status", "capture_kind", "requested_capture", "satisfies_requested_capture",
+                       "original_integrity")
+            receipt["result"] = {**receipt["result"], **{key: checked[key] for key in reports if key in checked}}
+        return {"revision": revision, "operation_id": operation_id,
+                "status": receipt["result"]["status"], "receipt": receipt}
+
+    def find_input_captures(self, source_url: str, requested_capture: CaptureKind | None = None) -> dict[str, Any]:
+        """Find prior captures by exact source URL and report their verified stored coverage."""
+        _required(source_url, "source URL")
+        revision, state = self.store.read()
+        rows = [row for row in state.get("inputs", {}).values() if row.get("source-url") == source_url]
+        matches = [self._verified_capture(state, row, requested_capture) for row in rows[:SEARCH_LIMIT]]
+        return {"revision": revision, "status": "matches" if matches else "no_match",
+                "matches": matches, "truncated": len(rows) > SEARCH_LIMIT}
+
+    def _verified_capture(self, state, row, requested):
+        content = input_capture.input_body(state, row)
+        capture = input_capture.describe(row, content, requested)
+        if capture["capture_kind"] == "original_media":
+            try:
+                image_capture.Originals(self.store).read(row["source_id"], row["original_image"])
+            except image_capture.OriginalUnavailable:
+                capture.update(status="original_unavailable", original_integrity="unavailable")
+                if requested is not None:
+                    capture["satisfies_requested_capture"] = False
+            else:
+                capture["original_integrity"] = "verified"
+        return capture
+
+    def _allowed_local_file(self, path, unavailable, outside):
         if not self.file_roots:
-            raise PermissionError("This connection can't read files from disk. Send the file's text as content.")
+            raise PermissionError(unavailable)
         given = Path(path).expanduser()
         if not given.is_absolute():
             raise ValueError("Give the file's absolute path.")
@@ -470,10 +544,16 @@ class Core:
             raise ValueError("There is no file at that path.") from None
         root = next((r for r in self.file_roots if resolved.is_relative_to(r)), None)
         if root is None or not resolved.is_file():
-            raise PermissionError("Core reads files only inside the user's own folders. Send the text as content.")
+            raise PermissionError(outside)
         inside = resolved.relative_to(root).parts
         if any(part.startswith(".") for part in inside) or inside[:1] == ("Library",):
             raise PermissionError("Core doesn't read hidden folders or application data.")
+        return resolved
+
+    def _read_local(self, path):
+        resolved = self._allowed_local_file(
+            path, "This connection can't read files from disk. Send the file's text as content.",
+            "Core reads files only inside the user's own folders. Send the text as content.")
         if resolved.suffix.casefold() not in file_import.EXTENSIONS:
             raise ValueError("Core reads text exports only: " + ", ".join(sorted(file_import.EXTENSIONS)) + ".")
         if resolved.stat().st_size > file_import.MAX_FILE_BYTES:
@@ -482,6 +562,108 @@ class Core:
             return resolved.read_text("utf-8-sig")
         except UnicodeDecodeError:
             raise ValueError("Core keeps UTF-8 text files only.") from None
+
+    def capture_image(self, operation_id: str, expected_revision: str, mime_type: ImageMime,
+                      source_url: str | None = None, source_revision: str | None = None,
+                      path: str | None = None, data_base64: str | None = None,
+                      filename: str | None = None, title: str | None = None, author: str | None = None,
+                      captured: str | None = None, sensitivity: Sensitivity = "normal",
+                      version_of_source_id: str | None = None) -> dict[str, Any]:
+        """Retain authorized original PNG or JPEG bytes with an exact receipt.
+
+        Supply one permitted local path or standard base64. Limit: 524,288 decoded
+        bytes or 699,052 base64 characters. Remote profiles accept inline bytes only.
+        The source URL and revision identify provenance; Core never fetches the URL.
+        Retrieve the original by its source ID. Keep interpretations in separately
+        sourced observations. A version link must match an existing source URL.
+        """
+        if not self.writable:
+            raise PermissionError("This workspace connection is read-only.")
+        _required(operation_id, "operation ID")
+        _required(expected_revision, "expected revision")
+        if (data_base64 is None) == (path is None):
+            raise ValueError("Supply exactly one of path or data_base64.")
+        if path is not None:
+            resolved = self._allowed_local_file(
+                path, "This profile accepts inline images only; send data_base64.",
+                "This image path is outside the allowed local folders.")
+            try:
+                raw = image_capture.read_file(resolved)
+            except OSError:
+                raise ValueError("The permitted local image could not be read.") from None
+            filename = filename or resolved.name
+        else:
+            raw = image_capture.decode_inline(data_base64)
+        original = image_capture.inspect(raw, mime_type)
+        if filename is not None:
+            filename = Path(filename.replace("\\", "/")).name
+        metadata = {
+            "title": title or filename or "Original image", "role": "raw-input", "type": "file",
+            "coverage": "full", "capture_kind": "original_media", "author": author or "not stated",
+            "tags": ["image"], "status": "captured", "sensitivity": sensitivity,
+            "original_image": original,
+        }
+        if sensitivity not in get_args(Sensitivity):
+            raise ValueError("Expected normal or sensitive.")
+        if source_url is not None:
+            parsed = urlsplit(source_url)
+            if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username is not None:
+                raise ValueError("Supply an absolute HTTP(S) source URL without embedded credentials.")
+        for name, value, limit in (
+            ("title", metadata["title"], 300), ("author", metadata["author"], 200),
+            ("filename", filename, 255), ("source-url", source_url, 2048),
+            ("source_revision", source_revision, 200), ("version_of_source_id", version_of_source_id, 100),
+        ):
+            if value is not None:
+                _required(value, name)
+                if len(value) > limit or any(ord(character) < 32 for character in value):
+                    raise ValueError(f"Supply a single-line {name} of at most {limit} characters.")
+                metadata[name] = value
+        capture_date = captured or _today()
+        if date.fromisoformat(capture_date).isoformat() != capture_date:
+            raise ValueError("Use a YYYY-MM-DD capture date.")
+
+        source_id = "input-" + hashlib.sha256(operation_id.encode()).hexdigest()
+        fields = {**metadata, "captured": capture_date, "source_id": source_id, "domain": "inputs",
+                  "path": f"inputs/{capture_date}-{source_id}.md",
+                  "content_sha256": hashlib.sha256(b"").hexdigest()}
+        vault = image_capture.Originals(self.store)
+
+        def apply(state, _revision):
+            if version_of_source_id is not None:
+                previous = state.get("inputs", {}).get(version_of_source_id)
+                if not previous or not source_url or previous.get("source-url") != source_url:
+                    raise ValueError("A new image version must link to an existing input with the same source URL.")
+                if previous.get("original_image", {}).get("sha256") == original["sha256"]:
+                    raise ValueError("These original bytes are already retained. Report the existing version.")
+            # Publish bytes first. Until Git commits their metadata, no reader can
+            # address them. An interrupted identical call reuses the same bytes.
+            vault.put(source_id, raw, original)
+            row = _put_input(state, operation_id, {**metadata, "captured": capture_date}, b"", fields)
+            return {key: value for key, value in row.items() if key != "path"}
+
+        payload = {"tool": "capture_image", **metadata, "captured": captured}
+        with vault.write_lock():
+            receipt = self._write(operation_id, payload, expected_revision, apply)
+            if receipt["result"]["status"] == "captured":
+                vault.read(source_id, original)
+                receipt["result"]["original_integrity"] = "verified"
+        return receipt
+
+    def get_image_original(self, source_id: str) -> dict[str, Any]:
+        """Read verified original bytes for an active image source in this workspace."""
+        _required(source_id, "source ID")
+        revision, _, state, receipts = self.store._load()
+        row = state.get("inputs", {}).get(source_id)
+        if not row or row.get("capture_kind") != "original_media":
+            raise ValueError("Supply the source ID of an active original image in this workspace.")
+        input_capture.input_body(state, row)
+        original = row["original_image"]
+        raw = image_capture.Originals(self.store).read(source_id, original)
+        operation_id = row["operation_id"]
+        receipt = self.store._receipt(operation_id, receipts[operation_id], revision, receipts)
+        return {"source_id": source_id, "revision": receipt["revision"], "original_image": original,
+                "original_integrity": "verified", "data_base64": base64.b64encode(raw).decode("ascii")}
 
     def capture_file(self, operation_id: str, expected_revision: str, content: str | None = None,
                      path: str | None = None, filename: str | None = None, title: str | None = None,
@@ -573,11 +755,7 @@ class Core:
         rows = [inputs[query]] if exact else inputs.values()
         ranked = []
         for row in rows:
-            raw = state.read_bytes(row["path"])
-            _, delimiter, body = raw.partition(b"\n---\n")
-            if not delimiter or hashlib.sha256(body).hexdigest() != row["content_sha256"]:
-                raise ValueError("Raw input differs from captured evidence.")
-            content = body.decode("utf-8")
+            content = input_capture.input_body(state, row)
             heading = _terms(" ".join([row["title"], row["author"], *row["tags"]]))
             words = _terms(content)
             # Generic question words never make a record a candidate on their own.
@@ -588,8 +766,10 @@ class Core:
         matches = []
         for _, row, content, words in ranked[:SEARCH_LIMIT]:
             receipt = self.store.receipt(row["operation_id"])
-            result = {**row, "revision": receipt["revision"]}
+            result = input_capture.describe({**row, "revision": receipt["revision"]}, content)
             if exact:
+                if result["capture_kind"] == "original_media":
+                    result = self._verified_capture(state, result, None)
                 result["content"] = content
             else:
                 result["matched_terms"] = sorted(topic & words)
@@ -620,6 +800,8 @@ class Core:
             tomb = {"source_id": source_id, "domain": "inputs", "status": "withdrawn", "path": row["path"],
                     "content_sha256": row["content_sha256"], "operation_id": row["operation_id"],
                     "withdrawn_by": operation_id, "withdrawn_at": _today(), "reason": reason}
+            if row.get("capture_kind") == "original_media":
+                tomb["capture_kind"] = "original_media"
             tasks = sorted(t["task_id"] for t in task_domain.rows(state, rev).values() if t["source_id"] == source_id)
             records = sorted(e["source_id"] for e in state.get("events", {}).values() if source_id in e["sources"])
             entities = entity_domain.derived(state, source_id)
@@ -650,7 +832,12 @@ class Core:
         payload = {"tool": "withdraw_input", "source_id": source_id, "reason": reason}
         if include_dependents:
             payload["include_dependents"] = True
-        return self._write(operation_id, payload, expected_revision, apply)
+        receipt = self._write(operation_id, payload, expected_revision, apply)
+        if receipt["result"].get("capture_kind") == "original_media":
+            vault = image_capture.Originals(self.store)
+            with vault.write_lock():
+                vault.erase(source_id)
+        return receipt
 
     def withdraw_record(self, operation_id: str, record_id: str, reason: str,
                         expected_revision: str) -> dict[str, Any]:
