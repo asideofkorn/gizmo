@@ -94,8 +94,9 @@ class CaptureTests(unittest.IsolatedAsyncioTestCase):
         capture = self.core.capture_input
         with self.assertRaisesRegex(ValueError, "URL alone"):
             capture(**arguments("op-reject", self.seed, "[Fictional lesson](" + URL + ")", "full"))
-        with self.assertRaisesRegex(ValueError, "URL alone"):
-            capture(**arguments("op-reject-multiple", self.seed, URL + "\n\n" + URL, "full"))
+        for links in (URL + "\n\n" + URL, f"{URL} {URL}", f"- {URL}\n1. [Lesson]({URL})"):
+            with self.subTest(links=links), self.assertRaisesRegex(ValueError, "URL alone"):
+                capture(**arguments("op-reject-multiple", self.seed, links, "full"))
         original = capture(**arguments("op-ref", self.seed, coverage="user_description"))
         first = original["result"]["source_id"]
         self.assertEqual(original["result"]["capture_kind"], "reference")

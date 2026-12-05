@@ -7,6 +7,9 @@ from typing import Literal
 CaptureKind = Literal["reference", "excerpt", "summary", "user_description", "retained_text", "original_media"]
 _WEB_LINK = re.compile(r"https?://[^\s<>]+", re.IGNORECASE)
 _MARKDOWN_LINK = re.compile(r"\[[^\]\n]*\]\((https?://[^\s<>]+)\)", re.IGNORECASE)
+_LINK_TOKEN = re.compile(r"\[[^\]\n]*\]\(https?://[^\s<>]+\)|<https?://[^\s<>]+>|https?://[^\s<>]+",
+                         re.IGNORECASE)
+_LIST_MARKER = re.compile(r"^(?:[-*+]|\d+[.)])\s+")
 
 
 def link_only(content):
@@ -17,11 +20,17 @@ def link_only(content):
     return link if _WEB_LINK.fullmatch(link) else None
 
 
+def _reference_line(line):
+    text = _LIST_MARKER.sub("", line.strip(), count=1)
+    remainder, links = _LINK_TOKEN.subn("", text)
+    return links > 0 and not remainder.strip(" \t,;|")
+
+
 def kind(row, content):
     if row.get("capture_kind") == "original_media":
         return "original_media"
     lines = [line for line in content.splitlines() if line.strip()]
-    if lines and all(link_only(line) for line in lines):
+    if lines and all(_reference_line(line) for line in lines):
         return "reference"
     coverage = row["coverage"]
     return "retained_text" if coverage == "full" else coverage

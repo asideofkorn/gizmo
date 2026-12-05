@@ -171,7 +171,7 @@ interpretations as separate sourced records.
 
 Use `get_image_original(source_id)` on an authorized connection for
 hash-verified readback. Use the original operation ID to recover an interrupted
-capture. Git alone cannot restore large binary originals; back up the
+capture. Git alone cannot restore original bytes. Back up the
 workspace's private original directory with its Git metadata. After a
 withdrawal, the original becomes inaccessible through Core.
 
