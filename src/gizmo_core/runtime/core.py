@@ -16,6 +16,7 @@ import file_import
 import image_capture
 from image_capture import ImageMime
 import input_capture
+import request_metrics
 from input_capture import CaptureKind
 import inventory_domain
 from guidance import planning_query, task_guidance
@@ -37,13 +38,13 @@ PASSAGES_PER_SOURCE = 3
 # Question words that carry no topic. Coverage is judged on the remaining terms.
 GENERIC_TERMS = {"about", "agree", "agreed", "any", "anything", "decide", "decided", "decision", "discuss",
                  "discussed", "know", "mention", "mentioned", "my", "our", "plan", "planned", "remember",
-                 "said", "say", "talk", "talked", "tell", "think", "thought", "was", "were", "with", "you"}
+                 "said", "say", "talk", "talked", "tell", "think", "thought", "was", "were", "with", "you", "recently", "saved", "give", "person", "persons", "role", "roles"}
 _LOCAL_PATH = re.compile(r"(?:^|[\s:=])(?:~/|/(?:Users|home|tmp|var|private|Volumes)/|file:/)|^/")
 _ID_SHAPED = re.compile(r"\S*[0-9a-f]{12,}\S*")
 
 
 READS = ("discover", "get_context", "list_tasks", "find_tasks", "resolve_entity", "identity_questions",
-         "get_capture_receipt", "find_input_captures", "get_image_original")
+         "get_capture_receipt", "find_input_captures", "get_image_original", "get_input_passage")
 WRITES = ("capture_entity", "confirm_identity", "capture_file", "capture_task", "set_task_status", "update_task", "capture_input", "withdraw_input", "capture_observation",
           "record_decision", "record_feedback", "correct_record", "withdraw_record", "propose_operation",
           "report_outcome", "propose_improvement", "capture_image")
@@ -70,7 +71,7 @@ def _domain(value):
 
 def _terms(value: str) -> set[str]:
     return set(re.findall(r"\w+", value.casefold())) - {
-        "a", "and", "did", "do", "for", "in", "is", "of", "on", "the", "this", "to", "we", "what"
+        "a", "an", "and", "are", "can", "did", "do", "does", "each", "for", "from", "has", "have", "how", "i", "in", "is", "it", "me", "of", "on", "the", "their", "this", "to", "we", "what", "when", "where", "which", "who", "will", "with"
     }
 
 
@@ -234,9 +235,11 @@ class Core:
                 and "AGENTS.md" in state.paths("AGENTS.md")
                 and b"personal/inventory/AGENTS.md" in state.read_bytes("AGENTS.md"))
 
-    def get_context(self, query: str, domain: str = "all") -> dict[str, Any]:
+    def get_context(self, query: str, domain: str = "all", limit: int = 20, offset: int = 0) -> dict[str, Any]:
         """Find candidate records and linked observations inside the configured workspace."""
         _required(query, "query")
+        if type(limit) is not int or not 1 <= limit <= 100 or type(offset) is not int or offset < 0:
+            raise ValueError("Use limit 1–100 and a nonnegative offset.")
         domain = _domain(domain)
         revision, state = self.store.read()
         # Exact contract queries use query_domain. This bridge lets ordinary discovery/search
@@ -247,24 +250,38 @@ class Core:
                            " ".join(sorted(_terms(query) - GENERIC_TERMS)) or query)
         for attempt in range(2):
             evolved_matches = []
+            evolution_truncated = False
             evolution_domains = set(registry.get("domains", [])) | set(registry.get("provisional_domains", []))
+            changed = False
             for candidate in sorted(evolution_domains if domain == "all" else {domain} & evolution_domains):
-                view = evolution.query_domain(candidate, query=evolution_query)
-                if view["revision"] != registry["revision"]:
+                page_offset = 0
+                while True:
+                    view = evolution.query_domain(candidate, query=evolution_query,
+                                                  limit=min(100, offset + limit), offset=page_offset)
+                    if view["revision"] != registry["revision"]:
+                        changed = True
+                        break
+                    evolved_matches.extend({**row, "kind": "evolution_claim", "domain_status": "registered"}
+                                           for row in view.get("matches", []))
+                    evolved_matches.extend({**row, "kind": "evolution_claim", "domain_status": "provisional"}
+                                           for row in view.get("provisional", []))
+                    following = view.get("next_offset")
+                    if following is None:
+                        break
+                    if following >= offset + limit:
+                        evolution_truncated = True
+                        break
+                    page_offset = following
+                if changed:
                     break
-                evolved_matches.extend({**row, "kind": "evolution_claim", "domain_status": "registered"}
-                                       for row in view.get("matches", []))
-                evolved_matches.extend({**row, "kind": "evolution_claim", "domain_status": "provisional"}
-                                       for row in view.get("provisional", []))
-            else:
+            if not changed:
                 break
             if attempt:
                 raise Conflict("Evolution revision changed during search; retry the read.")
             registry = evolution.discover_evolution(include_details=False)
         matches = []
         errors = {}
-        truncated = len(evolved_matches) > SEARCH_LIMIT
-        evolved_matches = evolved_matches[:SEARCH_LIMIT]
+        truncated = evolution_truncated
         if _ID_SHAPED.fullmatch(query.strip()) and not self._known_id(state, revision, query.strip()) and not evolved_matches:
             # An exact identifier that this workspace never issued is a miss, not a fuzzy search.
             return {"revision": revision, "status": "no_match", "matches": [], "domain_errors": errors,
@@ -278,10 +295,20 @@ class Core:
                 if domain == "recipes":
                     raise
                 errors["recipes"] = str(exc)
+        canonical_candidates = []
+        if domain == "recipes":
+            saved, saved_truncated = self._raw_inputs(state, query, with_truncation=True, input_type="recipe", limit=offset + limit)
+            canonical_exact = any(row.get("kind") == "recipe" and
+                (row.get("match_kind") == "name_or_alias" or (bool(row.get("name")) and row["name"].casefold() in query.casefold()) or row.get("id") == query)
+                for row in matches)
+            if saved and not canonical_exact:
+                canonical_candidates = matches
+                matches = [{**row, "retrieval_role": "saved_input_fallback", "canonical_status": "not_established"} for row in saved]
+                truncated = truncated or saved_truncated
         if domain in ("all", "entities"):
             matches.extend(entity_domain.search(state, revision, query))
         if domain in ("all", "inputs"):
-            found, inputs_truncated = self._raw_inputs(state, query, with_truncation=True)
+            found, inputs_truncated = self._raw_inputs(state, query, with_truncation=True, limit=offset + limit)
             truncated = truncated or inputs_truncated
             matches.extend(found)
         if domain in ("all", "tasks"):
@@ -332,8 +359,23 @@ class Core:
         elif matches:
             # Every candidate lacks at least one topic term: report it, do not substitute it.
             status = "partial"
+        native_candidates = {id(row) for row in domain_matches if row.get("match_kind") != "lexical_overlap"}
+        matches.sort(key=lambda row: (
+            0 if query.strip() in (row.get("source_id"), row.get("id"), row.get("claim_id")) else
+            1 if id(row) in native_candidates else 2,
+            -len(row.get("matched_terms", [])), str(row.get("source_id", ""))))
+        total = len(matches)
+        more = total > offset + limit or truncated
+        matches = matches[offset:offset + limit]
         result = {"revision": revision, "status": status, "matches": matches, "domain_errors": errors,
-                  "capabilities": self._capabilities()}
+                  "capabilities": self._capabilities(), "answer_sufficiency": "not_assessed",
+                  "total_candidates_at_least": total, "offset": offset, "limit": limit,
+                  "next_offset": offset + limit if more else None,
+                  "scope_note": "Candidate retrieval within requested scope; no match is not global absence."}
+        if canonical_candidates:
+            result["canonical_candidates"] = [{"source_id": row["source_id"], "name": row.get("name"),
+                "relevance": "lexical_alternative_not_established_as_requested_recipe"} for row in canonical_candidates]
+        truncated = more or offset > 0
         if evolved_matches:
             result["evolution_revision"] = registry["revision"]
         if truncated:
@@ -741,7 +783,8 @@ class Core:
             return result
         return self._write(operation_id, {"tool": "capture_file", **fields}, expected_revision, apply)
 
-    def _raw_inputs(self, state, query, with_truncation=False):
+    @request_metrics.measured("input_retrieval", "input_scans")
+    def _raw_inputs(self, state, query, with_truncation=False, input_type=None, limit=SEARCH_LIMIT):
         inputs = state.get("inputs", {})
         withdrawn = state.get("withdrawn_inputs", {})
         if query in withdrawn:
@@ -755,6 +798,8 @@ class Core:
         rows = [inputs[query]] if exact else inputs.values()
         ranked = []
         for row in rows:
+            if input_type is not None and row.get("type") != input_type:
+                continue
             content = input_capture.input_body(state, row)
             heading = _terms(" ".join([row["title"], row["author"], *row["tags"]]))
             words = _terms(content)
@@ -764,7 +809,7 @@ class Core:
                 ranked.append((score, row, content, (heading | words)))
         ranked.sort(key=lambda item: -item[0])
         matches = []
-        for _, row, content, words in ranked[:SEARCH_LIMIT]:
+        for _, row, content, words in ranked[:limit]:
             receipt = self.store.receipt(row["operation_id"])
             result = input_capture.describe({**row, "revision": receipt["revision"]}, content)
             if exact:
@@ -779,9 +824,46 @@ class Core:
                     result["excerpt"] = content[:400]
                 else:
                     result["read_more"] = READ_MORE
+            if result["capture_kind"] != "original_media":
+                result["expansion"] = {"tool": "get_input_passage", "source_id": row["source_id"],
+                    "revision": receipt["revision"], "total_lines": len(content.splitlines()),
+                    "max_lines": 200, "max_characters": 20000}
             matches.append(result)
-        truncated = len(ranked) > SEARCH_LIMIT
+        truncated = len(ranked) > limit
         return (matches, truncated) if with_truncation else matches
+
+    def get_input_passage(self, source_id: str, revision: str, start_line: int, end_line: int) -> dict[str, Any]:
+        """Expand 1–200 exact source lines, at most 20,000 characters, with coverage and attribution.
+        Pass the source revision returned by get_context. Withdrawn/changed sources are not served.
+        Original media must use get_image_original; reference-only coverage remains reference-only.
+        """
+        if (type(start_line) is not int or type(end_line) is not int or start_line < 1
+                or end_line < start_line or end_line - start_line >= 200):
+            raise ValueError("Use a valid range of 1–200 source lines.")
+        workspace_revision, state = self.store.read()
+        if source_id in state.get("withdrawn_inputs", {}):
+            return {"source_id": source_id, "status": "withdrawn", "workspace_revision": workspace_revision}
+        row = state.get("inputs", {}).get(source_id)
+        if row is None:
+            raise ValueError("Unknown source in this workspace.")
+        receipt = self.store.receipt(row["operation_id"])
+        if receipt["revision"] != revision:
+            raise ValueError("Source revision differs; retrieve the current source reference.")
+        if state.source_bytes(row["path"], revision) != state.read_bytes(row["path"]):
+            raise ValueError("Source changed since the cited revision; retrieve a current source reference.")
+        content = input_capture.input_body(state, row)
+        metadata = input_capture.describe({**row, "revision": revision}, content)
+        if metadata["capture_kind"] == "original_media":
+            raise ValueError("Use get_image_original for original media; text passage expansion is unavailable.")
+        lines = content.splitlines()
+        if end_line > len(lines):
+            raise ValueError("Source line range is outside the retained body.")
+        selected = "\n".join(lines[start_line - 1:end_line])
+        if len(selected) > 20000:
+            raise ValueError("Passage exceeds 20,000 characters; request a narrower range.")
+        return {**metadata, "status": "available", "workspace_revision": workspace_revision,
+                "content": selected, "locator": f"lines {start_line}-{end_line}",
+                "more_before": start_line > 1, "more_after": end_line < len(lines), "total_lines": len(lines)}
 
     def withdraw_input(self, operation_id: str, source_id: str, reason: str,
                        expected_revision: str, include_dependents: bool = False) -> dict[str, Any]:

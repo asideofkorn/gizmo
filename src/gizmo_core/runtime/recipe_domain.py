@@ -83,6 +83,9 @@ def search(snapshot, revision, query):
         matches.append({
             "id": recipe["id"], "source_id": recipe["id"], "revision_id": current["id"],
             "workspace_revision": revision, "domain": "recipes", "kind": "recipe",
+            "match_kind": ("name_or_alias" if any(
+                f" {recipes.normalize(label)} " in f" {recipes.normalize(query)} "
+                for label in (current["name"], recipe["id"], *recipe["aliases"])) else "lexical_overlap"),
             "name": current["name"], "source": current["source"], "yield": current["yield"],
             "requirements": current["requirements"], "instructions": current["instructions"],
             "cooking_instances": [c for c in state["cooking-instances"] if c.get("recipe_ref") == ref],

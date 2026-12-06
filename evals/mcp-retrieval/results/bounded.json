@@ -1,0 +1,127 @@
+{
+  "method": "Candidate-only actual MCP evidence recovery; five repeats per case; independent synthetic expectations",
+  "n": 20,
+  "passed": 20,
+  "rows": [
+    {
+      "case": "large_span",
+      "client_ms": 198.58508300967515,
+      "failures": [],
+      "tool_result_bytes": 2135
+    },
+    {
+      "case": "large_span",
+      "client_ms": 197.48370797606185,
+      "failures": [],
+      "tool_result_bytes": 2135
+    },
+    {
+      "case": "large_span",
+      "client_ms": 197.85604201024398,
+      "failures": [],
+      "tool_result_bytes": 2135
+    },
+    {
+      "case": "large_span",
+      "client_ms": 209.46179202292114,
+      "failures": [],
+      "tool_result_bytes": 2135
+    },
+    {
+      "case": "large_span",
+      "client_ms": 190.78216701745987,
+      "failures": [],
+      "tool_result_bytes": 2135
+    },
+    {
+      "case": "recipe_fallback",
+      "client_ms": 341.5550829959102,
+      "failures": [],
+      "tool_result_bytes": 4177
+    },
+    {
+      "case": "recipe_fallback",
+      "client_ms": 353.61108399229124,
+      "failures": [],
+      "tool_result_bytes": 4177
+    },
+    {
+      "case": "recipe_fallback",
+      "client_ms": 355.98087502876297,
+      "failures": [],
+      "tool_result_bytes": 4177
+    },
+    {
+      "case": "recipe_fallback",
+      "client_ms": 351.9596660044044,
+      "failures": [],
+      "tool_result_bytes": 4177
+    },
+    {
+      "case": "recipe_fallback",
+      "client_ms": 359.6595420385711,
+      "failures": [],
+      "tool_result_bytes": 4177
+    },
+    {
+      "case": "missing_semantics",
+      "client_ms": 308.38625004980713,
+      "failures": [],
+      "tool_result_bytes": 1482
+    },
+    {
+      "case": "missing_semantics",
+      "client_ms": 313.4389169863425,
+      "failures": [],
+      "tool_result_bytes": 1482
+    },
+    {
+      "case": "missing_semantics",
+      "client_ms": 308.2520409952849,
+      "failures": [],
+      "tool_result_bytes": 1482
+    },
+    {
+      "case": "missing_semantics",
+      "client_ms": 315.87158399634063,
+      "failures": [],
+      "tool_result_bytes": 1482
+    },
+    {
+      "case": "missing_semantics",
+      "client_ms": 312.7274999860674,
+      "failures": [],
+      "tool_result_bytes": 1482
+    },
+    {
+      "case": "cohort",
+      "client_ms": 306.14954099291936,
+      "failures": [],
+      "tool_result_bytes": 4358
+    },
+    {
+      "case": "cohort",
+      "client_ms": 313.8603750267066,
+      "failures": [],
+      "tool_result_bytes": 4358
+    },
+    {
+      "case": "cohort",
+      "client_ms": 320.7038340042345,
+      "failures": [],
+      "tool_result_bytes": 4358
+    },
+    {
+      "case": "cohort",
+      "client_ms": 313.1112090195529,
+      "failures": [],
+      "tool_result_bytes": 4358
+    },
+    {
+      "case": "cohort",
+      "client_ms": 319.1280830069445,
+      "failures": [],
+      "tool_result_bytes": 4358
+    }
+  ]
+}

@@ -79,7 +79,7 @@ class ToolAnnotationTests(unittest.IsolatedAsyncioTestCase):
     async def test_core_read_write_execute_wire_profiles_and_revision_guards(self):
         read_names = {
             "discover", "get_context", "list_tasks", "find_tasks", "resolve_entity", "identity_questions",
-            "get_capture_receipt", "find_input_captures", "get_image_original",
+            "get_capture_receipt", "find_input_captures", "get_image_original", "get_input_passage",
             "discover_evolution", "query_domain", "get_evolution_worker_skill", "list_claim_repairs",
             "get_evolution_batch", "get_extraction_coverage",
         }

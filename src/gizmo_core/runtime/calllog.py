@@ -295,12 +295,20 @@ def withdrawn_identifiers(state):
 def read_lines(root, since=None):
     """Yield logged lines, optionally only those at or after an ISO timestamp."""
     folder = folder_for(root)
-    for path in sorted(folder.glob("calls-*.jsonl")) if folder is not None and folder.is_dir() else []:
+    paths = (list(folder.glob("calls-*.jsonl")) + list(folder.glob("metrics*.jsonl"))
+             if folder is not None and folder.is_dir() else [])
+    for path in sorted(paths):
         for raw in _raw_lines(path):
             try:
                 line = json.loads(raw) if raw else None
             except ValueError:
                 continue
+            if isinstance(line, dict) and line.get("metric_schema") == 1:
+                if isinstance(line.get("ts"), (int, float)):
+                    line["ts"] = datetime.fromtimestamp(line["ts"], timezone.utc).isoformat()
+                line = {**line, "event": "call", "duration_ms": line.get("dispatch_to_ready_ms"),
+                        "matches": line.get("result_count"), "client": None,
+                        "measurement_boundary": "sdk_dispatch_to_ready"}
             if isinstance(line, dict) and (since is None or line.get("ts", "") >= since):
                 yield line
 
