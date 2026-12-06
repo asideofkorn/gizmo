@@ -1,6 +1,15 @@
 # Contributing during the private pilot
 
-Use a feature branch and a pull request for every change:
+Reusable Core development and validation currently happen in the maintained
+`openclaw-gizmo/services/gizmo-core` source. Standalone `gizmo` is the reviewed
+distribution target. Use the source repository's explicit promotion map to export
+into an empty disposable directory, validate the installed package, then review
+the allowed delta here. Do not merge private history or copy workspace records,
+settings, credentials, traces or private evaluation data. Preserve any local
+experiment as a checkpoint and reconcile it into the development source rather
+than maintaining two implementations.
+
+Use a feature branch and a pull request for every authorized promotion:
 
 ```sh
 git switch main

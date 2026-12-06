@@ -14,6 +14,22 @@ storage compatibility and rollback so the notes remain useful across jumps.
 
 ## Unreleased
 
+- **MCP reads and diagnostics (local candidate).** Request-local snapshot and
+  verification reuse with a concurrent-publication fence; no persistent cache or
+  new canonical storage format. Ordinary results are ranked and limited to 20,
+  with explicit pagination. Full contract inspection is opt-in. Consumers that
+  need every candidate must follow the pagination metadata. Exact full-input
+  reads remain available, with a new revision-checked line-passage operation.
+- **Evidence framing.** Candidate/no-match and unknown answer sufficiency are
+  separate from domain registration. Saved recipe fallback does not establish a
+  canonical record; coverage, authorship and original line coordinates survive
+  expansion. No saved personal claims are migrated or repaired.
+- **Operational metrics.** Content-minimized actual MCP attempts use bounded
+  asynchronous local telemetry; usage reports accept the new records. Old logs
+  are not rewritten. `GIZMO_REQUEST_METRICS=off` disables this instrumentation.
+  See the MCP replay guide for unknown transport/queue fields and shutdown drops.
+  No recurring job or external export is installed.
+
 - **Evolution workers.** Adds sealed batches, bounded nested drafting,
   cohort and contextual date evidence, and extraction-coverage reporting.
   Existing jobs keep their original instruction bytes, specification and

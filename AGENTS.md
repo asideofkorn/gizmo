@@ -1,5 +1,11 @@
 # Gizmo contributor instructions
 
+Current ownership route: develop and validate reusable Core changes in
+`openclaw-gizmo/services/gizmo-core`, then promote reviewed allowlisted changes
+into this distribution repository. Preserve local experiments as checkpoints;
+do not maintain divergent implementations or merge private repository history.
+
+
 This repository contains reusable code and fictional fixtures. Workspaces,
 source records, credentials, client configuration, private evaluation inputs,
 and model traces must remain outside the repository.

@@ -6,6 +6,8 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import request_metrics
+import read_session
 
 
 class Conflict(ValueError):
@@ -113,6 +115,7 @@ class Store:
             raise ValueError("Expected the root of a dedicated Git workspace.")
         self._check_workspace()
 
+    @request_metrics.measured("git", "git_calls")
     def _git(self, *args, data=None, index=None, check=True):
         env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
         if index:
@@ -121,6 +124,10 @@ class Store:
                               capture_output=True, env=env, check=check)
 
     def _blob(self, rev, path):
+        return read_session.memo('blob', (str(self.root), rev, path), lambda: self._read_blob(rev, path))
+
+    @request_metrics.measured("blob", "blob_reads")
+    def _read_blob(self, rev, path):
         blob = self._git("show", f"{rev}:{path}", check=False)
         if blob.returncode:
             raise FileNotFoundError(path)
@@ -138,9 +145,17 @@ class Store:
         return self._git("rev-parse", "HEAD").stdout.decode().strip()
 
     def _ancestor(self, older, newer):
-        return self._git("merge-base", "--is-ancestor", older, newer, check=False).returncode == 0
+        return read_session.memo('ancestry', (str(self.root), older, newer),
+            lambda: self._git("merge-base", "--is-ancestor", older, newer, check=False).returncode == 0)
 
     def _load(self):
+        session = read_session.CURRENT.get()
+        if session is not None:
+            session.guard(self)
+        return read_session.memo('state', (str(self.root), self.ref, self.state_path, self.follow_head), self._load_uncached)
+
+    @request_metrics.measured("snapshot", "state_loads")
+    def _load_uncached(self):
         self._check_workspace()
         tip = self._git("rev-parse", "--verify", self.ref, check=False)
         previous = tip.stdout.decode().strip() if tip.returncode == 0 else None
@@ -163,7 +178,11 @@ class Store:
         return revision, previous, Snapshot(self, revision, doc["data"]), doc["receipts"]
 
     def read(self):
+        request_metrics.count("state_reads")
         rev, _, state, _ = self._load()
+        attempt = request_metrics.CURRENT.get()
+        if attempt is not None:
+            attempt.revisions[self.ref.rsplit("/", 1)[-1]] = rev
         return rev, state
 
     def _receipt(self, key, record, tip, receipts=None):
@@ -197,6 +216,8 @@ class Store:
         return None
 
     def transact(self, operation_id, payload, expected_revision, apply):
+        if read_session.CURRENT.get() is not None:
+            raise PermissionError("Cannot publish from a read-only request scope.")
         if not isinstance(operation_id, str) or not operation_id.strip():
             raise ValueError("A stable operation ID is required.")
         base, previous_oid, state, receipts = self._load()

@@ -16,3 +16,7 @@ results/
 artifacts/
 traces/
 .DS_Store
+
+# Reviewed, independently synthetic MCP regression artifacts only.
+!evals/mcp-retrieval/results/
+!evals/mcp-retrieval/results/*.json

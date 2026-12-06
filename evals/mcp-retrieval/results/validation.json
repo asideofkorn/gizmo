@@ -1,0 +1,79 @@
+{
+  "status": "passed locally; not promoted or installed",
+  "baseline_tests": {
+    "passed": 330,
+    "seconds": 1172.077
+  },
+  "parity": {
+    "reviewed_files": 110,
+    "instrumentation_checkpoint_files": 116,
+    "installed_runtime_python_files": 33
+  },
+  "runtime_code_digest": "e73adb9d8e4a753d67d68f3a208ecaeb94d593ade8f57ae335634a5f2cd9968e",
+  "final_focused_tests": {
+    "passed": 24,
+    "seconds": 39.885,
+    "modules": [
+      "test_bounded_retrieval",
+      "test_request_metrics",
+      "test_retrieval_integrity",
+      "test_retrieval_reporting",
+      "test_tool_annotations"
+    ]
+  },
+  "final_legacy_tests": {
+    "passed": 63,
+    "seconds": 131.66,
+    "modules": [
+      "test_store",
+      "test_review_store",
+      "test_personal_data",
+      "test_call_log",
+      "test_release",
+      "test_recipe_domain",
+      "test_review_recipes",
+      "test_review_inventory",
+      "test_promotion"
+    ]
+  },
+  "bounded_mcp_recovery": {
+    "passed": 20,
+    "samples_per_case": 5,
+    "restored_fixture": true
+  },
+  "promotion": {
+    "export_check": {
+      "missing": [],
+      "extra": [],
+      "different": []
+    },
+    "no_private_history_or_records_exported": true,
+    "not_promoted_or_installed": true
+  },
+  "installed_candidate_matches_benchmark_digest": true,
+  "candidate_broad_suite": {
+    "passed": 349,
+    "elapsed_seconds_including_benchmark_pause": 1787.806,
+    "runtime_code_digest": "2f0d859f9f74d7d7adf2b5a95f372dd93bee1b5313d40caeac87eec78b5a7e1f",
+    "scope": "Broad candidate suite before late usage-log compatibility, canonical ranking and first-call timing fixes; final focused and legacy checks qualify those changes."
+  },
+  "benchmark": {
+    "arms": {
+      "baseline": 275,
+      "candidate": 275,
+      "metrics_off": 275
+    },
+    "all_evidence_checks_passed": true,
+    "comparison_gate_passed": true,
+    "cold_n_per_case": 5,
+    "warm_n_per_case": 5,
+    "concurrent_n_per_case": 15
+  },
+  "limitations": [
+    "No production or external-host qualification",
+    "Broad candidate suite and final focused suite are distinct builds; hashes are recorded",
+    "No model answer evaluation or held-out semantic relevance claim",
+    "No persistent retrieval index",
+    "Small fixture; sequential metrics-on/off estimate includes noise"
+  ]
+}

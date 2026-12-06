@@ -4,17 +4,42 @@ Gizmo gives agents durable, portable knowledge across sessions and clients throu
 
 The reference-first work profile keeps source references and small derived findings. An agent finds original evidence through its own authorized connectors, answers the question and saves useful updates. A separate personal profile supports retained inputs, commitments and entity relationships. Each workspace controls its own sources and retention policy.
 
-This is a **private pilot repository**. It contains reusable implementation and synthetic tests. Workspaces, source credentials, tickets, transcripts, messages, and evaluation results belong outside this repository. No public license has been selected; see [LICENSE-NOTICE.md](LICENSE-NOTICE.md).
+This is a **private pilot repository**. It contains reusable implementation and synthetic tests. Workspaces, source credentials, tickets, transcripts, messages, and private evaluation results belong outside this repository. Reviewed aggregate results from independently fictional regression fixtures may accompany their harness. No public license has been selected; see [LICENSE-NOTICE.md](LICENSE-NOTICE.md).
 
 ## Start the work pilot today
 
 Follow [WORK-PILOT.md](WORK-PILOT.md) for installation, a new isolated workspace, local ChatGPT desktop/Codex or Claude Code configuration, first-session prompts and a small writer/fresh-reader trial. No work records or credentials belong in this repository.
 
-Development uses **feature branches → pull requests → passing CI → merge to main**. See [CONTRIBUTING.md](CONTRIBUTING.md) for the workflow and current hosting-enforcement limitation. The repository remains private while an open-source release and license are prepared.
+Reusable Core development happens in `openclaw-gizmo/services/gizmo-core`, followed by reviewed allowlisted promotion here. Distribution changes use **feature branches → pull requests → passing CI → merge to main**. See [CONTRIBUTING.md](CONTRIBUTING.md) for the workflow and current hosting-enforcement limitation. The repository remains private while an open-source release and license are prepared.
+
+## Bounded MCP reads and measurement
+
+`get_context` and `query_domain` return at most 20 ordinary candidates by default;
+use `limit` (up to 100) and `offset` with the returned omission/pagination metadata.
+Ranking is lexical, and candidates do not prove answer sufficiency. Domain
+registration, retrieval status, evidence availability and `answer_sufficiency`
+are separate. All relevant source/conflict checks run before ranking. Request
+`query_domain(..., include_contract=True)` for full contract inspection, or
+`discover_evolution(..., include_details=True)` for detailed discovery.
+
+Saved inputs include expansion metadata. Use
+`get_input_passage(source_id, revision, start_line, end_line)` for an exact,
+revision-checked passage (up to 200 lines and 20,000 characters). Results retain
+source coverage and attribution; changed or withdrawn evidence is rejected.
+Full exact-input retrieval remains available. Binary originals use the existing
+media operation. A saved recipe without an exact canonical record is labeled
+`saved_input_fallback` / `not_established`; unrelated canonical candidates do not
+establish that recipe. Historical content does not establish current availability.
+
+Each read caches checks only within that request and rejects concurrent Git-ref
+changes before returning. MCP operational metrics are content-minimized and local,
+with bounded asynchronous storage and an opt-out. See the
+[synthetic replay methodology](evals/mcp-retrieval/README.md) for timing boundaries,
+retention, sample counts, manual regression checks and remaining limitations.
 
 ## Current status
 
-Core `0.9.0.dev8` is a private ontology-evolution candidate with bounded source capture, leased workers, reviewed declarative contracts and recovery controls. It supports nullable and bounded scalar-list fields, compact worker context and optional compact query metadata; full query responses remain the default. Earlier fictional qualification and later exploratory corpus trials cover specific behaviors, not production readiness. Source interpretation can still fail semantic review. The [bounded repair workflow](REPAIR.md) now queues source-grounded proposals and independently authorized review before application; protected corrections and history remain preserved.
+Core `0.9.0.dev8` is a private ontology-evolution candidate with bounded source capture, leased workers, reviewed declarative contracts and recovery controls. It supports nullable and bounded scalar-list fields, compact worker context and bounded query results with explicit expansion; full contract inspection is opt-in. Earlier fictional qualification and later exploratory corpus trials cover specific behaviors, not production readiness. Source interpretation can still fail semantic review. The [bounded repair workflow](REPAIR.md) now queues source-grounded proposals and independently authorized review before application; protected corrections and history remain preserved.
 
 These capabilities are available:
 
@@ -223,3 +248,7 @@ This candidate uses reference workspace format 4 to prevent older servers from b
 Upgrade preserves stored findings and retry receipts without rewriting them. Missing legacy fact, detail, and metadata fields remain readable as absent; upgrade does not backfill fact bindings, dates, links, or identifiers. A subsequent authorized refresh can add those fields from evidence. An already-current workspace is unchanged; unknown formats are refused. New workspaces use format 4 automatically. The legacy Git profile's format is separate and unchanged. To return to the earlier reference runtime, restore the pre-upgrade backup with all workers stopped; do not edit the schema version by hand.
 
 Use tagged private releases for installation. Pin the installed version, stop the server before upgrades, and take a workspace-consistent backup. Rehearse restore and any supported rollback on synthetic data before changing a live workspace. A future public release needs a separate license and publication decision.
+
+## MCP retrieval measurement
+
+The [synthetic MCP replay](evals/mcp-retrieval/README.md) freezes calls and expected evidence, measures server work and client time, and compares release regressions without model calls or personal data. Metrics stay in a bounded local operational log and do not create knowledge records.

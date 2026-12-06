@@ -13,6 +13,8 @@ from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
 
 import calllog
+import request_metrics
+import read_session
 import reconcile
 import evolution
 from core import Core, READS
@@ -34,6 +36,7 @@ IMAGE_TOOLS = {"capture_image", "get_image_original"}
 
 
 DESCRIPTIONS = {
+    "get_input_passage": "Read a bounded exact source line range using its source ID and revision. Preserves coverage and authorship; refuses changed or withdrawn evidence.",
     "discover": (
         "Request guidance for a task or list available capabilities. Example: "
         'discover(task="save this recipe exactly as I sent it", domain="recipes"). '
@@ -178,7 +181,11 @@ def _instrument(function, name, log=None, server=None, root=None, client_label="
     @functools.wraps(function)
     def call(*args, **kwargs):
         started = time.monotonic()
-        write = log is not None and log.active and name in calllog.WRITE_TOOLS and root is not None
+        attempt = request_metrics.CURRENT.get()
+        active_log = log if attempt is None else None
+        if attempt is not None:
+            attempt.handler_started = (time.perf_counter() - attempt.started) * 1000
+        write = active_log is not None and active_log.active and name in calllog.WRITE_TOOLS and root is not None
         before = None
         if write:
             try:
@@ -186,23 +193,28 @@ def _instrument(function, name, log=None, server=None, root=None, client_label="
             except Exception:
                 write = False
         try:
-            result = function(*args, **kwargs)
+            with request_metrics.span("handler"), read_session.scope(name in set(READS) | set(evolution.READ_TOOLS) | set(EVOLUTION_WORK_READS) | set(WORK_READS)):
+                result = function(*args, **kwargs)
         except Exception as exc:
+            if attempt is not None:
+                attempt.error = type(exc).__name__ if isinstance(exc, (ValueError, PermissionError, TimeoutError)) else "internal"
             duration = round((time.monotonic() - started) * 1000, 1)
-            _emit({"event": "call", "tool": name, "outcome": "error", "error_category": type(exc).__name__,
-                   "duration_ms": duration})
-            if log is not None:
+            if attempt is None:
+                _emit({"event": "call", "tool": name, "outcome": "error", "error_category": type(exc).__name__,
+                       "duration_ms": duration})
+            if active_log is not None:
                 client, version = _client(server, client_label)
                 line = {"event": "call", "tool": name, "outcome": "error", "client": client,
                         "client_version": version, "error_category": type(exc).__name__,
                         "duration_ms": duration}
                 if not content_free:
                     line.update(error=str(exc)[:500], arguments=kwargs)
-                log.write(line)
+                active_log.write(line)
             raise
         duration = round((time.monotonic() - started) * 1000, 1)
-        _emit({"event": "call", "tool": name, "outcome": "ok", "duration_ms": duration})
-        if log is not None:
+        if attempt is None:
+            _emit({"event": "call", "tool": name, "outcome": "ok", "duration_ms": duration})
+        if active_log is not None:
             client, version = _client(server, client_label)
             line = {"event": "call", "tool": name, "outcome": "ok", "client": client, "client_version": version,
                     "duration_ms": duration}
@@ -212,12 +224,17 @@ def _instrument(function, name, log=None, server=None, root=None, client_label="
                     line.update(calllog.summarize(name, kwargs, result))
                 except Exception:
                     pass
+            if content_free and isinstance(result, dict):
+                if result.get("status") in {"ok", "candidates", "partial", "no_match", "registered", "provisional", "available", "withdrawn"}:
+                    line["status"] = result["status"]
+                if isinstance(result.get("matches"), list):
+                    line.update(matches=len(result["matches"]), truncated=bool(result.get("truncated")))
             if write:
                 try:
                     line.update(revision_before=before, replayed=_tip(root) == before)
                 except Exception:
                     pass
-            log.write(line)
+            active_log.write(line)
         return result
     return call
 
@@ -250,7 +267,7 @@ def build_server(root, writable, can_execute, worker_id=None, client_label="cli"
                 client_label=client_label, content_free=True), name=name, structured_output=True,
                 annotations=read_annotations() if name in EVOLUTION_WORK_READS else mutation_annotations())
         server.call_log = log
-        return server
+        return request_metrics.install(server, root, VERSION, _profile(writable, can_execute, worker_id or evolution_worker_id))
     if worker_id is not None:
         if writable or can_execute:
             raise ValueError("Use a separate connection for general Core writes.")
@@ -263,7 +280,7 @@ def build_server(root, writable, can_execute, worker_id=None, client_label="cli"
                             name=name, structured_output=True,
                             annotations=read_annotations() if name in WORK_READS else mutation_annotations())
         server.call_log = log
-        return server
+        return request_metrics.install(server, root, VERSION, _profile(writable, can_execute, worker_id or evolution_worker_id))
     core = Core(root, writable=writable, can_execute=can_execute, file_roots=file_roots)
     server = FastMCP("gizmo-core", log_level="CRITICAL", instructions=(
         "When a task involves workspace information, start with discover(task=<user intent>, "
@@ -302,7 +319,7 @@ def build_server(root, writable, can_execute, worker_id=None, client_label="cli"
         annotations = (read_annotations() if name in READS
                        else mutation_annotations(destructive=name not in CORE_ADDITIVE))
         handler = _instrument(getattr(core, name), name, log, server, root, client_label,
-                              content_free=name in IMAGE_TOOLS)
+                              content_free=True)
         server.add_tool(handler, name=name,
                         description=description, structured_output=True, annotations=annotations)
     ontology = evolution.Evolution(root, writable=writable, can_execute=can_execute)
@@ -315,7 +332,7 @@ def build_server(root, writable, can_execute, worker_id=None, client_label="cli"
             client_label=client_label, content_free=True), name=name, structured_output=True,
             annotations=annotations)
     server.call_log = log
-    return server
+    return request_metrics.install(server, root, VERSION, _profile(writable, can_execute, worker_id or evolution_worker_id))
 
 
 def main():

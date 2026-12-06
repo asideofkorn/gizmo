@@ -15,7 +15,10 @@ from typing import Any, Literal
 
 from store import Store, Conflict
 import entity_domain
+import input_capture
 import evolution_batch
+import request_metrics
+import read_session
 import evolution_evidence
 
 READ_TOOLS = ('discover_evolution', 'query_domain', 'get_evolution_worker_skill', 'list_claim_repairs', 'get_evolution_batch',
@@ -418,6 +421,8 @@ class Evolution:
     def _latest(row):
         return {k: copy.deepcopy(v) for k, v in row.items() if k != 'versions'} | copy.deepcopy(row['versions'][-1])
 
+    @read_session.verified("source")
+    @request_metrics.measured('source_verification', 'source_checks')
     def _sources(self, sources, include_content=False):
         if not isinstance(sources, list) or not 1 <= len(sources) <= 16:
             raise ValueError('Provide 1–16 source bindings.')
@@ -439,9 +444,10 @@ class Evolution:
                     if raw != current:
                         item['availability'] = 'changed'
                     else:
-                        body = raw.decode('utf-8')
-                        if body.startswith('---\n'): body = body.split('\n---\n', 1)[1].removeprefix('\n')
+                        body = input_capture.input_body(state, record)
                         item.update(availability='available', content_digest=digest(body), author=record.get('author'))
+                        item.update({k: copy.deepcopy(record[k]) for k in ('title', 'coverage', 'capture_kind') if k in record})
+                        item['capture_kind'] = input_capture.kind(record, body)
                         item['content'] = body
                 except (ValueError, FileNotFoundError, IndexError):
                     pass
@@ -478,6 +484,8 @@ class Evolution:
     def _evidence(self, claim):
         return [] if claim.get('protected') else self._sources(claim['sources'])
 
+    @read_session.verified("entity")
+    @request_metrics.measured('entity_verification', 'entity_checks')
     def _entity_status(self, claim):
         references = set()
         def collect(value):
@@ -487,10 +495,13 @@ class Evolution:
             elif isinstance(value, list):
                 for item in value: collect(item)
         collect(claim['subject']); collect(claim['value'])
+        if not references:
+            return {}
         _, current = self.core_store.read()
         return {ref:{'canonical':entity_domain.canonical(current,ref),
                      'fingerprint':digest(current.get('entities',{}).get(ref))} for ref in sorted(references)}
 
+    @request_metrics.measured('retrieval', None)
     def _view(self, state, domain, contract=None):
         active = self._active(state, domain)
         contract = contract if contract is not None else (active or {}).get('contract')
@@ -772,6 +783,7 @@ class Evolution:
         if self._candidate_available(candidate):return copy.deepcopy(candidate)
         return {k:candidate[k] for k in ('candidate_id','domain','status')}|{'source_status':'unavailable','details_withheld':True}
 
+    @request_metrics.measured('contract_inspection', None)
     def _public_contract(self, state, contract):
         if contract is None:return None
         candidate=state.get('candidates',{}).get(contract.get('candidate_id'))
@@ -869,13 +881,17 @@ class Evolution:
 
     def query_domain(self, domain: str, subject: str | None = None, predicate: str | None = None,
                      at: str | None = None, query: str | None = None,
-                     evidence_format: Literal['full','compact_v1'] = 'full') -> dict[str, Any]:
+                     evidence_format: Literal['full','compact_v1'] = 'full',
+                     include_contract: bool = False, limit: int = 20, offset: int = 0) -> dict[str, Any]:
         """Query current source-checked claims. Optional compact_v1 shares exact evidence
         metadata via the response table/join note; citation bindings stay inline.
-        Full (default) retains the existing complete response shape.
+        Full (default) retains inline evidence. Contract inspection is opt-in via
+        include_contract=True or discover_evolution(include_details=True).
         """
         if not isinstance(evidence_format,str) or evidence_format not in ('full','compact_v1'):
             raise ValueError('evidence_format must be full or compact_v1.')
+        if type(limit) is not int or not 1 <= limit <= 100 or type(offset) is not int or offset < 0:
+            raise ValueError('Use limit 1–100 and a nonnegative offset.')
         domain_name(domain); day(at)
         revision,state = self.store.read()
         matches,provisional,gaps = self._view(state,domain)
@@ -895,7 +911,8 @@ class Evolution:
         exact_id = (query or '').strip() if re.fullmatch(r'\S*[0-9a-f]{12,}\S*',(query or '').strip()) else None
         def selected(item):
             searchable=json.dumps({k:item[k] for k in ('claim_id','subject','predicate','value')},ensure_ascii=False).casefold()
-            matched=sorted(t for t in query_terms if t in searchable)
+            searchable_terms=set(re.findall(r'\w+', searchable))
+            matched=sorted(query_terms & searchable_terms)
             item['matched_terms']=matched;item['missing_terms']=sorted(query_terms-set(matched))
             def refers(value):
                 if isinstance(value,dict):return any(refers(v) for v in value.values())
@@ -915,7 +932,7 @@ class Evolution:
                     and (at is None or ((item.get('effective_from') or '0001-01-01') <= at <= (item.get('effective_to') or '9999-12-31')))
                     and (not query or query_selects_subject or query_selects_exact_item or bool(matched)))
         active = self._active(state,domain)
-        result = {'revision':revision,'domain':domain,'contract':self._public_contract(state,active), 'version':(active or {}).get('version'),
+        result = {'revision':revision,'domain':domain,'contract':self._public_contract(state,active) if include_contract else None, 'version':(active or {}).get('version'),
                 'matches':[x for x in matches if selected(x)], 'provisional':[x for x in provisional if selected(x)], 'gaps':gaps,
                 'status':'registered' if active else 'provisional', 'source_check':'current_at_read',
                 'verification_limit':'Schema fit is not independent evidence of claim truth.'}
@@ -924,6 +941,22 @@ class Evolution:
             entity_id = subject_scope.get('entity_id')
             result['gaps'] = [gap for gap in gaps if entity_id is not None and
                               entity_domain.canonical(core_state, subject_refs[gap['claim_id']]) == entity_id]
+        # Compute source validity and whole-domain conflict groups BEFORE ranking/limiting.
+        # A narrow question must never turn one side of a conflict into an accepted fact.
+        totals = {key: len(result[key]) for key in ('matches', 'provisional', 'gaps')}
+        for key in ('matches', 'provisional'):
+            result[key].sort(key=lambda row: (-len(row.get('matched_terms', [])), row['claim_id']))
+            for row in result[key]:
+                row['relevance'] = {'method': 'lexical_terms', 'matched': len(row.get('matched_terms', [])),
+                                    'query_terms': len(query_terms)}
+        for key in ('matches', 'provisional', 'gaps'):
+            result[key] = result[key][offset:offset + limit]
+        more = any(total > offset + limit for total in totals.values())
+        result.update(retrieval_status='candidates' if totals['matches'] + totals['provisional'] else 'no_match_in_scope',
+                      answer_sufficiency='not_assessed', total_counts=totals, offset=offset, limit=limit,
+                      truncated=more or offset > 0, next_offset=offset + limit if more else None,
+                      scope_note='Current source-checked domain; lexical candidates are not proof of an answer. Gaps are separate from matches.',
+                      contract_included=include_contract)
         return compact_query_evidence(result) if evidence_format=='compact_v1' else result
 
     def get_extraction_coverage(self, work_id: str) -> dict[str, Any]:

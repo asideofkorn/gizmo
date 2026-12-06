@@ -1,0 +1,189 @@
+{
+  "fixture_version": 2,
+  "calls": [
+    {
+      "id": "discovery",
+      "tool": "discover_evolution",
+      "args": {
+        "include_details": false
+      },
+      "contains": [
+        "study"
+      ]
+    },
+    {
+      "id": "natural",
+      "tool": "query_domain",
+      "args": {
+        "domain": "study",
+        "query": "What makes Cedar advantage durable?",
+        "evidence_format": "compact_v1"
+      },
+      "contains": [
+        "cl-7cf70f0392ce108fd3426704",
+        "benefit and a durable barrier",
+        "input-95b1a68b6a09d5f446b18cf38edb98937890fb0f0e6ed440cda5b9564fc61a6c"
+      ],
+      "required_claims": [
+        {
+          "claim_id": "cl-7cf70f0392ce108fd3426704",
+          "value": "Advantage needs a benefit and a durable barrier.",
+          "citation": {
+            "source_id": "input-95b1a68b6a09d5f446b18cf38edb98937890fb0f0e6ed440cda5b9564fc61a6c",
+            "revision": "8d54ccdf783d03ada0dd35812603f1f628531192",
+            "locator": "line 1"
+          }
+        }
+      ]
+    },
+    {
+      "id": "exact",
+      "tool": "query_domain",
+      "args": {
+        "domain": "study",
+        "query": "cl-7cf70f0392ce108fd3426704"
+      },
+      "contains": [
+        "cl-7cf70f0392ce108fd3426704",
+        "input-95b1a68b6a09d5f446b18cf38edb98937890fb0f0e6ed440cda5b9564fc61a6c"
+      ],
+      "required_claims": [
+        {
+          "claim_id": "cl-7cf70f0392ce108fd3426704",
+          "value": "Advantage needs a benefit and a durable barrier.",
+          "citation": {
+            "source_id": "input-95b1a68b6a09d5f446b18cf38edb98937890fb0f0e6ed440cda5b9564fc61a6c",
+            "revision": "8d54ccdf783d03ada0dd35812603f1f628531192",
+            "locator": "line 1"
+          }
+        }
+      ]
+    },
+    {
+      "id": "expansion",
+      "tool": "get_context",
+      "args": {
+        "domain": "inputs",
+        "query": "input-67d8e50df60372fac4d232ae23fb5526ca540276297dab5b9406443b759aec4e"
+      },
+      "contains": [
+        "February 2032 cohort",
+        "February 8, 2032",
+        "Fictional faculty"
+      ]
+    },
+    {
+      "id": "ambiguity",
+      "tool": "query_domain",
+      "args": {
+        "domain": "study",
+        "query": "March 2"
+      },
+      "contains": [
+        "cl-a9c50f96992332055526e68b",
+        "cardinality_conflict"
+      ],
+      "not_in_matches": [
+        "cl-a9c50f96992332055526e68b",
+        "cl-9a9321a2ec7f14dc4b0f146e"
+      ]
+    },
+    {
+      "id": "missing",
+      "tool": "get_context",
+      "args": {
+        "domain": "contacts",
+        "query": "referral"
+      },
+      "status": "no_match",
+      "match_count": 0
+    },
+    {
+      "id": "contacts",
+      "tool": "get_context",
+      "args": {
+        "domain": "contacts",
+        "query": "Who are my Cedar contacts and what are their roles?"
+      },
+      "contains": [
+        "Avery",
+        "Quinn",
+        "Undated",
+        "unverified"
+      ]
+    },
+    {
+      "id": "large",
+      "tool": "get_context",
+      "args": {
+        "domain": "inputs",
+        "query": "input-d4d8f6f17806a59460a10a6a0232b4f6ebc425727f63478a0305dd9b5ec4882c"
+      },
+      "contains": [
+        "Row 1199",
+        "historic saved label",
+        "current availability unverified"
+      ]
+    },
+    {
+      "id": "recovery",
+      "tool": "get_context",
+      "args": {
+        "domain": "contacts",
+        "query": "Cedar"
+      },
+      "contains": [
+        "Avery",
+        "Quinn"
+      ],
+      "phase": "recovery"
+    },
+    {
+      "id": "saved_recipe",
+      "tool": "get_context",
+      "args": {
+        "domain": "inputs",
+        "query": "input-af3cd57167c28d103b2ab5b82d5b9c1162e202bdb1ae1c8f9c3fc7e82cdaee5a"
+      },
+      "contains": [
+        "Ingredients: apricots",
+        "excerpt"
+      ]
+    },
+    {
+      "id": "reference",
+      "tool": "get_context",
+      "args": {
+        "domain": "inputs",
+        "query": "input-f52f3499de3249426947b04e5efdd309dd1a95e8eaf1ea76efebda0253c37056"
+      },
+      "contains": [
+        "reference",
+        "example.invalid/tarts"
+      ]
+    }
+  ],
+  "refs": "743b93d1cbaa1625736a30f497e76dcb4b98cfa9 refs/heads/gizmo-core-state\neaf224837c3628bb15a651263e049d9cc6c1cfca refs/heads/gizmo-evolution-state\n5b3eb13628be4e7fcd7494123b3d5f160ee0bdfb refs/heads/main",
+  "sources": {
+    "large": {
+      "source_id": "input-d4d8f6f17806a59460a10a6a0232b4f6ebc425727f63478a0305dd9b5ec4882c",
+      "revision": "a6b264a07d438a442f2ee073aef3e8b7fe4ea41f",
+      "locator": "line 1"
+    },
+    "course": {
+      "source_id": "input-67d8e50df60372fac4d232ae23fb5526ca540276297dab5b9406443b759aec4e",
+      "revision": "bc299328992d7da0aa6ab242be2b9365660d9ab7",
+      "locator": "line 1"
+    },
+    "recipe": {
+      "source_id": "input-af3cd57167c28d103b2ab5b82d5b9c1162e202bdb1ae1c8f9c3fc7e82cdaee5a",
+      "revision": "5c07080df34ecfd15714a69daa82c2844ce28985",
+      "locator": "line 1"
+    }
+  },
+  "limitations": [
+    "No model answer evaluation",
+    "OS filesystem cache not flushed",
+    "Small synthetic corpus"
+  ]
+}
