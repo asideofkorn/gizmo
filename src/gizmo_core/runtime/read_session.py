@@ -1,9 +1,14 @@
-"""Read-only, request-local memoization with a concurrent-publication fence.
+"""Read-only, request-local memoization and one consistent view per request.
 
 No cache survives a call. Keys include the resolved workspace and immutable
-revisions. All participating refs (including HEAD) must remain unchanged across
-the request; otherwise fail closed and let the caller retry. Mutations never
-enter this scope. A cache is not an authority or a replacement for validation.
+revisions. A PostgreSQL store reads every query of the request through one
+read-only repeatable-read transaction, so the request sees the database as it
+was when its first query ran: a publication committed meanwhile neither blocks
+nor fails the read, and the next request sees it. A git store has no such
+snapshot, so all its participating refs (including HEAD) must remain unchanged
+across the request; otherwise fail closed and let the caller retry. Mutations
+never enter this scope. A cache is not an authority or a replacement for
+validation.
 """
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -23,16 +28,37 @@ class Session:
         self.cache = {}
         self.guards = {}
         self.bytes = 0
+        self.snapshots = {}
 
     def guard(self, store):
+        if getattr(store, 'snapshot_reads', False):
+            return  # Every query of this request already reads one database snapshot.
         key = str(store.root)
         if key not in self.guards:
-            self.guards[key] = (store, store._git('show-ref', '--head').stdout)
+            self.guards[key] = (store, self._token(store))
+
+    def snapshot(self, key, open_snapshot):
+        """The request's shared read-only snapshot connection for key, opened on first use."""
+        if key not in self.snapshots:
+            self.snapshots[key] = open_snapshot()
+        return self.snapshots[key]
+
+    def close(self):
+        snapshots, self.snapshots = self.snapshots, {}
+        for connection, _ in snapshots.values():
+            try:
+                connection.close()  # Discards the read-only transaction; nothing to commit.
+            except Exception:
+                pass
+
+    @staticmethod
+    def _token(store):
+        return store.guard_token() if hasattr(store, 'guard_token') else store._git('show-ref', '--head').stdout
 
     def verify(self):
         from store import Conflict
         for store, before in self.guards.values():
-            if store._git('show-ref', '--head').stdout != before:
+            if self._token(store) != before:
                 raise Conflict('Workspace refs changed during read; retry against a fresh snapshot.')
 
 
@@ -49,6 +75,16 @@ def scope(enabled=True):
             session.verify()
     finally:
         CURRENT.reset(token)
+        session.close()
+
+
+def _sizing(value):
+    """Size-only JSON stand-ins so set and byte values count against the budget instead of skipping it."""
+    if isinstance(value, (set, frozenset)):
+        return list(value)
+    if isinstance(value, (bytes, bytearray)):
+        return value.decode('latin-1')
+    raise TypeError(type(value).__name__)
 
 
 def memo(category, key, load, *, clone=False):
@@ -63,7 +99,7 @@ def memo(category, key, load, *, clone=False):
     request_metrics.count(category + '_cache_misses')
     value = load()
     try:
-        size = len(value) if isinstance(value, bytes) else len(json.dumps(value, ensure_ascii=False).encode())
+        size = len(value) if isinstance(value, bytes) else len(json.dumps(value, ensure_ascii=False, default=_sizing).encode())
     except (TypeError, ValueError):
         request_metrics.count('cache_budget_skips')
         return value

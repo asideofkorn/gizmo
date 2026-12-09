@@ -1,0 +1,125 @@
+# Local PostgreSQL workspace
+
+PostgreSQL is an explicit backend for Core, Evolution and generic Work together.
+The existing Git backend remains available for existing workspaces. A PostgreSQL
+root contains `postgres.json`; an invalid or unavailable database fails closed,
+without falling back to Git. No operational Git repository is required.
+
+## Install and start
+
+Install PostgreSQL 17 using your operating system package manager. On macOS,
+`brew install postgresql@17` installs binaries; do not enable a shared service.
+Install the reviewed package with `python -m pip install '.[postgres]'` in a
+Python 3.12+ virtual environment. The following uses a new private runtime path:
+
+```sh
+export PG_BIN="$(brew --prefix postgresql@17)/bin"  # macOS; omit if binaries are on PATH
+export GIZMO_PG_HOME="$HOME/.local/share/gizmo-postgres"
+sh local-postgres.sh init
+sh local-postgres.sh health
+export GIZMO_POSTGRES_DSN="host=$GIZMO_PG_HOME/socket port=55439 dbname=gizmo_local user=gizmo_runtime"
+gizmo-core-postgres --root "$HOME/.local/share/gizmo-personal" init personal-local
+gizmo-core-postgres --root "$HOME/.local/share/gizmo-personal" health
+gizmo-core --workspace "$HOME/.local/share/gizmo-personal" call get_backend_identity
+```
+
+The cluster listens on a private Unix socket only. The runtime role is not a
+superuser. The socket DSN contains no password; if using credentials, keep them
+in a protected environment/libpq service, never in Git, tool arguments or logs.
+Do not point this setup at an existing database. `init` applies the versioned,
+checksummed schema and creates empty revision scopes; repeat initialization with
+the same identity is safe. Unsupported schema/identity changes fail closed.
+No automatic Git-store import occurs.
+
+Stop with `sh local-postgres.sh stop`; restart with `sh local-postgres.sh start`.
+`status` checks the cluster process; `health` checks connectivity. Keep the same
+runtime path/port when invoking these commands. Use a short socket path (Unix
+socket path length is platform-limited).
+
+## Roles and sources
+
+`postgres.json` identifies backend, format, workspace, DSN environment name and
+maximum connection role. Separate config roots can bind the same database
+workspace with `role` set to `operator`, `proposer`, `reviewer` or `reader`, and
+`artifact_root` set to the same absolute private originals directory. The
+operator profile may narrow itself; a worker config cannot acquire operator or
+reviewer capability through tool arguments. OS configuration and DB credentials
+remain trusted operator controls, not an adversarial-process sandbox. Runtime
+queries and row-level security both scope database rows to the configured
+workspace. Workers should receive only MCP tools, never the operator files or SQL
+credentials.
+
+Operator: `--write --execute`; proposer: `--evolution-worker-id proposer-1`;
+reviewer: `--evolution-worker-id reviewer-1 --repair-reviewer`; reader: no write
+flags. All profiles expose `get_backend_identity`. Verify backend/workspace,
+profile/runtime SHA and the worker skill digest before switching clients together.
+The PostgreSQL profile permits only one active batch across the workspace.
+Reasoning runs outside transactions; claim attempts and lease expiry fence results.
+
+Only explicitly admitted sources should be ingested. Existing domain validators
+still apply to canonical records. Keep provider identities/revisions, coverage,
+authorship and unknown dates. `capture_input` accepts `captured: null` when the
+original date is unknown. Changes preserve historical bytes; explicit
+`get_input_passage(..., historical=true)` returns retained historical evidence,
+not a current-validity assertion. Current withdrawal and source permissions still
+apply. Revisions are opaque and separate for Core, Evolution and Work.
+
+## Backup and recovery
+
+```sh
+gizmo-core-postgres --root "$HOME/.local/share/gizmo-personal" backup /private/path/new-backup
+gizmo-core-postgres --root /private/path/new-restored-root restore /private/path/new-backup restored-personal
+```
+
+Backup takes one consistent workspace snapshot plus hash-checked referenced
+original images. It includes receipts, historical payloads, jobs/attempts,
+contracts/evaluations, outbox and subscriber progress. It excludes unrelated
+workspaces, credentials and logs. Restore requires a new directory and workspace
+identity, verifies all hashes, preserves opaque revisions and durable progress,
+and releases subscriber ownership leases. Verify the restored source/history,
+receipt replay, originals and worker checkpoints before routing traffic.
+Backups contain private data and need the same retention/access policy as sources.
+Reapply current withdrawal/access restrictions before serving an older backup.
+
+After PostgreSQL accepts writes, switching to the old Git workspace loses those
+writes. Roll back to a compatible PostgreSQL runtime against the same state, or
+restore and reconcile every later receipt/event before resuming. If write
+preservation cannot be demonstrated, remain stopped and repair forward.
+
+## Search index
+
+Input search uses a derived term index (`gizmo_pg_input_terms`) holding exactly the
+terms retrieval scores on. Writes keep it current in the publishing transaction.
+It is not backed up. Before each search, one statement checks that the index covers
+every visible input at its current fingerprint; if not, search falls back to the
+full scan, so a missing or stale index is slower, never incomplete. Withdrawal
+and purge remove indexed terms with the source.
+
+Databases created before the index, and every restore, start without index rows.
+Apply the schema and build the index (operator profile):
+
+```sh
+gizmo-core-postgres --root "$HOME/.local/share/gizmo-personal" reindex-search
+```
+
+## Shared local server
+
+Instead of letting each app start its own `gizmo-core ... serve` process, you can run one shared server and have the apps connect through a small relay, so a deploy reaches every app without restarting any of them:
+
+```sh
+gizmo-core --workspace "$PROFILE" --write serve-socket --socket ~/.gizmo/run/core-write.sock
+```
+
+- **Access.** The socket's folder must be owner-only (0700), the socket is created 0600, and the server refuses peers running as another user. It opens no TCP port.
+- **Isolation.** Each connection runs in its own child process forked from the warm parent, so a slow call in one app never blocks another.
+- **Reads and saves together.** Each read call runs all its queries in one read-only repeatable-read transaction, so it sees the database as of its first query. A save from another app at the same moment neither waits for the read nor fails it; the next read sees the save. Saves still refuse an edit based on an outdated revision.
+- **Authority.** The profile flags work as they do for `serve`. `--apply` (with `--write`) lets clients apply previews the user confirmed, through `execute_operation`, without `--execute`'s evolution review tools. Worker identities and `--file-root` are refused, and the server reads no local files by path.
+- **Clients.** Apps launch `gizmo_relay.py --socket <path>`, a standard-library script. Copy it outside the release folders so deploys don't change it.
+- **Deploys.** When the server restarts, the relay reconnects and replays the app's own `initialize`. A call in flight at that moment gets a retryable error; reuse its `operation_id`.
+
+## Qualification
+
+Set `GIZMO_TEST_PG_DSN` to a disposable migrated local database and run the installed
+package's synthetic tests. PostgreSQL tests never seed production. Unset it for
+the ordinary Git-only suite. Real-source manifests, private archived corpora and
+fresh-source evaluation results belong outside this reusable package.

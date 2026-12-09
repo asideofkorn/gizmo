@@ -46,3 +46,8 @@ def seed():
 def guidance():
     """gizmo-core-guidance: install the routing instruction in a client project."""
     load("client_guidance").main()
+
+
+def postgres():
+    """gizmo-core-postgres: explicit local initialization, health and backup/restore."""
+    load("postgres_admin").main()

@@ -14,6 +14,57 @@ storage compatibility and rollback so the notes remain useful across jumps.
 
 ## Unreleased
 
+- **Development moved here.** This repository is now Gizmo's development source instead of a reviewed copy. The development suite (`tests/development/`), the worker and report tools (`tools/`), the macOS launch agents and scripts (`ops/`) and the guides moved with the code. `run_tests.py` runs all of it against the installed package. Tests that needed private recipe and people records stayed behind. CI is now **CI** and also runs `tools/privacy_check.py`, which fails on non-example email addresses, credential shapes, IP addresses, home-directory paths and unreviewed binaries. A local terms file covers private names. The detailed evolution and reference-first sections of the README moved to `docs/`.
+- **Failed calls are kept as problems.** Through the MCP server, a failed tool call was recorded only as an error type in the content-free metrics, so the cause could not be found afterwards. Core now also writes each failed call to `telemetry/problems-YYYY-MM.jsonl` in the profile, kept three months. Each row has the message with secrets removed and any input the argument validator echoed omitted, and the innermost Core frames (`file:line function`). Arguments are never recorded. `tools/gizmo_problems.py` groups failures by tool, error and message into problems with a signature, prints a fix brief, and records triage in `problems/state.json`. A problem marked fixed that happens again shows as regressed. `tools/gizmo_report.py report` lists the open ones.
+- **Saved files keep their own name, folder and source ID.** A file saved by path through the local relay was always stored under the file's own name, even when the chat gave a clearer one, so five transcript recordings were all saved as `transcript.md`. Now `filename` keeps the chat's name, and `original_filename` and `source_folder` record the file's own name and the one folder it sits in. The relay sends these in the call's `_meta`, which a chat can't set, and Core records them only when their SHA-256 matches the saved bytes. A new optional `source_ref` (on `capture_file`, `capture_image` and `capture_input`) holds a stable source ID such as `recorder:33FA8C`.
+- **Repeat saves are reported.** A save whose bytes or `source_ref` match an earlier input is kept and returns `same_content_as` / `same_source_ref_as`. `find_input_captures` now also looks up by `content_sha256`, `source_ref` or `paths` (the relay sends only each file's SHA-256), so a batch import can skip files already saved.
+- **Backfill for earlier saves.** Operator command `backfill-file-origins --scan DIR [--apply]` matches saved inputs to files on disk by SHA-256 and records their own name and folder. It is a dry run without `--apply`, and a file found in several places is reported, not guessed.
+- **Fewer false duplicate flags.** A handle is no longer flagged as possibly the same as one of a different stated kind only because their names overlap, such as a person and a course named after them. Shared keys and exact names are still flagged. The rule also applies when reading, so such flags saved earlier no longer show.
+- **Upgrade note:** the relay changed. Copy `gizmo_relay.py` to `runtime/bin/gizmo-relay.py` with the release. Apps use the new relay after their next restart. An older relay keeps working, but it overwrites a chat's file name and sends no file facts.
+
+- **Places and people can be corrected.** New tool `correct_entity` renames an entity handle, changes its kind, adds or removes names and identity keys, or retires a handle created by mistake (`status="retired"`; `"active"` restores it). Before, a wrong place or person could not be fixed or removed: `withdraw_record` refused it with a generic error, so agents created a second handle and left the wrong one in lookups. `withdraw_record` now points to `correct_entity` for entity handles. The ID keeps working and each correction keeps its reason.
+
+- **Reads no longer fail when another app saves.** On PostgreSQL, every read call (`get_context`, `discover`, `query_domain` and the other read tools) now runs in one read-only snapshot. Before, a read that overlapped any save in the workspace failed with "Workspace refs changed during read" and had to be retried. Reads also open one database connection instead of several. The git-backed store keeps its existing check.
+
+- **Recipe catalog operations.** `propose_operation` adds three recipe actions:
+  - `revise_recipe` publishes a new current revision and keeps earlier ones. The source carries over; cite corrected text with `input_id`.
+  - `record_feedback` records a person-attributed rating or comment pinned to a revision.
+  - `archive_recipe` retires a recipe.
+
+  Each uses the same preview, confirm and execute flow. Previews for creating and revising list every problem at once: unsupported units (with the allowed list), unknown ingredients (with existing matches), duplicate new ingredients and unknown step references. `stick` is now an accepted unit.
+
+- **Smaller `discover`.** A general `discover` call lists only operation names for each domain, for example `"recipes": ["archive_recipe", "create_recipe", ...]`. Fields, notes and examples come with `discover(domain=...)` or when the task concerns that domain. Adding an operation now adds a name to the general reply, not its field list.
+
+- **Shared local server (DR-026).** `gizmo-core serve-socket --socket PATH` serves
+  local clients on an owner-only Unix socket (0700 folder, 0600 socket, peer uid
+  checked, no TCP port), with a forked child per connection. Apps launch the
+  standard-library relay `gizmo_relay.py`, which reconnects after a server
+  restart and replays the app's own `initialize`; a call cut off by a restart
+  gets a retryable error. Upgrade note: install the relay outside the release
+  folders and restart each client once to load it. Afterwards a deploy only
+  restarts the server.
+- **Apply permission level.** `--apply` (with `--write`) lets clients run
+  `execute_operation` on previews the user confirmed, without `--execute`'s
+  evolution review tools. Upgrade note: clients that used `--execute` only to
+  apply confirmed changes should switch to `--apply`.
+- **Save provenance.** Inputs, records and corrections carry `saved_at` (local
+  time with offset), `core` (version+commit), and when known `saved_by`, `app`
+  and `session`. `capture_input` takes an optional `conversation` reference.
+  Release `BUILD.json` records `source_commit` and `source_dirty`.
+- **Images.** Originals are accepted up to 20 MiB and 50 MP, and HEIC/HEIF is
+  checked structurally (no new dependency). Through the relay, a `path` given to
+  `capture_image` or `capture_file` is read on the client side; chat upload
+  folders are allowed. `get_image_original` replies arrive as a local file,
+  with a JPEG preview for HEIC on macOS.
+- **Writes.** Captures that only add a record accept a stale
+  `expected_revision` and apply to the current state. Edits to existing records
+  stay strict. Claim saves reuse one Core snapshot per write, instead of
+  reloading it for every source check.
+- **Worker skill.** New guidance on when to set `effective_from`/`effective_to`.
+  New jobs pin the new skill digest; existing jobs keep theirs.
+- **Telemetry.** Call timings record the Core build, app and client session.
+  Recipe catalog changes verify attributions against the store's people records.
+
 - **MCP reads and diagnostics (local candidate).** Request-local snapshot and
   verification reuse with a concurrent-publication fence; no persistent cache or
   new canonical storage format. Ordinary results are ranked and limited to 20,

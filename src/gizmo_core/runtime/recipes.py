@@ -18,7 +18,7 @@ LIFECYCLES = {'active', 'archived'}
 INTERPRETATIONS = {'imported', 'interpreted', 'confirmed', 'ambiguous'}
 UNITS = frozenset(
     'mg g kg oz lb mL L tsp tbsp cup fl-oz pt qt gal count each clove stalk sprig head '
-    'leaf slice piece pinch dash package can jar bottle bunch serving batch loaf mm cm m'.split()
+    'leaf slice piece pinch dash package can jar bottle bunch serving batch loaf stick mm cm m'.split()
 )
 EXACT_GROUPS = ({'mg': 1, 'g': 1000, 'kg': 1000000}, {'mL': 1, 'L': 1000})
 

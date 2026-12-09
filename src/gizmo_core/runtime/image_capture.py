@@ -16,15 +16,89 @@ from typing import Literal
 from PIL import Image
 
 
-ImageMime = Literal["image/png", "image/jpeg"]
-MAX_BYTES = 512 * 1024
+ImageMime = Literal["image/png", "image/jpeg", "image/heic", "image/heif"]
+# Originals live in the private artifact folder, not in database rows, so a whole phone photo fits.
+MAX_BYTES = 20 * 1024 * 1024
 MAX_BASE64 = 4 * ((MAX_BYTES + 2) // 3)
-MAX_PIXELS = 16_000_000
-MAX_DIMENSION = 8192
+MAX_PIXELS = 50_000_000  # 48 MP phone photos
+MAX_DIMENSION = 10_000
 _ID = re.compile(r"input-[0-9a-f]{64}\Z")
 _PNG = b"\x89PNG\r\n\x1a\n"
 _JPEG = b"\xff\xd8\xff"
 _FORMATS = {"image/png": ("PNG", _PNG), "image/jpeg": ("JPEG", _JPEG)}
+_HEIF_MIMES = {"image/heic", "image/heif"}
+# ftyp brands of still HEIF/HEIC images (ISO/IEC 23008-12); sequences and video brands are refused.
+_HEIC_BRANDS = {b"heic", b"heix", b"heim", b"heis"}
+_HEIF_BRANDS = _HEIC_BRANDS | {b"mif1", b"mif2"}
+_HEIF_CONTAINERS = {b"meta", b"iprp", b"ipco"}
+
+
+def _boxes(raw, start, end):
+    """Yield (type, payload_start, box_end) for ISOBMFF boxes that exactly tile raw[start:end]."""
+    position = start
+    while position < end:
+        if position + 8 > end:
+            raise ValueError("truncated box header")
+        size = int.from_bytes(raw[position:position + 4], "big")
+        kind = raw[position + 4:position + 8]
+        header = 8
+        if size == 1:
+            if position + 16 > end:
+                raise ValueError("truncated box header")
+            size, header = int.from_bytes(raw[position + 8:position + 16], "big"), 16
+        elif size == 0:
+            size = end - position
+        if size < header or position + size > end:
+            raise ValueError("box overruns its container")
+        yield kind, position + header, position + size
+        position += size
+
+
+def _heif_size(raw, mime_type="image/heif"):
+    """Validate the HEIF container structure and return the largest image's (width, height).
+
+    Pillow cannot decode HEIF without a native plugin, so this checks the box structure only: an
+    image ftyp brand first, boxes that tile the file exactly (no trailing data), image metadata and
+    media data present, and the declared image spatial extents ('ispe')."""
+    try:
+        boxes = list(_boxes(raw, 0, len(raw)))
+        if not boxes or boxes[0][0] != b"ftyp":
+            raise ValueError("missing ftyp")
+        _, start, end = boxes[0]
+        major = raw[start:start + 4]
+        brands = {major} | {raw[i:i + 4] for i in range(start + 8, end - 3, 4)}
+        # The major brand decides the format (AVIF files also list mif1); HEIC also needs a HEVC brand.
+        if major not in _HEIF_BRANDS or (mime_type == "image/heic" and not brands & _HEIC_BRANDS):
+            raise ValueError("not a still HEIF image of the declared type")
+        kinds = {kind for kind, _, _ in boxes}
+        if b"meta" not in kinds or not kinds & {b"mdat", b"idat"}:
+            raise ValueError("missing image metadata or data")
+        extents = []
+
+        def walk(kind, start, end):
+            if kind == b"meta":
+                start += 4  # FullBox version and flags
+            for child, child_start, child_end in _boxes(raw, start, end):
+                if child == b"ispe":
+                    if child_end - child_start < 12:
+                        raise ValueError("short ispe")
+                    width = int.from_bytes(raw[child_start + 4:child_start + 8], "big")
+                    height = int.from_bytes(raw[child_start + 8:child_start + 12], "big")
+                    extents.append((width, height))
+                elif child in _HEIF_CONTAINERS:
+                    walk(child, child_start, child_end)
+
+        for kind, start, end in boxes:
+            if kind == b"meta":
+                walk(kind, start, end)
+        if not extents:
+            raise ValueError("no image extents")
+        width, height = max(extents, key=lambda size: size[0] * size[1])
+        if not width or not height:
+            raise ValueError("empty image extents")
+        return width, height
+    except ValueError as exc:
+        raise ValueError(f"Original image is not a complete HEIF/HEIC file ({exc}).") from None
 
 
 def _check_size(raw):
@@ -104,6 +178,12 @@ def _jpeg_ends_at_eoi(raw):
 
 def inspect(raw, mime_type):
     _check_size(raw)
+    if mime_type in _HEIF_MIMES:
+        width, height = _heif_size(raw, mime_type)
+        if max(width, height) > MAX_DIMENSION or width * height > MAX_PIXELS:
+            raise ValueError(f"Image dimensions exceed {MAX_DIMENSION} pixels per side or {MAX_PIXELS} total pixels.")
+        return {"mime_type": mime_type, "sha256": hashlib.sha256(raw).hexdigest(),
+                "size_bytes": len(raw), "width": width, "height": height}
     declared = _FORMATS.get(mime_type)
     if declared is None or not raw.startswith(declared[1]):
         raise ValueError("Original image signature must match the declared PNG or JPEG MIME type.")
@@ -143,6 +223,9 @@ class Originals:
     """Local sidecar for one Git workspace and its shared publication ref."""
 
     def __init__(self, store):
+        if getattr(store, "is_postgres", False):
+            self.root = store.artifact_root
+            return
         common = store._git("rev-parse", "--path-format=absolute", "--git-common-dir")
         self.root = Path(os.fsdecode(common.stdout.rstrip(b"\n"))) / "gizmo-originals-v1"
 

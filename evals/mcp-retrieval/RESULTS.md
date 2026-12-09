@@ -8,7 +8,7 @@ results, not production percentiles or proof of agent-answer quality.
 
 ## Source, method and reproducibility
 
-Development source: `openclaw-gizmo/services/gizmo-core`, branch
+Development source: the earlier private development repository, branch
 `feat/led224-mcp-performance`. Reviewed standalone source `1ae4571` was reconciled
 at `604aeec`; its 110 mapped files matched byte-for-byte. Initial P1/P2 checkpoint
 `eea868c` was preserved separately at `5ae8f31` (116 identical exported files).

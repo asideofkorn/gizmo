@@ -6,6 +6,10 @@ judge semantic support; valid source references alone do not prove truth.
 
 ## Local setup
 
+For the local PostgreSQL backend, follow [POSTGRES.md](POSTGRES.md). Select the
+same database workspace for operator, proposer and reviewer; the Git setup below
+is for existing Git profiles. Never mix their operational stores.
+
 Use Python 3.12+, Git and a local client that launches stdio MCP servers. This
 section targets the Git-backed evolution queue. The separate `gizmo-context`
 SQLite refresh queue uses different commands and worker IDs.

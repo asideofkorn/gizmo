@@ -112,8 +112,14 @@ class ToolAnnotationTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(first.isError, first.content)
             self.assertFalse(replay.isError, replay.content)
             self.assertEqual(first.structuredContent, replay.structuredContent)
-            self.assertTrue(stale.isError)
-            self.assertIn("revision", str(stale.content).lower())
+            # A new capture only adds a record, so a stale revision is applied to the current state.
+            self.assertFalse(stale.isError, stale.content)
+            # Changing an existing record still requires the current revision.
+            withdrawal = await client.call_tool("withdraw_input", {
+                "operation_id": "fixture-op-003", "source_id": first.structuredContent["result"]["source_id"],
+                "reason": "fixture", "expected_revision": initial_revision})
+            self.assertTrue(withdrawal.isError)
+            self.assertIn("revision", str(withdrawal.content).lower())
 
     async def test_worker_wire_profiles_keep_context_readonly_and_mutations_scoped(self):
         worker = await self.observed_tools(("--worker-id", "fixture-worker"))

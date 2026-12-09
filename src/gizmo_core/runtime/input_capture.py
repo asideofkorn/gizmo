@@ -4,7 +4,7 @@ import re
 from typing import Literal
 
 
-CaptureKind = Literal["reference", "excerpt", "summary", "user_description", "retained_text", "original_media"]
+CaptureKind = Literal["reference", "excerpt", "summary", "user_description", "retained_text", "original_media", "transcribed"]
 _WEB_LINK = re.compile(r"https?://[^\s<>]+", re.IGNORECASE)
 _MARKDOWN_LINK = re.compile(r"\[[^\]\n]*\]\((https?://[^\s<>]+)\)", re.IGNORECASE)
 _LINK_TOKEN = re.compile(r"\[[^\]\n]*\]\(https?://[^\s<>]+\)|<https?://[^\s<>]+>|https?://[^\s<>]+",

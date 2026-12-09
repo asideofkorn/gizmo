@@ -40,9 +40,12 @@ def required(*values):
 class Coordinator:
     def __init__(self, root: Path, worker: str, *, clock=time.time):
         required(worker)
-        self.store = WorkStore(root)
+        from backend import open_store
+        self.store = open_store(root, "work", role="proposer")
         self.worker = worker
         self.clock = clock
+        if getattr(self.store, "is_postgres", False):
+            self.store.clock = clock
 
     def enqueue(self, work_id, source_id, revision, text):
         """Operator-only trigger; each work ID binds immutable input and spec."""

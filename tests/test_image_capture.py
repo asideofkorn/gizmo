@@ -141,14 +141,14 @@ class OriginalImageTests(unittest.TestCase):
             for arguments in values:
                 with self.subTest(size=size, operation=arguments["operation_id"]):
                     if size > image_capture.MAX_BYTES:
-                        with self.assertRaisesRegex(ValueError, "524288"):
+                        with self.assertRaisesRegex(ValueError, str(image_capture.MAX_BYTES)):
                             self.core.capture_image(**arguments)
                     else:
                         # The prior call in this loop may have advanced the shared revision.
                         arguments["expected_revision"] = self.core.discover()["revision"]
                         receipt = self.core.capture_image(**arguments)
                         self.assertEqual(receipt["result"]["original_image"]["size_bytes"], size)
-        with self.assertRaisesRegex(PermissionError, "inline images only"):
+        with self.assertRaisesRegex(PermissionError, "doesn't read local paths"):
             core_module.Core(self.root, writable=True).capture_image(
                 **self.args("fixture-no-local-profile", path=str(file), data_base64=None))
         with self.assertRaises(PermissionError):

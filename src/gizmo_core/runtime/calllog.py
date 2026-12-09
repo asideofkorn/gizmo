@@ -23,7 +23,7 @@ MAX_TEXT = 4000
 RETURNED_LIMIT = 25
 REDACTED = "[REDACTED]"
 READ_TOOLS = {"get_context", "find_tasks", "list_tasks"}
-WRITE_TOOLS = {"capture_entity", "confirm_identity", "capture_file", "capture_task", "set_task_status", "update_task", "capture_input", "withdraw_input",
+WRITE_TOOLS = {"capture_entity", "correct_entity", "confirm_identity", "capture_file", "capture_task", "set_task_status", "update_task", "capture_input", "withdraw_input",
                "withdraw_record", "correct_record", "capture_observation", "record_decision", "record_feedback",
                "propose_operation", "execute_operation", "report_outcome", "propose_improvement"}
 ID_KEYS = ("task_id", "source_id", "item_id", "recipe_id", "proposal_id", "id")
@@ -125,6 +125,8 @@ def git_dir(root):
 
 
 def folder_for(root):
+    if (Path(root) / "postgres.json").is_file():
+        return Path(root) / "telemetry"
     common = git_dir(root)
     return common / "gizmo-core" if common else None
 
@@ -146,12 +148,12 @@ def _month_index(month):
     return year * 12 + number - 1
 
 
-def prune(folder, today=None):
+def prune(folder, today=None, prefix="calls-"):
     """Delete monthly files older than the retention window."""
     today = today or datetime.now(timezone.utc).strftime("%Y-%m-%d")
     newest = _month_index(today[:7])
-    for path in Path(folder).glob("calls-*.jsonl"):
-        month = path.stem[len("calls-"):]
+    for path in Path(folder).glob(f"{prefix}*.jsonl"):
+        month = path.stem[len(prefix):]
         if re.fullmatch(r"\d{4}-\d{2}", month) and newest - _month_index(month) > RETENTION_MONTHS:
             path.unlink()
 

@@ -1,5 +1,7 @@
 {
   "distribution": "private-repository-preparation",
+  "source_commit": "0a0b6f9",
+  "source_dirty": false,
   "storage_format": 1,
   "version": "0.9.0.dev8"
 }
