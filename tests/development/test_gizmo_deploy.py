@@ -28,6 +28,10 @@ class FakeDeployer(gizmo_deploy.Deployer):
         self.restarts = 0
         self.notes = []
         self.history = ""
+        self.changes = ["src/gizmo_core/runtime/core.py"]
+
+    def changed_paths(self, old, new):
+        return list(self.changes)
 
     def fetch_main(self):
         return self.main
@@ -185,6 +189,41 @@ class DeployTests(unittest.TestCase):
         self.assertEqual((row["event"], row["schema_changed"], row["smoke_problems"]), ("dry_run", True, []))
         self.assertEqual((self.d.current(), self.d.restarts), ("gizmo-0000000", 0))
         self.assertFalse((self.d.releases / "dryrun-aaaaaaa").exists())
+
+    def test_merges_that_change_no_runtime_file_are_not_deployed(self):
+        gizmo_deploy.deploy(self.d)
+        self.d.main = "c" * 40
+        self.d.commits_on_main.add(self.d.main)
+        self.d.changes = ["README.md", ".github/workflows/test.yml", "ops/install.sh"]
+        self.assertEqual(gizmo_deploy.check(self.d)["event"], "skipped_no_runtime_change")
+        self.assertEqual((self.d.current(), self.d.restarts), ("gizmo-aaaaaaa", 1))
+        self.assertEqual(gizmo_deploy.check(self.d)["event"], "up_to_date")
+        self.assertEqual(gizmo_deploy.deploy(self.d, force=True)["event"], "deployed")
+        self.assertEqual(self.d.current(), "gizmo-ccccccc")
+        self.d.main = "d" * 40
+        self.d.commits_on_main.add(self.d.main)
+        self.d.changes = ["docs/EVOLUTION.md", "tools/gizmo_problems.py"]
+        self.assertEqual(gizmo_deploy.check(self.d)["event"], "deployed")
+
+    def test_old_releases_and_backups_are_pruned_but_never_live_or_previous(self):
+        import os, time
+        for i in range(14):
+            folder = self.d.releases / f"old-{i:02d}"
+            folder.mkdir(parents=True)
+            os.utime(folder, (time.time() - 1000 + i, time.time() - 1000 + i))
+        old = self.d.releases / "gizmo-0000000"
+        os.utime(old, (time.time() - 5000, time.time() - 5000))
+        backups = self.root / "backups"
+        for i in range(12):
+            (backups / f"predeploy-2026120{i % 9}-{i:06d}").mkdir(parents=True)
+        (backups / "nightly-20261201-000000").mkdir()
+        row = gizmo_deploy.deploy(self.d)
+        self.assertEqual(row["pruned"], {"releases": 6, "backups": 2})
+        left = {p.name for p in self.d.releases.iterdir() if p.name != "current"}
+        self.assertEqual(len(left), 10)
+        self.assertTrue({"gizmo-aaaaaaa", "gizmo-0000000"} <= left)
+        self.assertEqual(len(list(backups.glob("predeploy-*"))), 10)
+        self.assertTrue((backups / "nightly-20261201-000000").exists())
 
     def test_a_second_deploy_waits_for_the_first(self):
         with self.d.locked():
