@@ -1,10 +1,12 @@
 """Eligibility, held paths, budget, kill switch and merging, with GitHub and the reviewer faked."""
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
 import unittest
+from unittest import mock
 
 import gizmo_review as gr
 
@@ -66,6 +68,9 @@ class FakeGate(gr.Gate):
 
     def notify(self, message):
         self.notes.append(message)
+
+    def workdir(self, review_id):
+        return self.folder / "work" / review_id / "checkout"
 
     def prepare(self, pr, diff, workdir):
         workdir.mkdir(parents=True)
@@ -194,15 +199,98 @@ class GateTests(unittest.TestCase):
         self.assertEqual(self.events(), ["reviewed", "merge_refused"])
         self.assertNotIn("deploy", self.g.kinds())
 
-    def test_reviewer_session_has_no_github_credentials(self):
-        import os
-        os.environ["GH_TOKEN"] = "fictional-token"
-        self.addCleanup(os.environ.pop, "GH_TOKEN")
-        env = gr.Gate(root=self.g.root).session_env(self.g.root / "work-x")
-        self.assertNotIn("GH_TOKEN", env)
-        self.assertTrue(env["GH_CONFIG_DIR"].endswith("-noauth"))
-        self.assertEqual(Path(env["GIT_CONFIG_GLOBAL"]).read_text(), "")
+    def test_reviewer_session_has_no_credentials(self):
+        inherited = {"HOME": "/Users/example", "USER": "example", "PATH": "/usr/bin", "GH_TOKEN": "t",
+                     "GITHUB_TOKEN": "t", "GIT_ASKPASS": "/x", "SSH_AUTH_SOCK": "/s", "ANTHROPIC_API_KEY": "k",
+                     "GIZMO_POSTGRES_DSN": "host=/tmp"}
+        with mock.patch.dict(os.environ, inherited, clear=True):
+            env = gr.Gate(root=self.g.root).session_env(Path("/private/tmp/gizmo-rv-x/checkout"))
+        self.assertEqual({k for k in env if k in inherited}, {"HOME", "USER", "PATH"})
+        self.assertEqual(env["GIT_CONFIG_GLOBAL"], "/dev/null")
+        self.assertEqual(env["TMPDIR"], "/private/tmp/gizmo-rv-x/checkout/.tmp")
+        self.assertNotIn("/Users/example", env["PATH"])
 
+    def test_reviewer_command_pins_and_closes_the_sandbox(self):
+        command = gr.Gate(root=self.g.root).command()
+        value = lambda flag: command[command.index(flag) + 1]  # noqa: E731
+        self.assertEqual((value("--model"), value("--effort")), (gr.REVIEWER["model"], gr.REVIEWER["effort"]))
+        allowed = value("--allowedTools").split(",")
+        for tool in ("Read", "Grep", "Glob", "Edit", "Write", "Bash"):
+            self.assertNotIn(tool, allowed)  # file tools are scoped to the checkout, the shell to fixed forms
+        self.assertIn("Edit(./**)", allowed)
+        sandbox = json.loads(value("--settings"))["sandbox"]
+        self.assertTrue(sandbox["enabled"] and sandbox["failIfUnavailable"])
+        self.assertFalse(sandbox["allowUnsandboxedCommands"])
+        self.assertEqual(sandbox["network"]["allowedDomains"], [])
+        self.assertEqual(sandbox["filesystem"]["denyRead"], ["~"])
+        self.assertNotIn("sandbox", gr.SETTINGS)  # the judge, which has no shell, keeps the plain lockdown
+
+    def test_session_folder_is_outside_the_home_folder(self):
+        with TemporaryDirectory() as home:
+            with mock.patch.object(Path, "home", return_value=Path(home)), \
+                    mock.patch.dict(os.environ, {"TMPDIR": home}), mock.patch("tempfile.tempdir", None):
+                with self.assertRaisesRegex(RuntimeError, "outside the home folder"):
+                    gr.Gate(root=self.g.root).workdir("rv-20261209-180000-7-abcdef")
+                self.assertEqual(list(Path(home).iterdir()), [])
+
+
+def git(*args, cwd=None):
+    return subprocess.run(["git", "-c", "user.name=Example", "-c", "user.email=owner@example.invalid",
+                           "-c", "init.defaultBranch=main", *args], cwd=cwd, check=True, capture_output=True,
+                          text=True).stdout
+
+
+class StandaloneClone(unittest.TestCase):
+    """The real Git steps: the session gets its own clone, so nothing it plants reaches the gate's clone."""
+
+    def setUp(self):
+        self.tmp = TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        base = Path(self.tmp.name)
+        origin, seed = base / "origin.git", base / "seed"
+        git("init", "-q", "--bare", str(origin))
+        git("init", "-q", str(seed))
+        (seed / "a.py").write_text("print('a')\n")
+        git("add", ".", cwd=seed)
+        git("commit", "-q", "-m", "seed", cwd=seed)
+        git("push", "-q", str(origin), "HEAD:main", cwd=seed)
+        (seed / "a.py").write_text("print('b')\n")
+        git("commit", "-q", "-am", "change", cwd=seed)
+        self.head = git("rev-parse", "HEAD", cwd=seed).strip()
+        git("push", "-q", str(origin), "HEAD:refs/pull/7/head", cwd=seed)
+        self.gate = gr.Gate(root=base / "local", clock=lambda: T0)
+        self.gate.folder.mkdir(parents=True)
+        git("clone", "-q", str(origin), str(self.gate.folder / "source"))
+        self.marker = base / "planted-command-ran"
+        real_run = subprocess.run
+
+        def run(argv, *args, **kwargs):  # skip building the venv; the Git steps are what is tested
+            if argv[0] == gr.PYTHON or str(argv[0]).endswith(".venv/bin/python"):
+                return subprocess.CompletedProcess(argv, 0)
+            return real_run(argv, *args, **kwargs)
+        patcher = mock.patch.object(gr.subprocess, "run", run)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_session_clone_is_separate_and_cleaned_up(self):
+        workdir = self.gate.workdir("rv-20261209-180000-7-abcdef")
+        self.gate.prepare({"number": 7, "title": "t", "headRefOid": self.head}, "diff", workdir)
+        self.assertTrue((workdir / ".git").is_dir())  # its own repository, not a worktree of the gate's clone
+        self.assertEqual(git("rev-parse", "HEAD", cwd=workdir).strip(), self.head)
+        self.assertEqual(git("status", "--porcelain", cwd=workdir), "")  # pr.diff, pr.json and .tmp are ignored
+        source = self.gate.folder / "source"
+        self.assertEqual(git("for-each-ref", "refs/review", cwd=source), "")
+        planted = f"#!/bin/sh\ntouch {self.marker}\n"
+        for hook in ("post-checkout", "reference-transaction", "pre-auto-gc"):
+            (workdir / ".git" / "hooks" / hook).write_text(planted)
+            os.chmod(workdir / ".git" / "hooks" / hook, 0o755)
+        self.assertEqual(sorted(p.name for p in (source / ".git" / "hooks").iterdir() if p.suffix != ".sample"), [])
+        again = self.gate.workdir("rv-20261209-180000-7-abcdef")
+        self.gate.prepare({"number": 7, "title": "t", "headRefOid": self.head}, "diff", again)
+        self.assertFalse(self.marker.exists())
+        for folder in (workdir, again):
+            self.gate.cleanup(folder)
+            self.assertFalse(folder.parent.exists())
 
 if __name__ == "__main__":
     unittest.main()
