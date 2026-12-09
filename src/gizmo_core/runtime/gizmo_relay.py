@@ -8,10 +8,17 @@ a deploy, the relay reconnects and replays the app's own `initialize` request an
 working without a restart. A call that was in flight when the connection dropped gets a
 retryable JSON-RPC error; Gizmo writes are idempotent by operation ID, so a retry applies once.
 
-Standard library only: it lives outside the release folders and must survive deploys unchanged.
+Standard library only: it lives outside the release folders, and apps keep it running across deploys.
+
+Self-update: when this script's file is replaced (a deploy installs a new relay), the relay restarts
+itself in place with exec at the next quiet moment: no call waiting for an answer, no partly read message
+from the app, and a live server connection. The process, its pipes to the app and the app's session stay
+the same; the new code reconnects and replays the app's initialize, as after a server restart. A new file
+that doesn't compile is skipped until it is replaced again. GIZMO_RELAY_SELF_UPDATE=0 turns this off.
 """
 import argparse
 import base64
+import select
 import hashlib
 import json
 import os
@@ -25,6 +32,10 @@ import threading
 import time
 
 REINIT_PREFIX = "gizmo-relay-reinit-"
+RESUME_ENV = "GIZMO_RELAY_RESUME"  # handed to the restarted relay: the app's initialize and counters
+CHECK_SECONDS = 1.0
+SETTLE_SECONDS = 1.0  # a replaced file must stay unchanged this long before the relay restarts into it
+LAST_LINES = b'if __name__ == "__main__":\n    main()'  # a complete relay file ends with these lines
 INTERRUPTED = ("Gizmo restarted while this call was running. Retry it; "
                "reuse the same operation_id for writes so it applies once.")
 UNAVAILABLE = "The local Gizmo server is not running. Try again shortly."
@@ -157,8 +168,18 @@ def _parse(line):
     return message if isinstance(message, dict) else None
 
 
+def _signature(path):
+    """Identity of the file at path (inode, size, modification time), or None if it can't be read."""
+    try:
+        stat = os.stat(path)
+    except OSError:
+        return None
+    return stat.st_ino, stat.st_size, stat.st_mtime_ns
+
+
 class Relay:
-    def __init__(self, path, stdin, stdout, wait_seconds=30.0, log=None, meta=None):
+    def __init__(self, path, stdin, stdout, wait_seconds=30.0, log=None, meta=None, script=None, command=None,
+                 resume=None, check_seconds=CHECK_SECONDS, settle_seconds=SETTLE_SECONDS):
         self.path = path
         # App label and session ID the server records with each save (initialize _meta).
         self.meta = {k: v for k, v in (meta or {}).items() if v}
@@ -176,6 +197,16 @@ class Relay:
         self.calls = {}  # request key -> tool name, for results the relay rewrites
         self.reinits = 0
         self.closed = False
+        # Self-update: the file this relay runs from, and the command line that started it.
+        self.script, self.command, self.check_seconds = script, command, check_seconds
+        self.signature = _signature(script) if script else None
+        self.settle_seconds = settle_seconds
+        self.seen = (self.signature, time.monotonic())  # last signature seen and when it first appeared
+        self.resumed = bool(resume)
+        if resume:
+            self.init_line = resume["init"].encode() if resume.get("init") else None
+            self.initialized_line = resume["initialized"].encode() if resume.get("initialized") else None
+            self.reinits = int(resume.get("reinits") or 0)
 
     # -- output to the app -------------------------------------------------
     def emit(self, line):
@@ -307,8 +338,68 @@ class Relay:
         except OSError:
             pass  # the server pump notices the drop and fails the pending call
 
+    def _lines(self):
+        """The app's lines, read straight from its pipe so that no unread input sits in a buffer this
+        process would lose on exec. Between lines, and while idle, check for a new relay file."""
+        fd = self.stdin.fileno()
+        buffered = b""
+        while True:
+            while b"\n" in buffered:
+                line, buffered = buffered.split(b"\n", 1)
+                yield line + b"\n"
+            if not buffered:
+                self.maybe_restart()
+            ready, _, _ = select.select([fd], [], [], self.check_seconds)
+            if not ready:
+                continue
+            chunk = os.read(fd, 1 << 16)
+            if not chunk:
+                if buffered.strip():
+                    yield buffered + b"\n"
+                return
+            buffered += chunk
+
+    def maybe_restart(self):
+        """exec the replaced relay file when nothing is in flight. Called only from the app-reading thread,
+        which is the only one that sends requests, with no partly read app input."""
+        if not self.script or not self.command:
+            return
+        signature = _signature(self.script)
+        if signature is None or signature == self.signature:
+            return
+        if signature != self.seen[0]:
+            self.seen = (signature, time.monotonic())  # still being written, perhaps: wait until it settles
+            return
+        if time.monotonic() - self.seen[1] < self.settle_seconds:
+            return
+        try:
+            source = Path(self.script).read_bytes()
+            if not source.rstrip().endswith(LAST_LINES):
+                raise ValueError("incomplete file")
+            compile(source, str(self.script), "exec")
+        except (OSError, SyntaxError, ValueError) as exc:
+            self.signature = signature  # skip this version; a later replacement is checked again
+            self.log(f"not restarting: the new relay file doesn't compile ({exc.__class__.__name__})")
+            return
+        with self.state:
+            if self.pending or self.calls or self.sock is None or self.closed:
+                return  # try again at the next quiet moment
+            resume = {"init": self.init_line.decode() if self.init_line else None,
+                      "initialized": self.initialized_line.decode() if self.initialized_line else None,
+                      "reinits": self.reinits}
+            env = {**os.environ, RESUME_ENV: base64.b64encode(json.dumps(resume).encode()).decode("ascii")}
+            self.log("relay file changed; restarting in place")
+            with self.out:  # never cut a line to the app in half
+                try:
+                    self.stdout.flush()
+                    sys.stderr.flush()
+                    os.execve(self.command[0], self.command, env)
+                except OSError as exc:
+                    self.signature = signature
+                    self.log(f"restart failed ({exc.__class__.__name__}); keeping the running relay")
+
     def pump_app(self):
-        for line in iter(self.stdin.readline, b""):
+        for line in self._lines():
             if not line.strip():
                 continue
             message = _parse(line)
@@ -340,7 +431,8 @@ class Relay:
             self.send(line if line.endswith(b"\n") else line + b"\n", message)
 
     def run(self):
-        if not self.connect(deadline=time.monotonic() + self.wait_seconds):
+        # A relay restarted in place waits for the server as long as it takes, as a running relay does.
+        if not self.connect(deadline=None if self.resumed else time.monotonic() + self.wait_seconds):
             self.log(f"no Gizmo server at {self.path}")
             return 1
         threading.Thread(target=self.pump_server, daemon=True).start()
@@ -376,7 +468,23 @@ def main():
         sys.stderr.flush()
 
     meta = {"gizmo/app": args.app, "gizmo/session": os.environ.get(args.session_env) if args.session_env else None}
-    relay = Relay(os.path.expanduser(args.socket), sys.stdin.buffer, sys.stdout.buffer, args.wait, log, meta)
+    resume = None
+    encoded = os.environ.pop(RESUME_ENV, None)
+    if encoded:
+        try:
+            resume = json.loads(base64.b64decode(encoded))
+        except ValueError:
+            resume = None
+        log("restarted with the updated relay file")
+    script, command = None, None
+    if os.environ.get("GIZMO_RELAY_SELF_UPDATE", "1") != "0":
+        script = os.path.abspath(__file__)
+        original = list(getattr(sys, "orig_argv", None) or [sys.executable, *sys.argv])
+        command = [sys.executable, *original[1:]]
+    check = float(os.environ.get("GIZMO_RELAY_CHECK_SECONDS") or CHECK_SECONDS)
+    settle = float(os.environ.get("GIZMO_RELAY_SETTLE_SECONDS") or SETTLE_SECONDS)
+    relay = Relay(os.path.expanduser(args.socket), sys.stdin.buffer, sys.stdout.buffer, args.wait, log, meta,
+                  script=script, command=command, resume=resume, check_seconds=check, settle_seconds=settle)
     raise SystemExit(relay.run())
 
 
