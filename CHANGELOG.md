@@ -14,6 +14,12 @@ storage compatibility and rollback so the notes remain useful across jumps.
 
 ## Unreleased
 
+- **Decision judge, shadow mode.** `tools/gizmo_judge.py`, designed in `docs/JUDGE.md`, runs hourly as `local.gizmo.judge` (`ops/install.sh judge`).
+  - **Questions:** plain code finds questions waiting for the owner: open PRs from the owner's own branches without `agent-ready` or held by the review gate, and problems the fixer reported as a correct refusal or not fixable and still untriaged.
+  - **The judge:** `claude-fable-5-2`, medium effort, no fallback, 30 turns and 15 minutes, at most 10 per local day counted in `judge/ledger/`, with the stream-json pin check. It predicts each question once: decide (with an allowed answer and at least one citation, otherwise it counts as a hold), ask or hold.
+  - **Access:** no shell or write tools. Read, Grep and Glob are scoped to a throwaway checkout of main. Its workspace tools come only from `gizmo-core` with the `reader` profile and no `--write`. Its environment carries no credentials, and the database DSN reaches only that server.
+  - **Shadow only:** predictions go to `judge/predictions.jsonl` (0600) and nowhere else. The tool's GitHub access refuses anything but `pr list`, `pr view` and `pr diff`, and it never writes to the workspace.
+  - **Report:** `gizmo_judge.py report [--json]` resolves predictions against the owner's merges, closes and triage marks, and reports coverage, agreement and disagreements by source. `automerge.disabled` stops it.
 - **Collected problems say how a run failed and which record to open.** A failed coordinator run or worker dispatch is now a problem for each way it failed: hit its time limit, exited with an error, failed before or while starting, or ran on another model. Before, every failure was one "coordinator run failed". Collected problems also carry the ID of their record (run, dispatch, release, PR or backup), and the fix brief lists it. The fixer's first real run asked for this: it couldn't tell how a coordinator run had failed. The run's note and output are still never copied.
 - **Flow metrics in the report.** `gizmo_report.py report` (and `--json`) has a Flow section. Durations are medians in hours.
   - Deploys per day.

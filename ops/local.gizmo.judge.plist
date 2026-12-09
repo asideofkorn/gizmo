@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>local.gizmo.judge</string>
+  <!-- Decision judge in shadow mode (tools/gizmo_judge.py, docs/JUDGE.md): hourly, predict the owner's answer
+       to at most one waiting question with the pinned judge and record it; never act on it. At most 10 a day.
+       The DSN reaches only the judge's read-only Gizmo server. Create ~/.gizmo/local-postgres/automerge.disabled
+       to stop it. -->
+  <key>ProgramArguments</key>
+  <array>
+    <string>/opt/homebrew/bin/python3.12</string>
+    <string>-I</string>
+    <string>__RUNTIME__/releases/current/tools/gizmo_judge.py</string>
+    <string>run</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>GIZMO_POSTGRES_DSN</key>
+    <string>host=/private/tmp/gizmo-pg-socket port=55439 dbname=gizmo_candidate user=gizmo_runtime</string>
+    <key>LC_ALL</key>
+    <string>en_US.UTF-8</string>
+    <key>LANG</key>
+    <string>en_US.UTF-8</string>
+    <key>PATH</key>
+    <string>__HOME__/.local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+  <key>StartInterval</key>
+  <integer>3600</integer>
+  <key>StandardOutPath</key>
+  <string>__HOME__/.gizmo/local-postgres/judge/launchd.log</string>
+  <key>StandardErrorPath</key>
+  <string>__HOME__/.gizmo/local-postgres/judge/launchd.log</string>
+</dict>
+</plist>
