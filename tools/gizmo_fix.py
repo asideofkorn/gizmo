@@ -55,11 +55,7 @@ PRIVATE_TERMS = Path("~/.gizmo/private-terms.txt").expanduser()
 # happens again after the attempt.
 RETRY_AFTER = {"failed": timedelta(days=1), "rejected": timedelta(days=1), "not_fixed": timedelta(days=7),
                "correct_refusal": timedelta(days=7)}
-# The sandbox lets the shell read the whole disk by default. The session needs nothing in the home folder: its clone,
-# virtual environment and temporary files live in the system temporary folder. Deny the whole of it, not a list:
-# naming privacy-protected folders such as ~/Documents makes the sandbox wait forever on a permission prompt
-# nobody sees when launchd starts the session.
-DENY_READ = ("~",)
+DENY_READ = gizmo_review.DENY_READ  # the whole home folder; see gizmo_review
 SESSION_PATH = "/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 SCRATCH = (".venv/", ".tmp/", "problem-brief.md")  # session files that must never be committed
 MODEL_ID = re.compile(r"\bclaude-(?:opus|sonnet|haiku|fable|instant)[-\w.]*", re.I)
@@ -129,12 +125,8 @@ def _parse(stamp):
 
 
 def sandbox_settings():
-    """Claude Code settings for the fixer: the reviewer's lockdown plus a sandboxed shell with no way out."""
-    return {**gizmo_review.SETTINGS,
-            "sandbox": {"enabled": True, "failIfUnavailable": True, "autoAllowBashIfSandboxed": False,
-                        "allowUnsandboxedCommands": False,
-                        "filesystem": {"denyRead": list(DENY_READ)},
-                        "network": {"allowedDomains": [], "allowLocalBinding": True, "allowAllUnixSockets": True}}}
+    """Claude Code settings for the fixer: the reviewer's lockdown, sandboxed shell included."""
+    return gizmo_review.sandboxed_settings()
 
 
 def session_env(workdir, identity):
@@ -333,12 +325,8 @@ class Fixer:
 
     # ---- the fixer session ---------------------------------------------------------------------------------
     def workdir(self, run_id):
-        """A private (0700) folder in the system temporary folder, outside the home folder the sandbox denies."""
-        folder = Path(tempfile.mkdtemp(prefix=f"gizmo-{run_id}-"))
-        if folder.resolve().is_relative_to(Path.home().resolve()):
-            os.rmdir(folder)
-            raise RuntimeError("the session folder must be outside the home folder, which the sandbox denies")
-        return folder / "checkout"
+        """A private folder in the system temporary folder, outside the home folder the sandbox denies."""
+        return gizmo_review.private_workdir(f"gizmo-{run_id}-")
 
     def prepare(self, problem, workdir, branch):
         """A standalone clone of main for the session, with its own venv; nothing in it is trusted afterwards."""
