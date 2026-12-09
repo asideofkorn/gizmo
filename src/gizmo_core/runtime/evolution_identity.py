@@ -24,6 +24,13 @@ def rule_judgment(pair):
                            "evidence":"No shared identity key; rules cannot resolve this pair."}
 
 
+def _core_reader(evolution):
+    """Read through the worker's own source principal, never an implicit reader role."""
+    core = Core(evolution.store.root)
+    core.store = evolution.core_store
+    return core
+
+
 def enqueue(evolution, operation_id, expected_revision, judge="rules", repeats=2, limit=50):
     if evolution.worker_id:
         raise PermissionError("Workers cannot create their own identity assignments.")
@@ -38,7 +45,7 @@ def enqueue(evolution, operation_id, expected_revision, judge="rules", repeats=2
     count = 1 if judge == "rules" else repeats
     payload = {"method":"enqueue_identity", "judge":judge, "repeats":count, "limit":limit}
     def apply(state, _):
-        pending = Core(evolution.store.root).pending_identity(judge, count)["pairs"]
+        pending = _core_reader(evolution).pending_identity(judge, count)["pairs"]
         jobs = []
         for pair in pending[:limit]:
             bindings = {"judge":judge, "pair":pair["pair"], "fingerprint":pair["fingerprint"],
@@ -53,11 +60,17 @@ def enqueue(evolution, operation_id, expected_revision, judge="rules", repeats=2
 def context(evolution, job):
     """Retrieve current originals; never persist the full pair views in a job."""
     bindings = copy.deepcopy(job["inputs"])
-    pending = Core(evolution.store.root).pending_identity(bindings["judge"], bindings["repeats"])["pairs"]
+    pending = _core_reader(evolution).pending_identity(bindings["judge"], bindings["repeats"])["pairs"]
     pair = next((p for p in pending if p["pair"] == bindings["pair"]
                  and p["fingerprint"] == bindings["fingerprint"] and p["needed"] == bindings["needed"]), None)
     bindings.update(pair_evidence=pair, source_status="available" if pair else "stale_or_resolved")
-    return {key:copy.deepcopy(job[key]) for key in ("work_id","type","spec","checkpoint","expires_at")} | {"inputs":bindings}
+    result = {key:copy.deepcopy(job[key]) for key in ("work_id","type","spec","checkpoint","expires_at")} | {"inputs":bindings}
+    if pair is None:
+        # Checkpoints can contain previously inspected evidence. Source loss
+        # therefore withholds those notes along with the current pair body.
+        result['checkpoint'] = None
+        result['inputs'].pop('rule_result', None)
+    return result
 
 
 def accept_result(state, job, result):
@@ -106,13 +119,19 @@ def apply_results(evolution, operation_id, work_id):
     outbox = copy.deepcopy(job.get("identity_outbox"))
     if not outbox or outbox["digest"] != _digest(outbox["judgements"]):
         raise ValueError("Accepted identity result is missing or corrupted.")
-    core = Core(evolution.store.root, writable=True)
+    postgres = getattr(evolution.store, 'is_postgres', False)
+    core = None if postgres else Core(evolution.store.root, writable=True)
     # Replaying this exact operation recovers its original receipt after a lost
     # acknowledgment, even if the effect itself changed current fingerprints.
     for _ in range(3):
         try:
-            receipt = core.record_identity_judgements(outbox["operation_id"], outbox["judge"], outbox["judgements"],
-                                                      core.discover()["revision"])
+            if postgres:
+                # The adapter constructs the one permitted Core effect and
+                # checks this exact accepted outbox under the publication lock.
+                receipt = evolution.store.apply_identity_outbox(work_id, outbox)
+            else:
+                receipt = core.record_identity_judgements(outbox["operation_id"], outbox["judge"], outbox["judgements"],
+                                                          core.discover()["revision"])
             break
         except Conflict:
             continue

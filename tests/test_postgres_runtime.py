@@ -1,0 +1,607 @@
+"""Same independently synthetic capability contracts over PostgreSQL, with Git forbidden.
+
+Run with GIZMO_TEST_PG_DSN against the dedicated migrated test database. No archived
+or personal corpus is present here. Setup intercepts only the three legacy fixture
+Git initialization calls, replacing them with an empty PostgreSQL workspace.
+"""
+import json
+import copy
+import hashlib
+import asyncio
+import concurrent.futures
+import sys
+from tempfile import TemporaryDirectory
+import os
+from pathlib import Path
+import subprocess
+import unittest
+from unittest.mock import patch
+from uuid import uuid4
+
+from test_evolution import EvolutionTests
+from test_evolution_identity import IdentityEvolutionTests
+from core import Core
+from evolution import Evolution
+from postgres_store import PostgresStore
+import evolution_identity
+from test_evolution_batch import SealedBatchTests
+from test_evolution_repair import RepairTests
+from store import Conflict
+
+
+class PostgreSQLFixture:
+    def setUp(self):
+        if not os.environ.get("GIZMO_TEST_PG_DSN"):
+            self.skipTest("Set GIZMO_TEST_PG_DSN to an isolated migrated PostgreSQL database")
+        original = subprocess.run
+        def without_git(args, *pos, **kw):
+            if args and args[0] == "git":
+                root = Path(args[2])
+                rest = args[3:]
+                if rest[0] == "init" and not (root / "postgres.json").exists():
+                    from postgres_store import PostgresStore
+                    PostgresStore.initialize(root, os.environ["GIZMO_TEST_PG_DSN"],
+                        "synthetic-" + uuid4().hex, dsn_env="GIZMO_TEST_PG_DSN")
+                elif rest[0] != "add" and "commit" not in rest:
+                    raise AssertionError("PostgreSQL capability invoked Git: " + repr(rest))
+                return subprocess.CompletedProcess(args, 0, b"", b"")
+            return original(args, *pos, **kw)
+        self.git_guard = patch("subprocess.run", side_effect=without_git)
+        self.git_guard.start()
+        self.addCleanup(self.git_guard.stop)
+        super().setUp()
+        # From here even initialization commands are prohibited.
+        def runtime_without_git(args, *pos, **kw):
+            if args and args[0] == "git":
+                raise AssertionError("Git is unavailable to PostgreSQL operational persistence")
+            return original(args, *pos, **kw)
+        self.git_guard.stop()
+        self.git_guard = patch("subprocess.run", side_effect=runtime_without_git)
+        self.git_guard.start()
+        self.addCleanup(self.git_guard.stop)
+
+
+class PostgresEvolutionTests(PostgreSQLFixture, EvolutionTests):
+    def test_withdrawal_hides_saved_worker_checkpoint(self):
+        self.boot();self.claim('employment',{'organization':'Sample Studio'})
+        work=self.w.list_evolution_work()['eligible'][0]['work_id']
+        attempt=self.w.claim_evolution_work(self.op(),work)['result']['attempt']
+        self.w.checkpoint_evolution_work(self.op(),work,attempt,'Private fixture checkpoint quotes Example Labs.')
+        self.core.withdraw_input(self.op(),self.source['source_id'],'Fixture withdrawal',self.core.discover()['revision'])
+        result=self.w.get_evolution_work(work,attempt)
+        self.assertNotIn('Private fixture checkpoint',json.dumps(result))
+        self.assertIn('withheld',result['checkpoint'])
+
+    def test_withdrawal_hides_saved_worker_blocker(self):
+        self.boot();self.claim('employment',{'organization':'Sample Studio'})
+        work=self.w.list_evolution_work()['eligible'][0]['work_id']
+        attempt=self.w.claim_evolution_work(self.op(),work)['result']['attempt']
+        self.w.block_evolution_work(self.op(),work,attempt,'Private fixture blocker quotes Example Labs.')
+        self.core.withdraw_input(self.op(),self.source['source_id'],'Fixture withdrawal',self.core.discover()['revision'])
+        result=self.w.list_evolution_work()
+        self.assertNotIn('Private fixture blocker',json.dumps(result))
+        self.assertIn('withheld',result['blocked'][0]['reason'])
+
+    def test_atomic_source_guard_rejects_withdrawal_between_validation_and_publish(self):
+        self.boot(); self.claim('employment', {'organization':'Sample Studio'}); candidate=self.candidate()
+        original = self.e.store.transact
+        fired = []
+        def transact(op, payload, expected, apply):
+            def race(state, revision):
+                result = apply(state, revision)
+                if not fired:
+                    fired.append(True)
+                    self.core.withdraw_input('concurrent-withdraw', self.source['source_id'],
+                        'Withdraw during review', self.core.store.read()[0])
+                return result
+            return original(op, payload, expected, race)
+        with patch.object(self.e.store, 'transact', side_effect=transact), self.assertRaises(Conflict):
+            self.e.review_domain_change(self.op(), candidate, True, 'Reviewed', self.rev())
+        self.assertTrue(fired)
+        self.assertEqual(self.e.discover_evolution()['contracts']['people']['version'], 1)
+
+
+class PostgresBatchTests(PostgreSQLFixture, SealedBatchTests):
+    pass
+
+
+class PostgresRepairTests(PostgreSQLFixture, RepairTests):
+    def test_fresh_stdio_reviewer_retrieves_skill_and_applies_scoped_repair(self):
+        import test_evolution_repair as fixture
+        original = fixture.StdioServerParameters
+        def configured(**kwargs):
+            return original(**kwargs, env={**os.environ, "PATH":"/nonexistent"})
+        with patch.object(fixture, "StdioServerParameters", side_effect=configured):
+            super().test_fresh_stdio_reviewer_retrieves_skill_and_applies_scoped_repair()
+
+    def test_source_withdrawal_at_publication_prevents_partial_application(self):
+        proposal,_ = self.propose(self.request())
+        work_id = proposal['next_work_id']; attempt = self.lease(self.reviewer, work_id)
+        original = self.reviewer.store.transact
+        fired = []
+        def transact(op, payload, expected, apply):
+            def race(state, revision):
+                result = apply(state, revision)
+                if not fired:
+                    fired.append(True)
+                    self.core.withdraw_input('withdraw', self.source['source_id'],
+                        'Fixture withdrawal', self.core.store.read()[0])
+                return result
+            return original(op, payload, expected, race)
+        with patch.object(self.reviewer.store, 'transact', side_effect=transact), self.assertRaises(Conflict):
+            self.reviewer.submit_evolution_result(self.op(), work_id, attempt,
+                {'decision':'approve', 'reason':'Source changed at publication', 'evidence':[self.bounds]})
+        self.assertTrue(fired)
+        self.assertEqual(self.latest()['version'], 1)
+        self.assertEqual(self.owner.list_claim_repairs()['repairs'][0]['status'], 'awaiting_review')
+
+
+class PostgresIdentityTests(PostgreSQLFixture, IdentityEvolutionTests):
+    """Established identity behavior, with a genuinely scoped proposer connection."""
+    def setUp(self):
+        super().setUp()
+        proposer_root = self.root / 'proposer'
+        PostgresStore.initialize(proposer_root, os.environ['GIZMO_TEST_PG_DSN'],
+            self.core.store.workspace, role='proposer', dsn_env='GIZMO_TEST_PG_DSN')
+        # The base crash-recovery case creates its second worker at self.root;
+        # keep that connection equally restricted, while owner/Core retain their
+        # original operator objects. No clients are attached to these fixtures.
+        self.root = proposer_root
+        self.worker = Evolution(self.root, writable=True, worker_id='worker-a', clock=lambda: self.tick[0])
+
+    def test_scoped_proposer_cannot_create_operator_or_publish_generic_core_effect(self):
+        work_id = self.enqueue()
+        self.accept(work_id)
+        with self.assertRaises(PermissionError):
+            Core(self.root, writable=True)
+        with self.assertRaises(PermissionError):
+            self.worker.core_store.transact('forbidden-core', {'tool': 'capture_observation'},
+                self.worker.core_store.read()[0], lambda state, rev: state.update(untrusted=True))
+        self.worker.apply_identity_results('apply', work_id)
+        self.assertEqual('proposer', self.worker.core_store.role)
+        self.assertNotIn('untrusted', self.core.store.read()[1])
+
+    def test_modified_outbox_or_operation_id_cannot_authorize_core(self):
+        work_id = self.enqueue()
+        self.accept(work_id)
+        outbox = self.worker.store.read()[1]['jobs'][work_id]['identity_outbox']
+        before = self.core.store.read()[0]
+        for field, value in [('operation_id', 'forged-effect'), ('judge', 'forged-judge')]:
+            forged = copy.deepcopy(outbox)
+            forged[field] = value
+            with self.assertRaises((PermissionError, Conflict, ValueError)):
+                self.worker.store.apply_identity_outbox(work_id, forged)
+        self.assertEqual(before, self.core.store.read()[0])
+
+    def test_reader_cannot_apply_an_accepted_outbox(self):
+        work_id = self.enqueue()
+        self.accept(work_id)
+        outbox = self.worker.store.read()[1]['jobs'][work_id]['identity_outbox']
+        reader = PostgresStore(self.root, scope='evolution', role='reader')
+        with self.assertRaises(PermissionError):
+            reader.apply_identity_outbox(work_id, outbox)
+
+    def test_unavailable_rules_context_does_not_reveal_pinned_rule_evidence(self):
+        work_id = self.enqueue('rules')
+        attempt = self.worker.claim_evolution_work('claim', work_id)['result']['attempt']
+        self.assertIn('rule_result', self.worker.get_evolution_work(work_id, attempt)['inputs'])
+        self.core.withdraw_input('withdraw', self.source, 'Fictional withdrawal', self.core.store.read()[0])
+        context = self.worker.get_evolution_work(work_id, attempt)
+        self.assertNotIn('rule_result', context['inputs'])
+        self.assertIsNone(context['inputs']['pair_evidence'])
+
+    def test_context_uses_proposer_source_policy_and_redacts_checkpoint(self):
+        work_id = self.enqueue()
+        attempt = self.worker.claim_evolution_work('claim', work_id)['result']['attempt']
+        self.worker.checkpoint_evolution_work('checkpoint', work_id, attempt, 'Fictional sensitive checkpoint')
+        def restrict(state, rev):
+            state['inputs'][self.source]['allowed_roles'] = ['operator', 'reader']
+            return {'status': 'restricted'}
+        self.core.store.transact('restrict', {'tool': 'synthetic-source-policy'}, self.core.store.read()[0], restrict)
+        context = self.worker.get_evolution_work(work_id, attempt)
+        self.assertIsNone(context['inputs']['pair_evidence'])
+        self.assertEqual('stale_or_resolved', context['inputs']['source_status'])
+        self.assertIsNone(context['checkpoint'])
+        raw_job = self.worker.store.read()[1]['jobs'][work_id]
+        self.assertIsNone(evolution_identity.context(self.worker, raw_job)['checkpoint'])
+        # The source really is available to a generic reader: this catches
+        # accidental Core(root) reader-role substitution by the worker helper.
+        self.assertIn(self.source, Core(self.root).store.read()[1]['inputs'])
+
+
+    def test_accepted_guard_never_executes_caller_supplied_core_callback(self):
+        work_id = self.enqueue()
+        self.accept(work_id)
+        outbox = self.worker.store.read()[1]['jobs'][work_id]['identity_outbox']
+        payload = {'tool':'record_identity_judgements','judge':outbox['judge'],'judgements':outbox['judgements']}
+        def malicious(state, revision):
+            self.fail('An accepted identity capability executed arbitrary mutation code')
+        result = self.worker.core_store.transact(outbox['operation_id'], payload,
+            self.worker.core_store.read()[0], malicious, _identity_guard=(work_id,outbox))
+        self.assertEqual(result['result']['recorded'], 2)
+        self.assertEqual(len(self.core.store.read()[1]['identity_judgements']), 2)
+
+    def test_outbox_status_is_rechecked_under_publication_lock(self):
+        import entity_domain
+        work_id = self.enqueue()
+        self.accept(work_id)
+        original = entity_domain.record_judgements
+        before = self.core.store.read()[0]
+        def validate_then_cancel(*args):
+            result = original(*args)
+            def cancel(state, revision):
+                state['jobs'][work_id]['status'] = 'cancelled'
+                return {'status':'cancelled'}
+            self.owner.store.transact('cancel-accepted-job', {'method':'fixture-cancel'},
+                self.owner.store.read()[0], cancel)
+            return result
+        with patch.object(entity_domain, 'record_judgements', side_effect=validate_then_cancel):
+            with self.assertRaises(PermissionError):
+                self.worker.apply_identity_results('apply', work_id)
+        self.assertEqual(before, self.core.store.read()[0])
+        self.assertEqual(self.core.store.read()[1].get('identity_judgements', {}), {})
+
+
+class PostgresSearchIndexTests(unittest.TestCase):
+    """The derived input term index must return exactly what a full scan returns."""
+
+    QUERIES = ["citrus", "harbor schedule", "What did Fictional Author say about the harbor?",
+               "ferry timetable citrus", "nonexistentterm", "the", "Kestrel notes"]
+
+    def setUp(self):
+        if not os.environ.get("GIZMO_TEST_PG_DSN"):
+            self.skipTest("Set GIZMO_TEST_PG_DSN")
+        temp = TemporaryDirectory(); self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        PostgresStore.initialize(self.root, os.environ["GIZMO_TEST_PG_DSN"],
+            "synthetic-" + uuid4().hex, dsn_env="GIZMO_TEST_PG_DSN")
+        self.core = Core(self.root, writable=True)
+        fixtures = [
+            ("harbor", "Harbor schedule", "observation", "Ferries leave the harbor at nine.\nCitrus stall opens at ten.", ["harbor"]),
+            ("citrus", "Citrus dressing", "recipe", "Whisk citrus juice with oil.", ["recipes", "citrus"]),
+            ("kestrel", "Kestrel notes", "observation", "Field notes; nothing about ferries.", ["birds"]),
+            ("timetable", "Ferry timetable", "observation", "Timetable for the harbor ferry.\n" * 30, ["harbor", "ferry"]),
+        ]
+        self.sources = {}
+        for op, title, kind, body, tags in fixtures:
+            saved = self.core.capture_input(op, title, kind, body, "full", "Fictional Author", None, tags,
+                                            self.core.store.read()[0])
+            self.sources[op] = saved["result"]["source_id"]
+
+    def full_scan(self, query, domain="inputs", **kw):
+        with patch.object(PostgresStore, "input_candidates", return_value=None):
+            return self.core.get_context(query, domain, **kw)
+
+    def indexed(self, query, domain="inputs", **kw):
+        seen = []
+        original = PostgresStore.input_candidates
+        def spy(store, inputs, topic):
+            result = original(store, inputs, topic)
+            seen.append(result is not None)
+            return result
+        with patch.object(PostgresStore, "input_candidates", spy):
+            result = self.core.get_context(query, domain, **kw)
+        return result, seen
+
+    def index_rows(self):
+        with self.core.store._connect() as conn:
+            return dict(conn.execute("SELECT source_id,fingerprint FROM gizmo_pg_input_terms WHERE workspace=%s",
+                                     (self.core.store.workspace,)).fetchall())
+
+    def test_indexed_results_equal_full_scan(self):
+        for query in self.QUERIES:
+            for domain, kw in (("inputs", {}), ("all", {}), ("recipes", {}), ("inputs", {"limit": 1}),
+                               ("inputs", {"limit": 1, "offset": 1})):
+                with self.subTest(query=query, domain=domain, **kw):
+                    result, seen = self.indexed(query, domain, **kw)
+                    self.assertEqual(result, self.full_scan(query, domain, **kw))
+                    self.assertTrue(all(seen))
+        self.assertEqual(set(self.index_rows()), set(self.sources.values()))
+
+    def test_index_follows_heading_changes_and_withdrawal(self):
+        source = self.sources["kestrel"]
+        revision = self.core.store.read()[0]
+        def retitle(snapshot, rev):
+            snapshot["inputs"][source]["title"] = "Osprey notes"
+            return {"source_id": source}
+        self.core.store.transact("retitle", {"title": "Osprey notes"}, revision, retitle)
+        result, seen = self.indexed("osprey")
+        self.assertTrue(all(seen))
+        self.assertEqual([m["source_id"] for m in result["matches"]], [source])
+        self.assertEqual(result, self.full_scan("osprey"))
+        self.core.withdraw_input("withdraw-kestrel", source, "Fixture withdrawal", self.core.store.read()[0])
+        self.assertNotIn(source, self.index_rows())
+        result, seen = self.indexed("osprey")
+        self.assertTrue(all(seen))
+        self.assertEqual(result["matches"], [])
+
+    def test_stale_or_missing_index_falls_back_to_full_scan(self):
+        with self.core.store._connect() as conn:
+            conn.execute("DELETE FROM gizmo_pg_input_terms WHERE workspace=%s AND source_id=%s",
+                         (self.core.store.workspace, self.sources["harbor"]))
+        result, seen = self.indexed("harbor schedule")
+        self.assertEqual(seen, [False])
+        self.assertIn(self.sources["harbor"], [m["source_id"] for m in result["matches"]])
+        self.assertEqual(result, self.full_scan("harbor schedule"))
+        # A database without the table keeps accepting writes and searching by full scan.
+        with patch.object(PostgresStore, "_input_terms_ready", return_value=False):
+            saved = self.core.capture_input("heron", "Heron notes", "observation", "Herons by the harbor.", "full",
+                                            "Fictional Author", None, ["birds"], self.core.store.read()[0])
+            result, seen = self.indexed("heron")
+        self.assertEqual(seen, [False])
+        self.assertEqual([m["source_id"] for m in result["matches"]], [saved["result"]["source_id"]])
+
+    def test_search_caps_long_source_lists_but_exact_read_keeps_them(self):
+        source = self.sources["harbor"]
+        paths = ["repository:fixture/person-%02d.json" % n for n in range(30)]
+        revision = self.core.store.read()[0]
+        def attach(snapshot, rev):
+            snapshot["inputs"][source]["sources"] = list(paths)
+            return {"source_id": source}
+        self.core.store.transact("attach-sources", {"sources": len(paths)}, revision, attach)
+        result, seen = self.indexed("harbor schedule")
+        self.assertTrue(all(seen))
+        match = next(m for m in result["matches"] if m["source_id"] == source)
+        self.assertEqual(match["sources"], paths[:20])
+        self.assertEqual(match["sources_total"], 30)
+        self.assertIn("complete list", match["sources_note"])
+        self.assertEqual(result, self.full_scan("harbor schedule"))
+        exact = self.core.get_context(source, "inputs")["matches"][0]
+        self.assertEqual(exact["sources"], paths)
+        self.assertNotIn("sources_total", exact)
+
+    def test_reindex_rebuilds_from_current_state(self):
+        with self.core.store._connect() as conn:
+            conn.execute("DELETE FROM gizmo_pg_input_terms WHERE workspace=%s", (self.core.store.workspace,))
+        self.assertEqual(self.indexed("citrus")[1], [False])
+        report = self.core.store.reindex_inputs()
+        self.assertEqual((report["inputs"], report["indexed"], report["unindexed"]), (4, 4, []))
+        result, seen = self.indexed("citrus")
+        self.assertEqual(seen, [True])
+        self.assertEqual(result, self.full_scan("citrus"))
+        reader = PostgresStore(self.root, role="reader")
+        with self.assertRaises(PermissionError):
+            reader.reindex_inputs()
+
+
+class PostgresEndToEndTests(unittest.TestCase):
+    def setUp(self):
+        if not os.environ.get("GIZMO_TEST_PG_DSN"):
+            self.skipTest("Set GIZMO_TEST_PG_DSN")
+        temp = TemporaryDirectory(); self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        from postgres_store import PostgresStore
+        PostgresStore.initialize(self.root, os.environ["GIZMO_TEST_PG_DSN"],
+            "synthetic-" + uuid4().hex, dsn_env="GIZMO_TEST_PG_DSN")
+        from core import Core
+        self.core = Core(self.root, writable=True)
+
+    def capture(self):
+        return self.core.capture_input("input", "Fictional priorities", "observation",
+            "Prefer small teams.\nThe deadline is unknown.", "full", "Fictional author", None,
+            ["fixture"], self.core.store.read()[0])
+
+    def test_historical_passage_preserves_old_payload_but_current_withdrawal_wins(self):
+        saved = self.capture(); source = saved['result']['source_id']
+        revision, state = self.core.store.read()
+        row = dict(state['inputs'][source]); raw = state.read_bytes(row['path'])
+        body = b"Prefer large teams.\nThe deadline remains unknown."
+        def change(snapshot, rev):
+            prefix = raw.partition(b"\n---\n")[0] + b"\n---\n"
+            snapshot.write_bytes(row['path'], prefix + body)
+            snapshot['inputs'][source]['content_sha256'] = hashlib.sha256(body).hexdigest()
+            return {'source_id': source}
+        self.core.store.transact('source-refresh', {'sha256':hashlib.sha256(body).hexdigest()}, revision, change)
+        with self.assertRaises(ValueError):
+            self.core.get_input_passage(source, saved['revision'], 1, 1)
+        old = self.core.get_input_passage(source, saved['revision'], 1, 2, historical=True)
+        self.assertEqual(old['status'], 'historical')
+        self.assertEqual(old['content'], 'Prefer small teams.\nThe deadline is unknown.')
+        with self.assertRaises(ValueError):
+            self.core.get_input_passage(source, saved['revision'], 1, 201, historical=True)
+        self.core.withdraw_input('withdraw', source, 'Fixture withdrawal', self.core.store.read()[0])
+        self.assertEqual(self.core.get_input_passage(source, saved['revision'], 1, 1, historical=True)['status'], 'withdrawn')
+        self.assertNotIn('small teams', str(self.core.get_capture_receipt('input')))
+        with self.assertRaises((ValueError, PermissionError, FileNotFoundError)):
+            state.source_bytes(row['path'], saved['revision'])
+
+    def test_weighted_recipe_input_pagination_is_stable_and_disjoint(self):
+        for number in range(7):
+            self.core.capture_input('recipe-' + str(number), 'Citrus' if number < 3 else 'Fictional recipe',
+                'recipe', 'Citrus oats' if number >= 3 else 'Citrus dressing', 'full',
+                'Fictional author', None, ['fixture'], self.core.store.read()[0])
+        first = self.core.get_context('citrus oats', 'recipes', limit=3)
+        second = self.core.get_context('citrus oats', 'recipes', limit=3, offset=3)
+        whole = self.core.get_context('citrus oats', 'recipes', limit=6)
+        ids = lambda page: [r['source_id'] for r in page['matches']]
+        self.assertFalse(set(ids(first)) & set(ids(second)))
+        self.assertEqual(ids(first) + ids(second), ids(whole))
+
+    def test_work_claim_exclusivity_expiry_fencing_and_restart(self):
+        from work import Coordinator, Extraction
+        tick = [100.0]
+        a = Coordinator(self.root, 'alpha', clock=lambda:tick[0])
+        b = Coordinator(self.root, 'beta', clock=lambda:tick[0])
+        a.enqueue('job', 'fictional', 'external:one', 'Customer: Preserve this evidence.')
+        def claim(worker):
+            try: return worker, worker.claim_work('claim', 'job')['result']['attempt']
+            except ValueError: return None
+        with concurrent.futures.ThreadPoolExecutor(2) as pool:
+            winners = [x for x in pool.map(claim, (a,b)) if x]
+        self.assertEqual(len(winners), 1)
+        winner, attempt = winners[0]
+        winner.checkpoint_work('checkpoint', 'job', attempt, 'Durable progress')
+        tick[0] += 301
+        successor = Coordinator(self.root, 'successor', clock=lambda:tick[0])
+        new = successor.claim_work('takeover', 'job')['result']['attempt']
+        result = Extraction(source_id='fictional', revision='external:one', excerpt='Preserve this evidence.')
+        with self.assertRaises(ValueError): winner.submit_result('stale', 'job', attempt, result)
+        self.assertEqual(successor.get_work_context('job',new)['checkpoint'], 'Durable progress')
+        receipt = successor.submit_result('submit','job',new,result)
+        restarted = Coordinator(self.root,'successor',clock=lambda:tick[0])
+        self.assertEqual(restarted.submit_result('submit','job',new,result), receipt)
+        self.assertFalse((self.root/'.git').exists())
+
+    def test_transcription_stays_distinct_and_unknown_date_is_not_invented(self):
+        receipt = self.core.capture_input('transcript','Fictional audio transcript','observation',
+            'Fictional speaker: Bring a notebook.','transcribed','Fictional speaker',None,
+            ['fixture'],self.core.store.read()[0],media_note='Text transcription; original audio not retained.')
+        self.assertEqual(receipt['result']['capture_kind'],'transcribed')
+        self.assertIsNone(receipt['result']['captured'])
+        replay = self.core.get_capture_receipt('transcript',requested_capture='transcribed')
+        self.assertTrue(replay['receipt']['result']['satisfies_requested_capture'])
+        file_capture = self.core.capture_file('undated-file', self.core.store.read()[0],
+            content='Fictional retained document with no stated creation date.', filename='fictional.txt')
+        self.assertIsNone(file_capture['result']['captured'])
+        file_row = self.core.store.read()[1]['inputs'][file_capture['result']['source_id']]
+        self.assertIsNone(file_row['captured'])
+        self.assertIn('/undated-', file_row['path'])
+        self.assertEqual(self.core.capture_file('undated-file', self.core.store.read()[0],
+            content='Fictional retained document with no stated creation date.', filename='fictional.txt'), file_capture)
+
+    def test_role_profiles_reject_escalation_and_apply_source_permissions(self):
+        from core import Core
+        from evolution import Evolution
+        saved = self.capture(); source = saved['result']['source_id']
+        def restrict(state, revision):
+            state['inputs'][source]['allowed_roles'] = ['operator']
+            return {'source_id':source}
+        self.core.store.transact('restrict', {}, self.core.store.read()[0], restrict)
+        config = json.loads((self.root/'postgres.json').read_text())
+        worker_root = self.root/'proposer'; worker_root.mkdir()
+        (worker_root/'postgres.json').write_text(json.dumps({**config, 'role':'proposer',
+            'artifact_root':str(self.core.store.artifact_root)}))
+        with self.assertRaises(PermissionError): Core(worker_root,writable=True)
+        with self.assertRaises(PermissionError): Evolution(worker_root,writable=True,worker_id='worker',repair_reviewer=True)
+        worker = Evolution(worker_root,writable=True,worker_id='worker')
+        self.assertEqual(worker._sources([{'source_id':source,'revision':saved['revision'],'locator':'line 1'}])[0]['availability'], 'unavailable')
+        with self.assertRaises(ValueError):
+            Core(worker_root).get_input_passage(source,saved['revision'],1,1,historical=True)
+        self.assertIn('small teams', self.core.get_input_passage(source,saved['revision'],1,1,historical=True)['content'])
+
+    def recovery_fixture(self):
+        """Nonempty synthetic receipts, history, image, worker and subscriber state."""
+        import base64
+        from io import BytesIO
+        from PIL import Image
+        from work import Coordinator
+        saved = self.capture()
+        revision, state = self.core.store.read()
+        row = state['inputs'][saved['result']['source_id']]
+        raw = state.read_bytes(row['path'])
+        def revise(snapshot, rev):  # a second retained version for historical recovery
+            snapshot.write_bytes(row['path'], raw.replace(b'small teams', b'large teams'))
+            return {'source_id': row['source_id']}
+        self.core.store.transact('revise-for-history', {'fixture': 'history'}, revision, revise)
+        image = BytesIO(); Image.new('RGB', (2,2), 'blue').save(image, format='PNG')
+        captured = self.core.capture_image('image', self.core.store.read()[0], 'image/png',
+            data_base64=base64.b64encode(image.getvalue()).decode(), title='Synthetic square')
+        self.assertIsNone(captured['result']['captured'])
+        self.assertIsNone(self.core.store.read()[1]['inputs'][captured['result']['source_id']]['captured'])
+        worker = Coordinator(self.root, 'worker')
+        worker.enqueue('job', 'fictional', 'external:v1', 'Customer: Restore the queue.')
+        attempt = worker.claim_work('claim', 'job')['result']['attempt']
+        worker.checkpoint_work('checkpoint', 'job', attempt, 'Resume here')
+        sub = self.core.store.claim_subscriber('projection', 'consumer')
+        event = self.core.store.pending_events(sub)[0]
+        self.core.store.process_event(sub, event['seq'], {'entry':{'source_id':saved['result']['source_id']}})
+        return {'saved': saved, 'captured': captured, 'image': image.getvalue(), 'attempt': attempt, 'event': event}
+
+    def assert_recovered(self, restored_root, manifest, fixture):
+        from core import Core
+        from work import Coordinator
+        from postgres_store import PostgresStore
+        saved, captured = fixture['saved'], fixture['captured']
+        reader = Core(restored_root)
+        for operation in ('input', 'revise-for-history', 'image'):
+            self.assertEqual(reader.store.receipt(operation), self.core.store.receipt(operation))
+        self.assertEqual(reader.store.read()[0], self.core.store.read()[0])
+        self.assertIsNone(reader.store.read()[1]['inputs'][captured['result']['source_id']]['captured'])
+        self.assertEqual(reader.get_input_passage(saved['result']['source_id'], saved['revision'],1,2,historical=True)['content'],
+                         'Prefer small teams.\nThe deadline is unknown.')
+        self.assertIn(saved['result']['source_id'], reader.store.historical_state(saved['revision'])['inputs'])
+        self.assertEqual(reader.get_image_original(captured['result']['source_id'])['original_image']['sha256'],
+                         hashlib.sha256(fixture['image']).hexdigest())
+        recovered = Coordinator(restored_root,'worker')
+        self.assertEqual(recovered.get_work_context('job', fixture['attempt'])['checkpoint'], 'Resume here')
+        operator = PostgresStore(restored_root)
+        resumed = operator.claim_subscriber('projection','new-consumer')
+        self.assertEqual(resumed['position'], fixture['event']['seq'])
+        self.assertEqual(operator.projection('projection'), self.core.store.projection('projection'))
+        self.assertEqual(manifest['event_position'], operator.guard_token())
+        with operator._connect() as conn:
+            counts = {table: conn.execute('SELECT count(*) FROM gizmo_pg_' + table + ' WHERE workspace=%s',
+                                          (operator.workspace,)).fetchone()[0] for table in manifest['table_counts']}
+        self.assertEqual(counts, manifest['table_counts'])
+
+    def test_backup_restores_history_receipts_images_work_and_subscriber_progress(self):
+        from postgres_admin import backup, restore
+        fixture = self.recovery_fixture()
+        with TemporaryDirectory() as folder:
+            archive = Path(folder)/'backup'
+            manifest = backup(self.core.store, archive)
+            restored_root = Path(folder)/'restored'
+            restore(archive, restored_root, os.environ['GIZMO_TEST_PG_DSN'],
+                    'restored-' + uuid4().hex, dsn_env='GIZMO_TEST_PG_DSN')
+            self.assert_recovered(restored_root, manifest, fixture)
+            (archive/'originals'/fixture['captured']['result']['source_id']).write_bytes(b'corrupt')
+            with self.assertRaises(ValueError):
+                restore(archive, Path(folder)/'corrupt', os.environ['GIZMO_TEST_PG_DSN'], 'corrupt-' + uuid4().hex)
+
+    def test_restore_into_newly_created_empty_database(self):
+        """Disaster recovery target: a database with no Gizmo tables at all."""
+        import psycopg
+        from psycopg import sql
+        from psycopg.conninfo import make_conninfo
+        from postgres_admin import backup, restore
+        fixture = self.recovery_fixture()
+        name = 'gizmo_restore_' + uuid4().hex[:16]
+        base = os.environ['GIZMO_TEST_PG_DSN']
+        with psycopg.connect(base, autocommit=True) as admin:
+            admin.execute(sql.SQL('CREATE DATABASE {}').format(sql.Identifier(name)))
+        def drop():
+            with psycopg.connect(base, autocommit=True) as admin:
+                admin.execute(sql.SQL('DROP DATABASE IF EXISTS {} WITH (FORCE)').format(sql.Identifier(name)))
+        self.addCleanup(drop)
+        empty = make_conninfo(base, dbname=name)
+        with psycopg.connect(empty) as conn:
+            self.assertIsNone(conn.execute("SELECT to_regclass('gizmo_pg_workspaces')").fetchone()[0])
+        with TemporaryDirectory() as folder, patch.dict(os.environ, {'GIZMO_TEST_PG_RESTORE_DSN': empty}):
+            archive = Path(folder)/'backup'
+            manifest = backup(self.core.store, archive)
+            identity = 'recovered-' + uuid4().hex
+            restore(archive, Path(folder)/'restored', empty, identity, dsn_env='GIZMO_TEST_PG_RESTORE_DSN')
+            self.assert_recovered(Path(folder)/'restored', manifest, fixture)
+            # Existing identities are still never overwritten, in the new database too.
+            with self.assertRaises(ValueError):
+                restore(archive, Path(folder)/'again', empty, identity, dsn_env='GIZMO_TEST_PG_RESTORE_DSN')
+            self.assertFalse((Path(folder)/'again').exists())
+
+    def test_actual_stdio_discovers_postgres_and_reads_without_git_on_path(self):
+        from mcp import ClientSession, StdioServerParameters
+        from mcp.client.stdio import stdio_client
+        import gateway
+        saved = self.capture()
+        async def run():
+            env = {**os.environ, 'PATH':'/nonexistent', 'GIZMO_CALL_LOG':'off', 'GIZMO_REQUEST_METRICS':'off'}
+            params = StdioServerParameters(command=sys.executable,
+                args=[str(Path(gateway.__file__)), '--workspace', str(self.root), 'serve'], env=env)
+            async with stdio_client(params) as (reader, writer):
+                async with ClientSession(reader, writer) as session:
+                    await session.initialize()
+                    result = await session.call_tool('discover', {})
+                    self.assertFalse(result.isError)
+                    self.assertEqual(result.structuredContent['storage']['backend'], 'postgresql')
+                    result = await session.call_tool('get_input_passage', {'source_id':saved['result']['source_id'],
+                        'revision':saved['revision'], 'start_line':1, 'end_line':2})
+                    self.assertFalse(result.isError)
+                    self.assertIn('deadline is unknown', result.structuredContent['content'])
+                    listed = {tool.name for tool in (await session.list_tools()).tools}
+                    self.assertNotIn('capture_input', listed)
+        asyncio.run(run())
+
+
+def load_tests(loader, tests, pattern):
+    # Imported base classes are covered separately by the unchanged Git suite.
+    return unittest.TestSuite(loader.loadTestsFromTestCase(cls) for cls in
+        (PostgresEvolutionTests, PostgresBatchTests, PostgresRepairTests, PostgresIdentityTests, PostgresEndToEndTests))

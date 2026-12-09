@@ -384,11 +384,18 @@ class Evolution:
         if type(repair_reviewer) is not bool or (repair_reviewer and (not worker_id or can_execute)):
             raise ValueError('Repair review requires a dedicated worker connection without general execution.')
         self.repair_reviewer = repair_reviewer
-        self.store = EvolutionStore(root)
-        self.core_store = Store(root)
+        from backend import open_store
+        role = ('reviewer' if repair_reviewer else 'proposer') if worker_id else ('operator' if writable else 'reader')
+        self.store = open_store(root, "evolution", role=role)
+        self.core_store = open_store(root, role=role)
         self.writable, self.can_execute, self.worker_id = writable, can_execute, worker_id
         self.clock = clock
+        if getattr(self.store, "is_postgres", False):
+            self.store.clock = clock
         self._lock = threading.RLock()
+        # One Core snapshot per write: claim checks revisit every claim in a domain, and reloading
+        # the whole Core state for each source made a single capture cost thousands of queries.
+        self._core_pin = None
 
     def _write(self, operation_id, payload, expected_revision, apply, review=False, worker=False):
         if not self.writable or (review and (not self.can_execute or self.worker_id)):
@@ -400,9 +407,13 @@ class Evolution:
         # participate in one Git ref transaction. A concurrent correction or
         # withdrawal cannot slip between validation and promotion.
         with self._lock:
-            ref = self.core_store._git('rev-parse', '--verify', Store.ref, check=False)
-            head = self.core_store._git('rev-parse', 'HEAD').stdout.decode().strip()
-            self.store.source_guards = {Store.ref: ref.stdout.decode().strip() if not ref.returncode else '0' * len(head), 'HEAD': head}
+            self._core_pin = {"read": self.core_store.read(), "history": {}, "inputs": {}}
+            if getattr(self.store, "is_postgres", False):
+                self.store.source_guards = {"core": self._core_pin["read"][0]}
+            else:
+                ref = self.core_store._git('rev-parse', '--verify', Store.ref, check=False)
+                head = self.core_store._git('rev-parse', 'HEAD').stdout.decode().strip()
+                self.store.source_guards = {Store.ref: ref.stdout.decode().strip() if not ref.returncode else '0' * len(head), 'HEAD': head}
             try:
                 def versioned(state, revision):
                     state['evolution_format']=max(3,state.get('evolution_format',1))
@@ -410,6 +421,44 @@ class Evolution:
                 return self.store.transact(key, payload, expected_revision, versioned)
             finally:
                 self.store.source_guards = None
+                self._core_pin = None
+
+    def _input_check(self, state, record, revision):
+        """Whether an input is unchanged since revision: its body, 'changed', or None when unreadable.
+
+        Every claim in a domain is re-verified on each write, and most cite the same few inputs, so
+        within one pinned write each (path, revision) is fetched once rather than once per source."""
+        def check():
+            try:
+                raw = state.source_bytes(record['path'], revision)
+                if raw != state.read_bytes(record['path']):
+                    return 'changed'
+                return input_capture.input_body(state, record)
+            except (ValueError, FileNotFoundError, IndexError):
+                return None
+        pin = self._core_pin
+        if pin is None:
+            return check()
+        key = (record['path'], revision, record.get('content_sha256'))
+        if key not in pin["inputs"]:
+            pin["inputs"][key] = check()
+        return pin["inputs"][key]
+
+    def _core_read(self):
+        """The Core snapshot pinned for the current write (and guarded at commit), else a fresh read."""
+        pin = self._core_pin
+        return pin["read"] if pin is not None else self.core_store.read()
+
+    def _core_history(self, revision):
+        """Core state at an immutable revision, cached for the current write."""
+        load = lambda: (self.core_store.historical_state(revision) if getattr(self.core_store, 'is_postgres', False) else
+                        json.loads(self.core_store._blob(revision, Store.state_path))['data'])
+        pin = self._core_pin
+        if pin is None:
+            return load()
+        if revision not in pin["history"]:
+            pin["history"][revision] = load()
+        return pin["history"][revision]
 
     @staticmethod
     def _active(state, domain):
@@ -426,7 +475,7 @@ class Evolution:
     def _sources(self, sources, include_content=False):
         if not isinstance(sources, list) or not 1 <= len(sources) <= 16:
             raise ValueError('Provide 1–16 source bindings.')
-        revision, state = self.core_store.read()
+        revision, state = self._core_read()
         result = []
         for source in sources:
             if (not isinstance(source, dict) or set(source) != {'source_id', 'revision', 'locator'}):
@@ -438,26 +487,23 @@ class Evolution:
                 item['availability'] = 'withdrawn'
             elif source_id in state.get('inputs', {}):
                 record = state['inputs'][source_id]
-                try:
-                    raw = state.source_bytes(record['path'], source['revision'])
-                    current = state.read_bytes(record['path'])
-                    if raw != current:
-                        item['availability'] = 'changed'
-                    else:
-                        body = input_capture.input_body(state, record)
-                        item.update(availability='available', content_digest=digest(body), author=record.get('author'))
-                        item.update({k: copy.deepcopy(record[k]) for k in ('title', 'coverage', 'capture_kind') if k in record})
-                        item['capture_kind'] = input_capture.kind(record, body)
-                        item['content'] = body
-                except (ValueError, FileNotFoundError, IndexError):
-                    pass
+                checked = self._input_check(state, record, source['revision'])
+                if checked == 'changed':
+                    item['availability'] = 'changed'
+                elif checked is not None:
+                    body = checked
+                    item.update(availability='available', content_digest=digest(body), author=record.get('author'))
+                    item.update({k: copy.deepcopy(record[k]) for k in ('title', 'coverage', 'capture_kind') if k in record})
+                    item['capture_kind'] = input_capture.kind(record, body)
+                    item['content'] = body
             elif source_id in state.get('events', {}):
                 record = state['events'][source_id]
                 if record.get('superseded_by'):
                     item['availability'] = 'changed'
                 elif self.core_store._ancestor(source['revision'], revision):
                     try:
-                        pinned = json.loads(self.core_store._blob(source['revision'], Store.state_path))['data']['events'][source_id]
+                        pinned_state = self._core_history(source['revision'])
+                        pinned = pinned_state['events'][source_id]
                         if pinned == record:
                             body = record.get('text', '')
                             item.update(availability='available', content_digest=digest(body))
@@ -497,7 +543,7 @@ class Evolution:
         collect(claim['subject']); collect(claim['value'])
         if not references:
             return {}
-        _, current = self.core_store.read()
+        _, current = self._core_read()
         return {ref:{'canonical':entity_domain.canonical(current,ref),
                      'fingerprint':digest(current.get('entities',{}).get(ref))} for ref in sorted(references)}
 
@@ -1046,8 +1092,9 @@ class Evolution:
         inputs = self._root_assignment(work_type, domain, sources, claim_ids, context_sources=context_sources,
                                        subject_entity=subject_entity, coverage_targets=coverage_targets)
         def apply(state, _):
-            if evolution_batch.active(state, domain):
-                raise ValueError('Admission is closed while the domain has an active batch.')
+            if (state.get('active_batches') if getattr(self.store, 'is_postgres', False) else evolution_batch.active(state, domain)):
+                raise ValueError('Admission is closed while the workspace has an active batch.' if getattr(self.store, 'is_postgres', False) else
+                                 'Admission is closed while the domain has an active batch.')
             work_id = self._enqueue_root(state, domain, work_type, inputs)
             return {'work_id': work_id, 'status': state['jobs'][work_id]['status']}
         return self._write(operation_id, {'method': 'enqueue', 'type': work_type, 'domain': domain,
@@ -1057,7 +1104,8 @@ class Evolution:
                                 expected_revision: str) -> dict[str, Any]:
         """Atomically seal 1–5 new extraction/reconciliation roots in a single domain.
         New admission waits for evaluated operator promotion, no model gap, or
-        an explicit operator closure. Unrelated domains remain independent.
+        an explicit operator closure. PostgreSQL closes admission workspace-wide;
+        legacy Git workspaces retain independent domain admission.
         """
         if self.worker_id:
             raise PermissionError('Workers cannot assign themselves new scope.')
@@ -1076,8 +1124,9 @@ class Evolution:
                 inputs['scoped_reconciliation'] = True
             assignments.append((work_type, inputs))
         def apply(state, _):
-            if evolution_batch.active(state, domain):
-                raise ValueError('Admission is closed while the domain has an active batch.')
+            if (state.get('active_batches') if getattr(self.store, 'is_postgres', False) else evolution_batch.active(state, domain)):
+                raise ValueError('Admission is closed while the workspace has an active batch.' if getattr(self.store, 'is_postgres', False) else
+                                 'Admission is closed while the domain has an active batch.')
             existing = set(state.get('jobs', {}))
             root_ids = [self._enqueue_root(state, domain, work_type, inputs, require_available=True)
                         for work_type, inputs in assignments]
@@ -1141,6 +1190,19 @@ class Evolution:
         import evolution_identity
         return evolution_identity.apply_results(self,operation_id,work_id)
 
+    def _worker_notes_available(self,state,job):
+        """Check a note's assignment support before returning agent-authored text."""
+        if job['type']=='identity-reconcile':
+            import evolution_identity
+            return evolution_identity.context(self,job)['inputs']['source_status']=='available'
+        inputs=job.get('inputs',{})
+        sources=list(inputs.get('sources',[]))+list(inputs.get('context_sources',[]))
+        if inputs.get('candidate_id'):
+            sources+=state.get('candidates',{}).get(inputs['candidate_id'],{}).get('source_bindings',[])
+        if inputs.get('repair_id'):
+            sources+=state.get('repairs',{}).get(inputs['repair_id'],{}).get('sources',[])
+        return bool(sources) and all(self._sources([source])[0]['availability']=='available' for source in sources)
+
     def list_evolution_work(self) -> dict[str, Any]:
         revision,state=self.store.read()
         jobs = state.get('jobs', {}).values()
@@ -1149,7 +1211,7 @@ class Evolution:
                              for j in jobs if j.get('batch_id') and j['status']=='claimed' and j.get('worker')==self.worker_id
                              and self.clock()<j['expires_at'] and not self._batch_work_blocker(state,j)],
                 'awaiting_apply':[{'work_id':j['work_id'],'type':j['type']} for j in state.get('jobs',{}).values() if j['status']=='awaiting_apply' and not self.repair_reviewer],
-                'blocked':[{'work_id':j['work_id'],'reason':j.get('reason','attempt budget exhausted')} for j in state.get('jobs',{}).values()
+                'blocked':[{'work_id':j['work_id'],'reason':(j.get('reason','attempt budget exhausted') if not j.get('reason') or self._worker_notes_available(state,j) else 'Source unavailable; prior blocker details withheld.')} for j in state.get('jobs',{}).values()
                            if j['status']=='blocked' or (j['status']=='claimed' and self.clock()>=j['expires_at'] and j['attempt']>=MAX_ATTEMPTS)]}
 
     def _owned(self,job,attempt):
@@ -1220,6 +1282,9 @@ class Evolution:
         _,state=self.store.read();job=state.get('jobs',{}).get(work_id)
         if not job:raise ValueError('Unknown work item.')
         self._owned(job,attempt)
+        if job.get('checkpoint') and not self._worker_notes_available(state,job):
+            job=copy.deepcopy(job)
+            job['checkpoint']='Source unavailable; prior checkpoint details withheld.'
         blocker = self._batch_work_blocker(state, job)
         if blocker:
             raise ValueError(blocker)

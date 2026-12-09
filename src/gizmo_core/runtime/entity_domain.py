@@ -52,6 +52,16 @@ def _query_keys(query):
     return [normalize_key(k) for k in keys]
 
 
+def _kind(row):
+    return _norm(row.get("kind")) or None
+
+
+def weak_across_kinds(reasons, kind, other_kind):
+    """A name-overlap-only match between handles of stated, different kinds (a person and the course named
+    after them) is not a likely duplicate. Shared keys and exact names still are."""
+    return set(reasons) <= {"partial"} and bool(kind) and bool(other_kind) and kind != other_kind
+
+
 def mint(operation_id):
     return "ent-" + hashlib.sha256(operation_id.encode()).hexdigest()[:16]
 
@@ -70,7 +80,8 @@ def active(state):
     """Current handles. A merge is applied at read time: the surviving handle shows every member's names,
     keys, sources and evidence, so withdrawing one member's source takes its details with it."""
     rows = state.get("entities") or {}
-    if not any(row.get("merged_into") or row.get("distinct_from") for row in rows.values()):
+    if not any(row.get("merged_into") or row.get("distinct_from") or row.get("retired") or row.get("removed_names")
+               or row.get("removed_keys") or row.get("possible_same_as") for row in rows.values()):
         return dict(rows)
     members = {}
     for entity_id, row in rows.items():
@@ -82,7 +93,7 @@ def active(state):
                 for k, row in rows.items() for d in row.get("distinct_from", [])}
     known = {}
     for root, row in rows.items():
-        if row.get("merged_into"):
+        if row.get("merged_into") or row.get("retired"):
             continue
         group = [row, *(rows[m] for m in sorted(members.get(root, [])))]
         merged = dict(row)
@@ -100,11 +111,18 @@ def active(state):
             merged.pop("evidence", None)
             if evidence:
                 merged["evidence"] = evidence
+        if row.get("removed_names") or row.get("removed_keys"):
+            # Names and keys the user corrected away stay hidden, including those a merged handle brought.
+            hidden, dropped = set(row.get("removed_names", [])), set(row.get("removed_keys", []))
+            merged["aliases"] = [a for a in merged.get("aliases", []) if _norm(a) not in hidden]
+            merged["keys"] = [k for k in merged.get("keys", []) if k not in dropped]
         possible, seen = [], set()
         for member in group:
             for item in member.get("possible_same_as", []):
                 target = canonical(state, item["entity_id"])
-                if target in (None, root) or target in seen or frozenset((root, target)) in distinct:
+                if (target in (None, root) or target in seen or rows[target].get("retired")
+                        or frozenset((root, target)) in distinct
+                        or weak_across_kinds(item.get("reasons", []), _kind(row), _kind(rows[target]))):
                     continue
                 seen.add(target)
                 possible.append({**item, "entity_id": target, "label": rows[target]["label"]})
@@ -174,7 +192,9 @@ def create(state, operation_id, label, kind, aliases, keys, sources, distinct_fr
         if other not in known:
             raise ValueError(f"Unknown entity in distinct_from: {other}")
     clash = candidates(state, names=[label, *aliases], keys=keys, exclude=set(distinct_from))
-    possible = [{"entity_id": c["entity_id"], "label": c["label"], "reasons": c["reasons"]} for c in clash]
+    kind_norm = _norm(kind) or None
+    possible = [{"entity_id": c["entity_id"], "label": c["label"], "reasons": c["reasons"]} for c in clash
+                if not weak_across_kinds(c["reasons"], kind_norm, _norm(c.get("kind")) or None)]
     entity_id = mint(operation_id)
     row = {"entity_id": entity_id, "label": label.strip(), "kind": (kind or "").strip() or None, "aliases": aliases,
            "keys": keys, "sources": sources, "distinct_from": distinct_from, "possible_same_as": possible,
@@ -219,7 +239,8 @@ def create_many(state, operation_id, cards, source_id, revision):
         keys = sorted({normalize_key(k) for k in card["keys"]})
         names = [card["label"], *card["aliases"]]
         clash = candidates(state, names=names, keys=keys, pool=index.pool(names, keys), known=index.known)
-        possible = [{"entity_id": c["entity_id"], "label": c["label"], "reasons": c["reasons"]} for c in clash]
+        possible = [{"entity_id": c["entity_id"], "label": c["label"], "reasons": c["reasons"]} for c in clash
+                    if not weak_across_kinds(c["reasons"], _norm(card["kind"]) or None, _norm(c.get("kind")) or None)]
         entity_id = mint(f"{operation_id}#{number}")
         row = {"entity_id": entity_id, "label": card["label"], "kind": card["kind"], "aliases": card["aliases"],
                "keys": keys, "sources": [source_id], "derived_from": source_id, "distinct_from": [],
@@ -276,6 +297,123 @@ def remove(state, ids):
                 removed.append(key)
     return sorted(removed)
 
+
+
+def _refuse_retired(state, entity_id):
+    retired = ((state.get("entities") or {}).get(entity_id) or {}).get("retired")
+    if retired:
+        raise ValueError(f"Entity {entity_id} was retired ({retired['reason']}). Use resolve_entity to find the "
+                         "right handle, or restore it with correct_entity(status=\"active\").")
+
+
+def _names(state, root):
+    """Every name a handle answers to now (label first), with its merged handles' names."""
+    known = active(state)
+    row = known.get(root) or {**state["entities"][root], "aliases": state["entities"][root].get("aliases", [])}
+    return [row["label"], *row.get("aliases", [])], list(row.get("keys", []))
+
+
+def _texts(values, field):
+    if values is None:
+        return []
+    if not isinstance(values, list) or not all(isinstance(v, str) and v.strip() for v in values):
+        raise ValueError(f"{field} is a list of nonempty strings.")
+    return [v.strip() for v in values]
+
+
+def correct(state, key, entity_id, reason, revision, label=None, kind=None, add_aliases=None, remove_aliases=None,
+            add_keys=None, remove_keys=None, status=None):
+    """Correct a handle the user says is wrong: rename it, change its kind, add or remove names and keys, or
+    retire it (status="retired") so it no longer appears; status="active" restores it. Works on the handle
+    an ID now stands for, so a merged handle's names can be removed too. Facts linked to it are kept and
+    listed, so the caller can correct them. The handle's ID never changes."""
+    if not isinstance(reason, str) or not reason.strip():
+        raise ValueError("Give the reason for the correction, in the user's terms.")
+    if status not in (None, "active", "retired"):
+        raise ValueError('status is "active" or "retired".')
+    root = canonical(state, entity_id)
+    if root is None:
+        raise ValueError(f"Unknown entity {entity_id}. Use resolve_entity to find it.")
+    rows = state["entities"]
+    row = rows[root]
+    if row.get("retired") and status != "active":
+        _refuse_retired(state, root)
+    add_aliases, remove_aliases = _texts(add_aliases, "add_aliases"), _texts(remove_aliases, "remove_aliases")
+    add_keys = [normalize_key(k) for k in _texts(add_keys, "add_keys")]
+    remove_keys = [normalize_key(k) for k in _texts(remove_keys, "remove_keys")]
+    changes = {}
+    if status == "active" and row.get("retired"):
+        row.pop("retired")
+        changes["status"] = "active"
+    names, keys = _names(state, root)
+    if label is not None:
+        if not isinstance(label, str) or not label.strip():
+            raise ValueError("A new label must be nonempty.")
+        if label.strip() != row["label"]:
+            changes["label"] = {"from": row["label"], "to": label.strip()}
+            row["label"] = label.strip()
+            row["aliases"] = [a for a in row.get("aliases", []) if _norm(a) != _norm(label)]
+            if _norm(label) in row.get("removed_names", []):
+                row["removed_names"] = [n for n in row["removed_names"] if n != _norm(label)]
+    if kind is not None:
+        new_kind = kind.strip() or None if isinstance(kind, str) else None
+        if new_kind != row.get("kind"):
+            changes["kind"] = {"from": row.get("kind"), "to": new_kind}
+            row["kind"] = new_kind
+    for name in remove_aliases:
+        if _norm(name) == _norm(row["label"]):
+            raise ValueError(f"{name!r} is the label. Give a new label to replace it.")
+        if _norm(name) not in {_norm(n) for n in names}:
+            raise ValueError(f"{name!r} is not a name of this handle. Its names are: {', '.join(names)}.")
+        row["aliases"] = [a for a in row.get("aliases", []) if _norm(a) != _norm(name)]
+        if _norm(name) not in row.setdefault("removed_names", []):
+            row["removed_names"].append(_norm(name))
+        changes.setdefault("removed_aliases", []).append(name)
+    current = {_norm(n) for n in [row["label"], *row.get("aliases", [])]}
+    for name in add_aliases:
+        if _norm(name) in {_norm(n) for n in remove_aliases}:
+            raise ValueError(f"{name!r} is both added and removed.")
+        if _norm(name) in row.get("removed_names", []):
+            row["removed_names"] = [n for n in row["removed_names"] if n != _norm(name)]
+        elif _norm(name) in current or _norm(name) in {_norm(n) for n in names}:
+            continue
+        row.setdefault("aliases", []).append(name)
+        current.add(_norm(name))
+        changes.setdefault("added_aliases", []).append(name)
+    for k in remove_keys:
+        if k not in keys:
+            raise ValueError(f"{k} is not a key of this handle.")
+        row["keys"] = [x for x in row.get("keys", []) if x != k]
+        if k not in row.setdefault("removed_keys", []):
+            row["removed_keys"].append(k)
+        changes.setdefault("removed_keys", []).append(k)
+    for k in add_keys:
+        if k in remove_keys:
+            raise ValueError(f"{k} is both added and removed.")
+        if k in row.get("removed_keys", []):
+            row["removed_keys"] = [x for x in row["removed_keys"] if x != k]
+        elif k in keys:
+            continue
+        row["keys"] = sorted({*row.get("keys", []), k})
+        changes.setdefault("added_keys", []).append(k)
+    for field in ("removed_names", "removed_keys"):
+        if field in row and not row[field]:
+            del row[field]
+    if status == "retired":
+        row["retired"] = {"reason": reason.strip(), "by": key, "revision": revision}
+        changes["status"] = "retired"
+    if not changes:
+        raise ValueError("Nothing to change: give a new label, kind, names or keys, or a status.")
+    row.setdefault("corrections", []).append({"by": key, "reason": reason.strip(), "changes": changes,
+                                              "revision": revision})
+    ids = group(state, root)
+    linked = sorted(e["source_id"] for e in (state.get("events") or {}).values()
+                    if not e.get("superseded_by") and (ids & set(e.get("entities") or [])
+                    or any(ids & {r.get("from"), r.get("to")} for r in e.get("relations") or [])))
+    names, keys = _names(state, root) if not row.get("retired") else ([row["label"]], [])
+    return {"entity_id": root, "status": "retired" if row.get("retired") else "active", "label": row["label"],
+            "kind": row.get("kind"), "aliases": names[1:], "keys": keys, "changes": changes,
+            "linked_records": linked}
 
 # Identity reconciliation (DR-017 build step 3). Open questions are the possible_same_as flags still
 # unsettled. A judge's "different" settles a pair once repeated judgements agree; its "same" only
@@ -370,6 +508,8 @@ def settle(state, key, entity_id, other_id, answer, by, basis, revision):
     a, b = canonical(state, entity_id), canonical(state, other_id)
     if a is None or b is None:
         raise ValueError(f"Unknown entity {entity_id if a is None else other_id}. Use resolve_entity to find it.")
+    for handle in (a, b):
+        _refuse_retired(state, handle)
     if a == b:
         if answer == "different":
             raise ValueError("These handles were already merged as one. Undoing a merge isn't supported yet.")
@@ -447,6 +587,7 @@ def validate_links(state, entities, relations):
     known = active(state)
     for entity_id in entities or []:
         if canonical(state, entity_id) not in known:
+            _refuse_retired(state, canonical(state, entity_id))
             raise ValueError(f"Unknown entity {entity_id}. Use resolve_entity or capture_entity first.")
     for relation in relations or []:
         if (not isinstance(relation, dict) or not all(isinstance(relation.get(f), str) and relation[f].strip()
@@ -455,6 +596,7 @@ def validate_links(state, entities, relations):
                              '{"from": "<entity ID>", "type": "daughter of", "to": "<entity ID>"}.')
         for end in (relation["from"], relation["to"]):
             if canonical(state, end) not in known:
+                _refuse_retired(state, canonical(state, end))
                 raise ValueError(f"Unknown entity {end} in relation. Use resolve_entity or capture_entity first.")
 
 

@@ -108,8 +108,12 @@ class SealedBatchTests(unittest.TestCase):
             self.claim(obsolete)
         with self.assertRaisesRegex(ValueError, 'lease expired'):
             self.submit(obsolete, obsolete_attempt, {'contract': CONTRACT, 'rationale': 'An obsolete draft.'})
-        # Other domains can proceed during the sealed admission window.
-        self.open([self.root_spec(1)], domain='unrelated')
+        # PostgreSQL personal coordination finishes the workspace batch first.
+        if getattr(self.operator.store, 'is_postgres', False):
+            with self.assertRaisesRegex(ValueError, 'Admission is closed'):
+                self.open([self.root_spec(1)], domain='unrelated')
+        else:
+            self.open([self.root_spec(1)], domain='unrelated')
 
         claim_op = self.op()
         claimed = self.worker.claim_evolution_work(claim_op, first)

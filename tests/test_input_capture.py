@@ -87,8 +87,8 @@ class CaptureTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.core.get_capture_receipt("op-missing")["status"], "not_found")
         with self.assertRaises(Conflict):
             self.core.capture_input(**{**request, "title": "A different request"})
-        with self.assertRaises(Conflict):
-            self.core.capture_input(**{**request, "operation_id": "op-new"})
+        with self.assertRaises(Conflict):  # edits to existing records still need the current revision
+            self.core.withdraw_input("op-new", committed["result"]["source_id"], "fixture", request["expected_revision"])
 
     def test_reference_excerpt_summary_and_version_completeness(self):
         capture = self.core.capture_input

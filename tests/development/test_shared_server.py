@@ -1,0 +1,320 @@
+"""Shared local server and relay (DR-026), with fictional workspaces and fake servers only."""
+import asyncio
+import json
+import os
+from pathlib import Path
+import signal
+import socket
+import stat
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import threading
+import time
+import unittest
+
+import gizmo_core
+
+import gizmo_relay
+import fixtures
+
+HERE = Path(gizmo_core.RUNTIME)
+RELAY = HERE / "gizmo_relay.py"
+
+
+def request(ident, method, params=None):
+    return {"jsonrpc": "2.0", "id": ident, "method": method, "params": params or {}}
+
+
+INIT = request(1, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
+                                 "clientInfo": {"name": "fictional-app", "version": "1"}})
+INITIALIZED = {"jsonrpc": "2.0", "method": "notifications/initialized"}
+
+
+class FakeServer:
+    """One listening socket that serves exactly one connection with a handler, in a thread."""
+
+    def __init__(self, path, handler):
+        self.path, self.handler, self.seen, self.error = path, handler, [], None
+        self.listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.listener.bind(str(path))
+        self.listener.listen(1)
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def _run(self):
+        try:
+            conn, _ = self.listener.accept()
+            with conn, conn.makefile("rb") as reader:
+                def read():
+                    line = reader.readline()
+                    message = json.loads(line)
+                    self.seen.append(message)
+                    return message
+
+                def reply(ident, result):
+                    conn.sendall(json.dumps({"jsonrpc": "2.0", "id": ident, "result": result}).encode() + b"\n")
+
+                self.handler(read, reply)
+        except Exception as exc:  # surfaced by the test via .error
+            self.error = exc
+        finally:
+            self.listener.close()
+            Path(self.path).unlink(missing_ok=True)
+
+    def join(self):
+        self.thread.join(10)
+        if self.error:
+            raise self.error
+
+
+def handshake(read, reply):
+    init = read()
+    reply(init["id"], {"protocolVersion": "2025-06-18", "capabilities": {}, "serverInfo": {"name": "fake", "version": "1"}})
+    assert read()["method"] == "notifications/initialized"
+    return init
+
+
+class RelayTests(unittest.TestCase):
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.sock = Path(temp.name) / "s"
+
+    def start_relay(self, wait=5, *extra, env=None):
+        clean = {k: v for k, v in os.environ.items() if k != "CLAUDE_CODE_SESSION_ID"}
+        proc = subprocess.Popen([sys.executable, str(RELAY), "--socket", str(self.sock), "--wait", str(wait), *extra],
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                env={**clean, **(env or {})})
+        self.addCleanup(proc.kill)
+        return proc
+
+    def write(self, proc, message):
+        proc.stdin.write(json.dumps(message).encode() + b"\n")
+        proc.stdin.flush()
+
+    def read(self, proc):
+        return json.loads(proc.stdout.readline())
+
+    def test_restart_replays_initialize_and_hides_it_from_the_app(self):
+        def first(read, reply):
+            handshake(read, reply)
+            call = read()
+            reply(call["id"], {"server": "a"})
+
+        def second(read, reply):
+            init = handshake(read, reply)
+            assert str(init["id"]).startswith(gizmo_relay.REINIT_PREFIX), init
+            assert init["params"] == INIT["params"], "replays the app's own initialize"
+            call = read()
+            reply(call["id"], {"server": "b"})
+
+        a = FakeServer(self.sock, first)
+        proc = self.start_relay()
+        self.write(proc, INIT)
+        self.assertEqual(self.read(proc)["id"], 1)
+        self.write(proc, INITIALIZED)
+        self.write(proc, request(2, "tools/call"))
+        self.assertEqual(self.read(proc), {"jsonrpc": "2.0", "id": 2, "result": {"server": "a"}})
+        a.join()  # the first server is gone, as after a deploy
+        b = FakeServer(self.sock, second)
+        self.write(proc, request(3, "tools/call"))
+        self.assertEqual(self.read(proc), {"jsonrpc": "2.0", "id": 3, "result": {"server": "b"}})
+        b.join()
+        self.assertEqual([m.get("method") for m in b.seen], ["initialize", "notifications/initialized", "tools/call"])
+
+    def test_app_label_and_session_ride_on_initialize_and_its_replay(self):
+        def first(read, reply):
+            init = handshake(read, reply)
+            assert init["params"]["_meta"] == {"gizmo/app": "claude-code", "gizmo/session": "session-123"}, init
+
+        def second(read, reply):
+            init = handshake(read, reply)
+            assert init["params"]["_meta"]["gizmo/session"] == "session-123", init
+
+        a = FakeServer(self.sock, first)
+        proc = self.start_relay(5, "--app", "claude-code", env={"CLAUDE_CODE_SESSION_ID": "session-123"})
+        self.write(proc, INIT)
+        self.read(proc)
+        self.write(proc, INITIALIZED)
+        a.join()
+        b = FakeServer(self.sock, second)
+        b.join()
+
+    def test_call_in_flight_during_restart_gets_a_retryable_error(self):
+        def drops(read, reply):
+            handshake(read, reply)
+            read()  # receives the call, then dies without answering
+
+        a = FakeServer(self.sock, drops)
+        proc = self.start_relay()
+        self.write(proc, INIT)
+        self.read(proc)
+        self.write(proc, INITIALIZED)
+        self.write(proc, request(7, "tools/call"))
+        answer = self.read(proc)
+        a.join()
+        self.assertEqual(answer["id"], 7)
+        self.assertIn("Retry", answer["error"]["message"])
+        self.assertIn("operation_id", answer["error"]["message"])
+
+    def test_waits_for_a_server_that_starts_late(self):
+        proc = self.start_relay(wait=10)
+        time.sleep(0.3)
+        late = FakeServer(self.sock, handshake)
+        self.write(proc, INIT)
+        self.assertEqual(self.read(proc)["id"], 1)
+        self.write(proc, INITIALIZED)
+        late.join()
+
+    def test_exits_when_no_server_appears(self):
+        proc = self.start_relay(wait=0.2)
+        self.assertEqual(proc.wait(10), 1)
+
+
+class ApplyProfileTests(unittest.TestCase):
+    """--apply: any agent may apply confirmed proposals; review stays with the operator (--execute)."""
+
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = fixtures.synthetic_workspace(Path(temp.name) / "ws", "Apply profile")
+
+    def tools(self, **flags):
+        import gateway
+        server = gateway.build_server(self.root, True, **flags)
+        return {tool.name for tool in asyncio.run(server.list_tools())}
+
+    def test_apply_executes_confirmed_proposals_without_review_tools(self):
+        review = {"review_domain_change", "correct_claim", "request_claim_repair", "bootstrap_domain",
+                  "rollback_domain", "requeue_evolution_work", "close_evolution_batch"}
+        apply_tools = self.tools(can_execute=True, can_review=False)
+        self.assertIn("execute_operation", apply_tools)
+        self.assertFalse(review & apply_tools)
+        self.assertTrue(review <= self.tools(can_execute=True))  # --execute keeps operator review
+        self.assertNotIn("execute_operation", self.tools(can_execute=False))
+
+    def test_apply_profile_adds_a_recipe_and_cannot_review(self):
+        from core import Core
+        from test_capture_routing import INGREDIENT, RECIPE_TEXT, revision
+        core = Core(self.root, writable=True, can_execute=True, can_review=False)
+        rev = core.discover()["revision"]
+        saved = core.capture_input(operation_id="op-apply-cap", title="Lentil soup card", input_type="recipe",
+                                   content=RECIPE_TEXT, coverage="full", author="Recipe card", captured="2026-11-29",
+                                   tags=["recipe"], expected_revision=rev)
+        proposal = core.propose_operation("op-apply-prop", "create_recipe", {
+            "recipe_id": "lentil-soup", "input_id": saved["result"]["source_id"], "revision": revision(),
+            "ingredients": [INGREDIENT], "confirmed_at": "2026-11-30T12:05:00Z",
+            "provenance": ["User confirmed the transcription"]}, core.discover()["revision"])
+        core.execute_operation("op-apply-exec", "op-apply-prop", proposal["revision"], True)
+        names = [m["id"] for m in core.get_context("lentil soup", domain="recipes")["matches"]]
+        self.assertIn("lentil-soup", names)
+        self.assertFalse(core._evolution().can_execute)
+        with self.assertRaises(ValueError):
+            Core(self.root, writable=True, can_execute=False, can_review=True)
+
+    def test_apply_requires_write(self):
+        proc = subprocess.run([sys.executable, str(HERE / "gateway.py"), "--workspace", str(self.root), "--apply",
+                               "call", "discover"], capture_output=True, text=True, timeout=60)
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("--apply requires --write", proc.stderr)
+
+
+class SharedServerTests(unittest.TestCase):
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = fixtures.synthetic_workspace(Path(temp.name) / "ws", "Shared server")
+        self.sock = Path(temp.name) / "run" / "core.sock"
+        # A file, never an undrained pipe: the server and its children all write diagnostics to stderr,
+        # and a full pipe would block them (as launchd's log file never does).
+        self.log = Path(temp.name) / "server.log"
+
+    def start_server(self, *extra):
+        with open(self.log, "ab") as log:
+            proc = subprocess.Popen([sys.executable, str(HERE / "gateway.py"), "--workspace", str(self.root), *extra,
+                                     "serve-socket", "--socket", str(self.sock)],
+                                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=log)
+        self.addCleanup(lambda: proc.poll() is None and proc.kill())
+        deadline = time.monotonic() + 20
+        while not self.sock.exists():
+            if proc.poll() is not None:
+                self.fail(self.log.read_text())
+            if time.monotonic() > deadline:
+                self.fail("server did not start")
+            time.sleep(0.05)
+        return proc
+
+    def stop_server(self, proc):
+        proc.send_signal(signal.SIGTERM)
+        self.assertEqual(proc.wait(20), 0)
+
+    def test_socket_is_owner_only(self):
+        self.stop_server(self.start_server("--write"))
+        server = self.start_server("--write")
+        self.assertEqual(stat.S_IMODE(self.sock.parent.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(self.sock.stat().st_mode), 0o600)
+        self.stop_server(server)
+        self.assertFalse(self.sock.exists())
+
+    def test_refuses_a_folder_others_can_open(self):
+        self.sock.parent.mkdir(mode=0o755)
+        os.chmod(self.sock.parent, 0o755)
+        proc = subprocess.run([sys.executable, str(HERE / "gateway.py"), "--workspace", str(self.root), "--write",
+                               "serve-socket", "--socket", str(self.sock)], capture_output=True, text=True, timeout=60)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("0700", proc.stderr)
+
+    def test_worker_profiles_are_refused(self):
+        proc = subprocess.run([sys.executable, str(HERE / "gateway.py"), "--workspace", str(self.root),
+                               "--evolution-worker-id", "w1", "serve-socket", "--socket", str(self.sock)],
+                              capture_output=True, text=True, timeout=60)
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("workers keep their own", proc.stderr)
+
+    def test_apps_share_writes_keep_authority_and_survive_a_restart(self):
+        from mcp import ClientSession, StdioServerParameters
+        from mcp.client.stdio import stdio_client
+
+        params = StdioServerParameters(command=sys.executable, args=[str(RELAY), "--socket", str(self.sock)])
+        server = self.start_server("--write", "--apply")
+
+        async def call(session, tool, arguments):
+            result = await session.call_tool(tool, arguments)
+            self.assertFalse(result.isError, result.content)
+            data = result.structuredContent
+            return data.get("result", data)
+
+        async def scenario():
+            nonlocal server
+            async with stdio_client(params) as (ar, aw), stdio_client(params) as (br, bw):
+                async with ClientSession(ar, aw) as a, ClientSession(br, bw) as b:
+                    await a.initialize()
+                    await b.initialize()
+                    names = {tool.name for tool in (await a.list_tools()).tools}
+                    self.assertIn("capture_input", names)
+                    self.assertIn("execute_operation", names)  # apps may apply confirmed changes
+                    self.assertNotIn("review_domain_change", names)  # review stays with the operator
+                    revision = (await call(a, "discover", {}))["revision"]
+                    saved = await call(a, "capture_input", {
+                        "operation_id": "op-shared-1", "title": "Fictional note", "input_type": "observation",
+                        "content": "The fictional heron visits the pond on Tuesdays.", "coverage": "full",
+                        "author": "Test", "captured": "2026-12-06", "tags": ["fiction"],
+                        "expected_revision": revision})
+                    source = saved["result"]["source_id"] if "result" in saved else saved["source_id"]
+                    seen = await call(b, "get_context", {"query": "fictional heron pond"})
+                    self.assertIn(source, json.dumps(seen))
+                    # Deploy: stop the server and start a new one; the sessions stay open.
+                    self.stop_server(server)
+                    server = self.start_server("--write", "--apply")
+                    after = await call(a, "discover", {})
+                    self.assertNotEqual(after["revision"], revision)
+                    again = await call(b, "get_context", {"query": "fictional heron pond"})
+                    self.assertIn(source, json.dumps(again))
+
+        asyncio.run(scenario())
+        self.stop_server(server)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>local.gizmo.coordinator</string>
+  <!-- One bounded Claude Code coordinator pass; it dispatches Claude Code workers (see claude_coordinator.py). -->
+  <key>ProgramArguments</key>
+  <array>
+    <string>__RUNTIME__/releases/current/venv/bin/python</string>
+    <string>__RUNTIME__/releases/current/tools/claude_coordinator.py</string>
+    <string>run</string>
+    <string>--config</string>
+    <string>__WORKERS__/coordinator.json</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>GIZMO_POSTGRES_DSN</key>
+    <string>host=/private/tmp/gizmo-pg-socket port=55439 dbname=gizmo_candidate user=gizmo_runtime</string>
+    <key>LC_ALL</key>
+    <string>en_US.UTF-8</string>
+    <key>LANG</key>
+    <string>en_US.UTF-8</string>
+    <key>PATH</key>
+    <string>__HOME__/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+  <!-- Hourly at :05; the wrapper skips without a model session when nothing changed since an idle run
+       (and still runs fully at least every 12 hours). If the Mac is asleep, launchd runs it once on wake. -->
+  <key>StartCalendarInterval</key>
+  <dict><key>Minute</key><integer>5</integer></dict>
+  <key>StandardOutPath</key>
+  <string>__WORKERS__/runs/launchd.log</string>
+  <key>StandardErrorPath</key>
+  <string>__WORKERS__/runs/launchd.log</string>
+</dict>
+</plist>

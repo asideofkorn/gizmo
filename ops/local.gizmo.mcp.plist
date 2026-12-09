@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>local.gizmo.mcp</string>
+  <!-- The shared local Gizmo server (DR-026): apps connect through runtime/bin/gizmo-relay.py.
+       Operator profile at the apply level: apps save, and apply previews the user confirmed (for example adding
+       a recipe to the catalog). Operator review tools (domain approval, user corrections, repairs) need --execute,
+       which only the coordinator and the operator command line use.
+       Deploy: switch releases/current, then `launchctl kickstart -k gui/$UID/local.gizmo.mcp`. -->
+  <key>ProgramArguments</key>
+  <array>
+    <string>__RUNTIME__/releases/current/venv/bin/gizmo-core</string>
+    <string>--workspace</string>
+    <string>__RUNTIME__/profiles/operator</string>
+    <string>--write</string>
+    <string>--apply</string>
+    <string>serve-socket</string>
+    <string>--socket</string>
+    <string>__HOME__/.gizmo/local-postgres/run/core-write.sock</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>GIZMO_POSTGRES_DSN</key>
+    <string>host=/private/tmp/gizmo-pg-socket port=55439 dbname=gizmo_candidate user=gizmo_runtime</string>
+    <key>LC_ALL</key>
+    <string>en_US.UTF-8</string>
+    <key>LANG</key>
+    <string>en_US.UTF-8</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>2</integer>
+  <key>StandardOutPath</key>
+  <string>__RUNTIME__/mcp.log</string>
+  <key>StandardErrorPath</key>
+  <string>__RUNTIME__/mcp.log</string>
+</dict>
+</plist>

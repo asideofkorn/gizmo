@@ -1,0 +1,58 @@
+# Knowledge evolution
+
+## Capture and knowledge quality
+
+The design combines best-effort updates from ordinary conversations, explicit capture/review assignments, and independent discovery by authorized source workers. A client may omit a useful update; source workers can recover only what is available in their authorized sources. Information confined to an inaccessible conversation remains a coverage gap.
+
+Keep original authorship, contributor identity, capture method, source support and authority distinct. An agent's summary is derived knowledge even when it cites an original. Explicit user corrections remain protected; unavailable evidence stays unresolved. Accepting provisional knowledge does not make it verified. Claim versions preserve correction history; more complete verification remains roadmap work. No global trust score is assigned to a model or client.
+
+## Evolution: claims, contracts and reviewed promotion
+
+The implemented candidate connects grounded claims, automatic nomination of useful domain changes, durable extraction/reconciliation/drafting jobs, discoverable versioned contracts, and reviewed promotion with migration and rollback.
+
+For example, evidence of concurrent and historical employment may reveal that one employer field is insufficient. A worker proposes dated employment relationships; held-out questions and preservation checks evaluate the proposal; a reviewer approves it; a fresh agent discovers and uses the new contract. Merely adding facts or merging entity handles does not demonstrate this cycle.
+
+Qualification requires the People example and a small second domain using the same machinery, without domain-specific Core changes. It also covers interruption, duplicate work, conflicting evidence, stale proposals and reversible promotion. The earlier runtime remains preserved as a baseline. The [recorded qualification](../evals/ontology-evolution/ACCEPTANCE.md) passed 20/20 drafting cycles, 10/10 corrected extraction cycles and 40/40 fresh-reader sessions across Codex and Claude. Initial extraction failures are retained alongside the fix. Both reader arms answered correctly: structured coverage improved, final-answer accuracy did not, and some token costs increased. The fictional fixtures and qualification tools are included here for reproducible follow-up.
+
+Evolution uses a separate Git ref in the personal workspace. Existing observations and the SQLite reference profile retain their own stores. Use `discover_evolution` for its revision and registered contracts, `capture_claim` for source-bound provisional facts, and `query_domain` for projected claims. Exact source IDs, revisions and bounded locators are required. Explicit corrections need a reviewer connection (`--write --execute`); autonomous workers cannot promote contracts.
+
+Connect a scoped worker through MCP (this starts tools, not model inference):
+
+```sh
+gizmo-core --workspace /path/to/workspace --evolution-worker-id proposer serve
+```
+
+Use the [worker setup guide](../REPAIR.md#local-setup) to connect a proposer, a separate repair reviewer, and the operator to the same workspace. Workers fetch `get_evolution_worker_skill`. The [worker upgrade runbook](../REPAIR.md#updating-existing-worker-sessions) includes a copyable instruction refresh for each chat. Read the [changelog](../CHANGELOG.md) for every crossed version before upgrading, even when installing only the target build.
+
+For existing Codex desktop chats, the [optional direct-dispatch pilot](../REPAIR.md#optional-direct-dispatch-for-codex-desktop-chats) shows how to hand work from one chat to the next and verify the Gizmo receipt before advancing.
+
+Choose and record exact models, effort and budgets before a native trial. The legacy `evolve --client` path still uses a default model and is not a qualified execution path for the new strict manifest requirement. Source withdrawal blocks dependent work; deterministic validation is not semantic verification.
+
+
+Full contributor reputation, broad connectors, permanent scheduling, new database infrastructure and generated executable capabilities are outside this milestone. A later benchmark should compare direct retrieval, a strong Markdown/wiki baseline, selected memory systems and Gizmo on useful answers, evidence fidelity and total cost. It has not been executed.
+
+## Bounded reads
+
+`get_context` and `query_domain` return at most 20 ordinary candidates by default;
+use `limit` (up to 100) and `offset` with the returned omission/pagination metadata.
+Ranking is lexical, and candidates do not prove answer sufficiency. Domain
+registration, retrieval status, evidence availability and `answer_sufficiency`
+are separate. All relevant source/conflict checks run before ranking. Request
+`query_domain(..., include_contract=True)` for full contract inspection, or
+`discover_evolution(..., include_details=True)` for detailed discovery.
+
+Saved inputs include expansion metadata. Use
+`get_input_passage(source_id, revision, start_line, end_line)` for an exact,
+revision-checked passage (up to 200 lines and 20,000 characters). Results retain
+source coverage and attribution; changed or withdrawn evidence is rejected.
+Full exact-input retrieval remains available. Binary originals use the existing
+media operation. A saved recipe without an exact canonical record is labeled
+`saved_input_fallback` / `not_established`; unrelated canonical candidates do not
+establish that recipe. Historical content does not establish current availability.
+
+Each read caches checks only within that request and rejects concurrent Git-ref
+changes before returning. MCP operational metrics are content-minimized and local,
+with bounded asynchronous storage and an opt-out. See the
+[synthetic replay methodology](../evals/mcp-retrieval/README.md) for timing boundaries,
+retention, sample counts, manual regression checks and remaining limitations.
+

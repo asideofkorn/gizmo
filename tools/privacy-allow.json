@@ -1,0 +1,10 @@
+{
+  "binaries": {
+    "evals/mcp-retrieval/fixtures/synthetic.bundle": "fac31379269b9908a80fdb367873f86b7cd278f045cc2a339136243d95f34fb2"
+  },
+  "rules": {
+    "tests/development/test_call_log.py": [
+      "secret"
+    ]
+  }
+}

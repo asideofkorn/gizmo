@@ -11,8 +11,12 @@ requires-python = ">=3.12"
 classifiers = ["Private :: Do Not Upload"]
 dependencies = ["mcp==1.29.0", "Pillow>=13,<14"]
 
+[project.optional-dependencies]
+postgres = ["psycopg[binary]>=3.2,<4"]
+
 [project.scripts]
 gizmo-core = "gizmo_core:gateway"
+gizmo-core-postgres = "gizmo_core:postgres"
 gizmo-core-guidance = "gizmo_core:guidance"
 gizmo-core-seed = "gizmo_core:seed"
 gizmo-core-work = "gizmo_core:work"
@@ -22,4 +26,4 @@ gizmo-context = "gizmo_core:context"
 where = ["src"]
 
 [tool.setuptools.package-data]
-"gizmo_core.runtime" = ["BUILD.json", "VERSION", "skills/gizmo-worker/SKILL.md"]
+"gizmo_core.runtime" = ["BUILD.json", "VERSION", "postgres_schema.sql", "skills/gizmo-worker/SKILL.md"]

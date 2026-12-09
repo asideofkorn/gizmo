@@ -8,17 +8,19 @@ from pathlib import Path
 import subprocess
 import sys
 import time
+from typing import Any
 
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
 
 import calllog
+import provenance
 import request_metrics
 import read_session
 import reconcile
 import evolution
 from core import Core, READS
-from core_version import DESCRIPTION, VERSION
+from core_version import BUILD, DESCRIPTION, VERSION
 from store import _REF
 from tool_annotations import mutation_annotations, read_annotations
 from work import Coordinator
@@ -36,7 +38,7 @@ IMAGE_TOOLS = {"capture_image", "get_image_original"}
 
 
 DESCRIPTIONS = {
-    "get_input_passage": "Read a bounded exact source line range using its source ID and revision. Preserves coverage and authorship; refuses changed or withdrawn evidence.",
+    "get_input_passage": "Read a bounded exact source line range using its source ID and revision. Preserves coverage and authorship; refuses withdrawn evidence. PostgreSQL historical=true reads retained prior evidence explicitly, without asserting current validity.",
     "discover": (
         "Request guidance for a task or list available capabilities. Example: "
         'discover(task="save this recipe exactly as I sent it", domain="recipes"). '
@@ -53,13 +55,19 @@ DESCRIPTIONS = {
         "a snapshot observation. If retrying an authorized call, reuse the original operation ID and arguments."
     ),
     "find_input_captures": (
-        "Look up prior captures by exact source URL. Use requested_capture to check whether stored "
-        "coverage meets the intended outcome before repeating or enriching a capture."
+        "Look up prior captures by exact source URL, by content_sha256 (SHA-256 of the bytes) or by source_ref. "
+        "Before importing files, pass their absolute paths as paths: the local relay sends only each file's "
+        "SHA-256, and each fingerprint lists the inputs that already hold those bytes, so skip those. Use "
+        "requested_capture to check whether stored coverage meets the intended outcome."
     ),
     "capture_image": (
-        "Retain authorized PNG or JPEG original bytes up to 524,288 bytes. Supply one configured local "
-        "path or inline standard base64, declared MIME and an operation ID. Keep interpretations "
-        "separate and cite the original source ID. Verify capture with get_capture_receipt."
+        "Retain authorized PNG, JPEG or HEIC/HEIF original bytes up to 20 MiB. Send the original file as "
+        "uploaded: don't resize, compress or convert it first. Prefer path (an absolute local path, such "
+        "as a chat upload): the local relay reads the file and sends its bytes, so they never pass through you. "
+        "Otherwise supply inline standard base64. Give the declared MIME and an operation ID. Keep interpretations "
+        "separate and cite the original source ID. Verify capture with get_capture_receipt. filename is the "
+        "name to show; when the file's own name is generic (IMG_1234.jpg), give a clearer one. Pass source_ref "
+        "for a stable source ID when there is one. An earlier save of the same bytes is reported in same_content_as."
     ),
     "get_image_original": (
         "Retrieve and hash-verify the original base64 bytes for an active image source ID in this workspace."
@@ -86,6 +94,7 @@ DESCRIPTIONS = {
         "Mark health, therapy and similar personal material sensitivity=sensitive. Tags must not "
         "contain local file paths. Use reference coverage for a URL alone. Use media_note when storing "
         "a transcription of media rather than its original. Link enriched text using version_of_source_id. "
+        "Pass conversation (a link or ID for this chat) when you know it; Core records the save time and app itself. "
         "Return the source ID and actual capture_kind. Classify or route the saved input separately, for example a recipe with "
         "propose_operation(action=\"create_recipe\")."
     ),
@@ -131,13 +140,23 @@ DESCRIPTIONS = {
         "unsure, create it anyway: Core records likely matches in possible_same_as for later reconciliation. "
         "Use distinct_from only when you know it's a different one."
     ),
+    "correct_entity": (
+        "Fix a place, person or other entity handle the user says is wrong, instead of creating a second one: "
+        "a new label or kind, add_aliases/remove_aliases, add_keys/remove_keys, or status=\"retired\" for a "
+        "handle that should not exist (\"active\" restores it). The ID keeps working and the reason is kept. "
+        "Correct the linked records it lists with correct_record. To join two handles for one thing, use "
+        "confirm_identity."
+    ),
     "capture_file": (
         "Save a whole file the user gives you, such as a contacts export (.vcf), a spreadsheet (.csv), a "
         "calendar (.ics) or notes, in one call. Don't paste a large file or split it into many calls: on this "
         "computer pass its absolute path as path, otherwise send its text as content. Core keeps it verbatim "
-        "(only the file name, never the path) and decides what to do: each contact card becomes an entity "
-        "handle with its emails and phones, and likely duplicates are flagged in possible_same_as, never "
-        "merged. Tell the user what was saved."
+        "and decides what to do: each contact card becomes an entity handle with its emails and phones, and "
+        "likely duplicates are flagged in possible_same_as, never merged. filename is the name to show: give a "
+        "clear one when the file's own name is generic (transcript.md); Core keeps the file's own name and "
+        "folder separately, never the path. Pass source_ref when the source has a stable ID (opencarry:33FA8C, "
+        "drive:<file ID>). An earlier save of the same bytes or source is reported in same_content_as / "
+        "same_source_ref_as. Tell the user what was saved."
     ),
     "record_decision": (
         "Preserve a decision separately from observations and feedback. Record who proposed it "
@@ -147,7 +166,9 @@ DESCRIPTIONS = {
     "record_feedback": "Attach feedback or a correction to the specified subject and sources.",
     "propose_operation": (
         "Validate and preview a registered operation (see discover's registered_operations): inventory move or "
-        "correct, or recipes create_recipe, which turns a captured recipe input into a canonical recipe. "
+        "correct; recipes create_recipe (a captured recipe becomes a catalog recipe), revise_recipe (a new "
+        "revision of a catalog recipe; earlier ones are kept), record_feedback (someone's rating or comment on a "
+        "recipe) or archive_recipe. "
         "Show the preview to the user; execute only after they confirm."
     ),
     "execute_operation": "Execute an authorized and explicitly confirmed proposal.",
@@ -171,7 +192,31 @@ def _client(server, fallback):
         return fallback, None
 
 
+def _connection(server, fallback):
+    """Client label plus the relay's app/session hints from the initialize request's _meta."""
+    name, version = _client(server, fallback)
+    try:
+        meta = server.get_context().session.client_params.meta
+        extra = dict(getattr(meta, "model_extra", None) or {})
+    except Exception:
+        extra = {}
+    return provenance.connection(name, version, extra)
+
+
+def _call_files(server):
+    """File facts the relay attached to this tools/call (its _meta), if any."""
+    try:
+        meta = server.get_context().request_context.meta
+        extra = dict(getattr(meta, "model_extra", None) or {})
+    except Exception:
+        return None
+    return provenance.files(extra)
+
+
 def _tip(root):
+    from backend import is_postgres, open_store
+    if is_postgres(root):
+        return open_store(root, role="reader").read()[0]
     out = subprocess.run(["git", "-C", str(root), "rev-parse", "--verify", "--quiet", _REF],
                          capture_output=True, text=True, check=False)
     return out.stdout.strip() or None
@@ -193,11 +238,18 @@ def _instrument(function, name, log=None, server=None, root=None, client_label="
             except Exception:
                 write = False
         try:
-            with request_metrics.span("handler"), read_session.scope(name in set(READS) | set(evolution.READ_TOOLS) | set(EVOLUTION_WORK_READS) | set(WORK_READS)):
-                result = function(*args, **kwargs)
+            token = provenance.CLIENT.set(_connection(server, client_label))
+            files_token = provenance.FILES.set(_call_files(server) if server is not None else None)
+            try:
+                with request_metrics.span("handler"), read_session.scope(name in {"get_backend_identity"} | set(READS) | set(evolution.READ_TOOLS) | set(EVOLUTION_WORK_READS) | set(WORK_READS)):
+                    result = function(*args, **kwargs)
+            finally:
+                provenance.FILES.reset(files_token)
+                provenance.CLIENT.reset(token)
         except Exception as exc:
             if attempt is not None:
                 attempt.error = type(exc).__name__ if isinstance(exc, (ValueError, PermissionError, TimeoutError)) else "internal"
+                attempt.frames = request_metrics.frames_of(exc)
             duration = round((time.monotonic() - started) * 1000, 1)
             if attempt is None:
                 _emit({"event": "call", "tool": name, "outcome": "error", "error_category": type(exc).__name__,
@@ -243,15 +295,37 @@ def workspace_id(root):
     return hashlib.sha256(str(Path(root).resolve()).encode()).hexdigest()[:12]
 
 
-def _profile(writable, can_execute, worker_id):
-    return "worker" if worker_id else "execute" if can_execute else "write" if writable else "read"
+def _profile(writable, can_execute, worker_id, can_review=None):
+    if can_review is None:
+        can_review = can_execute
+    return ("worker" if worker_id else "execute" if can_review else "apply" if can_execute
+            else "write" if writable else "read")
+
+
+def _finish_server(server, root, version, profile):
+    from backend import identity, is_postgres
+    if not is_postgres(root):
+        return request_metrics.install(server, root, version, profile, identify=lambda: _connection(server, None))
+    def get_backend_identity() -> dict[str, Any]:
+        """Identify the selected backend, workspace, role profile and exact runtime digest; no credentials."""
+        return {**identity(root, profile), "core_build": BUILD["label"]}
+    server.add_tool(get_backend_identity, name="get_backend_identity", structured_output=True,
+                    annotations=read_annotations())
+    return request_metrics.install(server, root, version, profile, identify=lambda: _connection(server, None))
 
 
 def build_server(root, writable, can_execute, worker_id=None, client_label="cli", file_roots=None,
-                 evolution_worker_id=None, repair_reviewer=False):
-    """file_roots: folders capture_file may read by path. Only the local stdio connection passes them."""
+                 evolution_worker_id=None, repair_reviewer=False, can_review=None):
+    """file_roots: folders capture_file may read by path. Only the local stdio connection passes them.
+
+    can_execute enables execute_operation for confirmed proposals. can_review (default: can_execute)
+    adds the operator's evolution review tools; the apply profile sets it False."""
+    if can_review is None:
+        can_review = can_execute
+    if can_review and not can_execute:
+        raise ValueError("Review tools require an execution-enabled profile.")
     if repair_reviewer and not evolution_worker_id:raise ValueError('Repair review requires an evolution worker identity.')
-    log = calllog.CallLog(root, workspace=workspace_id(root), profile=_profile(writable, can_execute, worker_id or evolution_worker_id),
+    log = calllog.CallLog(root, workspace=workspace_id(root), profile=_profile(writable, can_execute, worker_id or evolution_worker_id, can_review),
                           core_version=VERSION, client_label=client_label)
     if evolution_worker_id is not None:
         if writable or can_execute or worker_id is not None:
@@ -267,7 +341,7 @@ def build_server(root, writable, can_execute, worker_id=None, client_label="cli"
                 client_label=client_label, content_free=True), name=name, structured_output=True,
                 annotations=read_annotations() if name in EVOLUTION_WORK_READS else mutation_annotations())
         server.call_log = log
-        return request_metrics.install(server, root, VERSION, _profile(writable, can_execute, worker_id or evolution_worker_id))
+        return _finish_server(server, root, VERSION, _profile(writable, can_execute, worker_id or evolution_worker_id))
     if worker_id is not None:
         if writable or can_execute:
             raise ValueError("Use a separate connection for general Core writes.")
@@ -280,11 +354,15 @@ def build_server(root, writable, can_execute, worker_id=None, client_label="cli"
                             name=name, structured_output=True,
                             annotations=read_annotations() if name in WORK_READS else mutation_annotations())
         server.call_log = log
-        return request_metrics.install(server, root, VERSION, _profile(writable, can_execute, worker_id or evolution_worker_id))
-    core = Core(root, writable=writable, can_execute=can_execute, file_roots=file_roots)
+        return _finish_server(server, root, VERSION, _profile(writable, can_execute, worker_id or evolution_worker_id))
+    core = Core(root, writable=writable, can_execute=can_execute, file_roots=file_roots, can_review=can_review)
     server = FastMCP("gizmo-core", log_level="CRITICAL", instructions=(
         "When a task involves workspace information, start with discover(task=<user intent>, "
-        "domain=<domain if known>). Follow its steps and reference IDs. Use capture_input "
+        "domain=<domain if known>). Follow its steps and reference IDs. "
+        "Even when the conversation is not about the workspace, when the user states a lasting fact "
+        "about themselves (a place they go, a routine, a person, a preference, gear), save their exact "
+        "words with capture_input and link the place or person; never add details they did not say, "
+        "and tell them in one line what you saved. Use capture_input "
         "for verbatim source material and capture_observation for interpreted facts. "
         "For everyday planning, consult open commitments with list_tasks. "
         "Preserve the supplied coverage and provenance. Read with get_context and cite "
@@ -297,8 +375,8 @@ def build_server(root, writable, can_execute, worker_id=None, client_label="cli"
         "Cite workspace IDs, URLs or external:<id> as sources; save what the user said with "
         "capture_input before citing it. For records marked sensitive, do not volunteer unrelated "
         "sensitive details. This limits what you offer, not what the user may ask for: when the user "
-        "asks for more, read the full record and share it. Fix a mistake you saved with correct_record "
-        "or update_task instead of saving a duplicate. Saving what the user said matters more than "
+        "asks for more, read the full record and share it. Fix a mistake you saved with correct_record, "
+        "update_task or, for a place or person, correct_entity instead of saving a duplicate. Saving what the user said matters more than "
         "resolving who it's about: when the user mentions people, places, pets or other things, if you can, "
         "reuse a handle from resolve_entity or create one with capture_entity, and link facts with "
         "capture_observation(entities=..., relations=...). Plain notes without handles are fine. "
@@ -322,9 +400,9 @@ def build_server(root, writable, can_execute, worker_id=None, client_label="cli"
                               content_free=True)
         server.add_tool(handler, name=name,
                         description=description, structured_output=True, annotations=annotations)
-    ontology = evolution.Evolution(root, writable=writable, can_execute=can_execute)
+    ontology = evolution.Evolution(root, writable=writable, can_execute=can_review)
     names = (*evolution.READ_TOOLS, *(evolution.WRITE_TOOLS if writable else ()),
-             *(evolution.REVIEW_TOOLS if can_execute else ()))
+             *(evolution.REVIEW_TOOLS if can_review else ()))
     for name in names:
         annotations = (read_annotations() if name in evolution.READ_TOOLS
                        else mutation_annotations(destructive=name not in EVOLUTION_ADDITIVE))
@@ -332,7 +410,7 @@ def build_server(root, writable, can_execute, worker_id=None, client_label="cli"
             client_label=client_label, content_free=True), name=name, structured_output=True,
             annotations=annotations)
     server.call_log = log
-    return request_metrics.install(server, root, VERSION, _profile(writable, can_execute, worker_id or evolution_worker_id))
+    return _finish_server(server, root, VERSION, _profile(writable, can_execute, worker_id or evolution_worker_id, can_review))
 
 
 def main():
@@ -340,7 +418,10 @@ def main():
     parser.add_argument("--version", action="version", version=DESCRIPTION)
     parser.add_argument("--workspace", type=Path, required=True)
     parser.add_argument("--write", action="store_true", help="Permit supported record and proposal writes.")
-    parser.add_argument("--execute", action="store_true", help="Enable confirmed execution. Requires --write.")
+    parser.add_argument("--execute", action="store_true", help="Enable confirmed execution and the operator's evolution "
+                        "review tools (approve domains, user corrections, repairs). Requires --write.")
+    parser.add_argument("--apply", action="store_true", help="Apply previewed, user-confirmed operations such as "
+                        "create_recipe (execute_operation) without the review tools. Requires --write.")
     parser.add_argument("--worker-id", help="Select the work-only profile with this local operator-assigned worker identity.")
     parser.add_argument("--evolution-worker-id", help="Select the evolution-work-only profile; no promotion authority.")
     parser.add_argument("--repair-reviewer", action="store_true", help="Grant only independent repair-review application to this evolution worker; no contract promotion.")
@@ -348,8 +429,11 @@ def main():
                         help="A folder capture_file may read by path (repeatable). Defaults to the home folder.")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("serve", help="Run the MCP server over stdio.")
+    shared = commands.add_parser("serve-socket", help="Serve local clients on an owner-only Unix socket, one child per "
+                                                       "connection; clients connect through gizmo_relay.py (DR-026).")
+    shared.add_argument("--socket", type=Path, required=True, help="Socket path inside an owner-only (0700) folder.")
     call = commands.add_parser("call", help="Call the same tools with JSON arguments.")
-    call.add_argument("tool", choices=list(dict.fromkeys([*DESCRIPTIONS, *WORK_TOOLS,
+    call.add_argument("tool", choices=list(dict.fromkeys(["get_backend_identity", *DESCRIPTIONS, *WORK_TOOLS,
         *evolution.READ_TOOLS, *evolution.WRITE_TOOLS, *evolution.REVIEW_TOOLS, *evolution.WORKER_TOOLS])))
     call.add_argument("arguments", nargs="?", default="{}", type=json.loads)
     purge = commands.add_parser("purge-withdrawn", help="Operator only: erase withdrawn inputs from history.")
@@ -365,6 +449,12 @@ def main():
     evolve.add_argument("--max-jobs", type=int, default=5)
     evolve.add_argument("--timeout", type=float, default=180)
     evolve.add_argument("--budget-seconds", type=float, default=600)
+    origins = commands.add_parser("backfill-file-origins", help="Operator only: match saved files to files on disk "
+                                  "by SHA-256 and record each one's own name and folder. Dry run unless --apply.")
+    origins.add_argument("--scan", type=Path, action="append", required=True,
+                         help="A folder to scan, recursively (repeatable). Hidden folders are skipped.")
+    origins.add_argument("--apply", dest="apply_backfill", action="store_true",
+                         help="Record the unambiguous matches. Without it, only report them.")
     stats = commands.add_parser("stats", help="Report usage from the local call log.")
     stats.add_argument("--since", default="30d", help="Window such as 30d, 12h or all (default 30d).")
     stats.add_argument("--run", help="Only the calls made under this GIZMO_RUN_ID, with their sequence.")
@@ -374,13 +464,16 @@ def main():
     args = parser.parse_args()
     if args.repair_reviewer and not args.evolution_worker_id:
         parser.error("--repair-reviewer requires --evolution-worker-id")
+    if args.apply and not args.write:
+        parser.error("--apply requires --write")
     if args.execute and not args.write:
         parser.error("--execute requires --write")
+    executes = args.execute or args.apply  # --execute includes everything --apply grants
     if args.command == "call" and not isinstance(args.arguments, dict):
         parser.error("Expected a JSON object for the tool arguments.")
     try:
         if args.command == "evolve":
-            if not args.evolution_worker_id or args.write or args.execute or args.worker_id:
+            if not args.evolution_worker_id or args.write or args.execute or args.apply or args.worker_id:
                 parser.error("evolve requires --evolution-worker-id and no general write/execute profile")
             import evolution_worker
             worker = evolution.Evolution(args.workspace, writable=True, worker_id=args.evolution_worker_id, repair_reviewer=args.repair_reviewer)
@@ -397,20 +490,53 @@ def main():
             core = Core(args.workspace, writable=True)
             print(json.dumps(reconcile.run(core, args.judge, args.repeats, args.limit, args.parallel, args.dry_run)))
             return
+        if args.command == "backfill-file-origins":
+            import file_origins
+            core = Core(args.workspace, writable=args.apply_backfill)
+            revision, state = core.store.read()
+            found = file_origins.plan(state, file_origins.scan(args.scan))
+            report = {"matched": len(found["matched"]), "ambiguous": found["ambiguous"],
+                      "unmatched": found["unmatched"], "matches": found["matched"]}
+            if args.apply_backfill and found["matched"]:
+                operation = "op-backfill-" + hashlib.sha256(json.dumps(found["matched"], sort_keys=True).encode()).hexdigest()[:16]
+                report["result"] = core.backfill_file_origins(operation, found["matched"], revision)["result"]
+            print(json.dumps(report, ensure_ascii=False))
+            return
         if args.command == "purge-withdrawn":
             if not args.confirm:
                 parser.error("purge-withdrawn rewrites history; pass --confirm after reviewing the withdrawals")
-            store = Core(args.workspace).store
+            store = Core(args.workspace, writable=True).store
             _, state = store.read()
             report = store.purge_withdrawn()
             report["call_log_lines_removed"] = calllog.forget(args.workspace, calllog.withdrawn_identifiers(state))
             print(json.dumps(report))
             return
+        if args.command == "serve-socket":
+            if args.worker_id or args.evolution_worker_id or args.file_root:
+                parser.error("serve-socket serves read, write or execute profiles only, without file roots; "
+                             "workers keep their own role-isolated servers")
+            import socket_server
+            profile = _profile(args.write, executes, None, args.execute)
+            # Validate the profile and load the store code in the parent without starting threads
+            # (build_server starts a metrics thread); each forked child builds its own server.
+            Core(args.workspace, writable=args.write, can_execute=executes, can_review=args.execute)
+
+            def child():
+                server = build_server(args.workspace, args.write, executes, can_review=args.execute)
+                _emit({"event": "start", "workspace": workspace_id(args.workspace), "profile": profile,
+                       "version": DESCRIPTION, "mode": "serve-socket"})
+                server.call_log.write({"event": "start", "mode": "serve-socket"})
+                server.run(transport="stdio")
+
+            _emit({"event": "start", "workspace": workspace_id(args.workspace), "profile": profile,
+                   "version": DESCRIPTION, "mode": "serve-socket-parent"})
+            socket_server.serve(args.socket.expanduser(), child, log=_emit)
+            return
         # The local connection may read the user's own files by path; the remote adapter never can.
-        server = build_server(args.workspace, args.write, args.execute, args.worker_id,
+        server = build_server(args.workspace, args.write, executes, args.worker_id, can_review=args.execute,
                               file_roots=(args.file_root or [Path.home()]) if args.write else None,
                               evolution_worker_id=args.evolution_worker_id, repair_reviewer=args.repair_reviewer)
-        profile = ("worker" if args.worker_id or args.evolution_worker_id else "execute" if args.execute else "write" if args.write else "read")
+        profile = _profile(args.write, executes, args.worker_id or args.evolution_worker_id, args.execute)
         _emit({"event": "start", "workspace": workspace_id(args.workspace), "profile": profile,
                "version": DESCRIPTION, "mode": args.command})
         server.call_log.write({"event": "start", "mode": args.command})

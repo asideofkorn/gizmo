@@ -1,0 +1,98 @@
+"""Workspace-owned personal tasks, using synthetic inventory and input evidence."""
+import json
+import subprocess
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from core import Core
+
+
+class TaskTests(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.obs = self.root / "personal/inventory/observations.json"
+        self.obs.parent.mkdir(parents=True)
+        self.obs.write_text(json.dumps({"schema_version": 1, "records": [
+            {"id": "shop-return", "kind": "observation", "raw": "Pending separate task: return brackets to the shop.",
+             "status": "pending", "captured_at": "2026-03-04T00:00:00Z", "provenance": ["test"],
+             "candidate_item_ids": ["bracket"]},
+            {"id": "shop-stock", "kind": "observation", "raw": "Shop shelf looks full.", "status": "pending"}]}))
+        (self.root / ".gizmo-workspace").touch()
+        self.git("init", "-q")
+        self.git("add", ".")
+        self.git("-c", "user.name=Tester", "-c", "user.email=t@example.invalid", "commit", "-qm", "seed")
+        self.core = Core(self.root, writable=True)
+        self.rev = self.core.discover()["revision"]
+
+    def git(self, *args):
+        return subprocess.check_output(["git", "-C", self.root, *args])
+
+    def test_seeded_lookup_completion_and_reopen_never_rewrite_source(self):
+        question = self.core.discover(task="Do I need to return the gasket?")["guidance"]
+        self.assertNotIn("capture_task", question["suggested_tools"])
+        source_bytes = self.obs.read_bytes()
+        plan = "What should I keep in mind when planning weekend errands?"
+        self.assertEqual(self.core.get_context(plan, "tasks")["matches"][0]["source_id"], "shop-return")
+        self.assertEqual([r["source_id"] for r in self.core.list_tasks()["matches"]], ["shop-return"])
+        row, = self.core.get_context("brackets", "tasks")["matches"]
+        self.assertEqual(row["source_revision"], self.rev)
+        with self.assertRaisesRegex(ValueError, "already has a task"):
+            self.core.capture_task("duplicate", "shop-return", self.rev, "Return", self.rev)
+        self.assertIsNone(row["due_date"])
+        self.assertIsNone(row["priority"])
+        self.assertEqual(self.core.find_tasks("unrelated")["matches"], [])
+        other = self.core.record_feedback("comment", "notes", "other", "Unrelated", ["external:x"], self.rev)
+        pinned, = self.core.get_context(row["task_id"], "tasks")["matches"]
+        self.assertEqual(pinned["source_revision"], self.rev)
+        self.assertEqual(pinned["evidence"]["record"]["provenance"], ["test"])
+        done = self.core.set_task_status("finish", row["task_id"], "completed", other["revision"])
+        self.assertEqual(done, self.core.set_task_status("finish", row["task_id"], "completed", other["revision"]))
+        fresh = Core(self.root)
+        self.assertFalse(fresh.list_tasks()["matches"])
+        saved, = fresh.list_tasks("completed")["matches"]
+        self.assertEqual(saved["source_revision"], self.rev)
+        self.assertEqual([e["status"] for e in saved["history"]], ["open", "completed"])
+        self.assertEqual(self.git("show", done["revision"] + ":personal/inventory/observations.json"), source_bytes)
+        with self.assertRaises(ValueError):
+            self.core.set_task_status("again", row["task_id"], "open", self.rev)
+        with self.assertRaises(PermissionError):
+            fresh.set_task_status("again", row["task_id"], "open", done["revision"])
+        self.core.set_task_status("again", row["task_id"], "open", done["revision"])
+        self.assertEqual(len(fresh.list_tasks()["matches"]), 1)
+
+    def test_unreadable_task_source_preserves_unrelated_domain_matches(self):
+        self.obs.write_text('{"schema_version":2,"records":[]}')
+        self.git("add", ".")
+        self.git("-c", "user.name=Tester", "-c", "user.email=t@example.invalid", "commit", "-qm", "future fixture")
+        rev = self.core.discover()["revision"]
+        self.core.capture_input("remark", "Observation", "observation", "Pinecone", "full",
+                                "Tester", "2026-03-04", ["test"], rev)
+        result = self.core.get_context("Pinecone")
+        self.assertEqual(len(result["matches"]), 1)
+        self.assertIn("tasks", result["domain_errors"])
+        with self.assertRaisesRegex(ValueError, "observation format"):
+            self.core.get_context("Pinecone", domain="tasks")
+
+    def test_capture_retry_source_validation_and_ambiguity(self):
+        capture = self.core.capture_input("said", "Mention", "observation", "Return the shop bolts",
+                                          "full", "Tester", "2026-03-04", ["test"], self.rev)
+        source, rev = capture["result"]["source_id"], capture["revision"]
+        for bad_source, bad_rev in [(source, self.rev), ("nonexistent", rev)]:
+            with self.assertRaises(ValueError):
+                self.core.capture_task("no", bad_source, bad_rev, "Shop bolts", rev)
+        args = ("task", source, rev, "Shop bolts", rev)
+        result = self.core.capture_task(*args, context="Next shop visit")
+        self.assertEqual(result, self.core.capture_task(*args, context="Next shop visit"))
+        with self.assertRaises(ValueError):
+            self.core.capture_task("new-id", source, rev, "Shop bolts", result["revision"])
+        pinned, = self.core.get_context(result["result"]["task_id"], "tasks")["matches"]
+        self.assertEqual(pinned["evidence"]["content"], "Return the shop bolts")
+        matches = self.core.find_tasks("shop")
+        self.assertEqual(matches["status"], "ambiguous")
+        self.assertEqual(len(matches["matches"]), 2)
+        with self.assertRaises(ValueError):
+            self.core.set_task_status("ambiguous", "shop", "completed", result["revision"])
+        self.assertEqual(len(self.core.list_tasks()["matches"]), 2)

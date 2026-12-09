@@ -114,7 +114,12 @@ def context(engine,state,job):
 
 
 def accept(engine,state,job,result):
-    jsonschema.validate(result,job['spec']['output_schema'],format_checker=jsonschema.FormatChecker())
+    try:
+        jsonschema.validate(result,job['spec']['output_schema'],format_checker=jsonschema.FormatChecker())
+    except jsonschema.ValidationError as exc:
+        # A result that doesn't fit the job's output format is the worker's to fix, not a server fault.
+        path='/'.join(str(part) for part in exc.absolute_path) or 'result'
+        raise ValueError(f'Result does not match the job output format at {path}: {exc.message[:300]}') from None
     text(result['reason'],'repair rationale',1200)
     case=state['repairs'][job['inputs']['repair_id']]
     if case['round']!=job['inputs']['round']:raise ValueError('Superseded repair round.')
