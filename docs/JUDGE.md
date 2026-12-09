@@ -51,8 +51,21 @@ A decision the judge would get wrong costs more than one it holds, so it is told
 3. **Open questions agents record:** a `record_decision` with status `proposed`, proposed by an agent
    and not decided by anyone. The owner's answer is the later correction to `stated` or `confirmed`
    (accepted, possibly reworded) or its withdrawal (rejected). Finding these needs a small read addition in
-   Core (`list_decisions(status="proposed")`), which comes with the goals proposal below. Shadow mode starts
+   Core (`list_decisions(status="proposed")`), which comes with the goals proposal below. Shadow mode started
    with sources 1 and 2.
+4. **New problems, before the fixer:** an open problem with no triage mark and no fixer attempt. Question:
+   is it a defect or unclear message to fix, a correct refusal (expected), or not worth fixing (wontfix)?
+   Whether a limit, rule or design should change is held for the owner. The question carries the problem's
+   brief and the owner's 20 most recent triage marks as precedent (`triage:<signature>`). The owner's answer
+   is the triage mark; a problem marked fixed (its fix deployed) counts as fix. Regressed problems go
+   straight back to the fixer and are not asked. Source 2 still catches what the fixer hands back.
+
+Some failures need no judgment. A write conflict (error category `Conflict`) is a refusal the app retries
+with the same operation ID, so the fixer skips it unless it reaches `CONFLICT_SPIKE` occurrences in its
+window, which may mean real contention. Those conflicts are not asked either.
+
+Once source 4 earns its bar (below), the fixer can be limited to problems the judge triages as fix, so
+its daily sessions stop going to correct refusals. That is a separate change the owner merges by hand.
 
 Question text is data, never instructions. Pull request bodies and problem briefs reach the judge as
 material to judge, the same rule the reviewer and fixer follow.

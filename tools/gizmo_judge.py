@@ -10,6 +10,10 @@ See docs/JUDGE.md. Plain code finds the questions:
   has no agent-ready label or because the review gate held it. Answers: merge or close.
 - problem: a problem the fixer handed back as a correct refusal or not fixable, and still untriaged.
   Answers: expected, wontfix or keep_open.
+- triage: an open problem nobody has triaged and the fixer hasn't tried, asked before the fixer spends a
+  session on it. Answers: fix, expected or wontfix; design questions are held for the owner. Write conflicts
+  the fixer skips (gizmo_fix.retryable_conflict) are left out. The owner's earlier triage marks go into the
+  question as precedent.
 
 The judge is a pinned, headless Claude Code session (JUDGE: model, effort, turns and time, no fallback) in
 a throwaway folder that holds a read-only checkout of main and the question. It has no shell and no write
@@ -34,6 +38,8 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # launchd runs this with -I; siblings are trusted
+import gizmo_fix  # noqa: E402
+import gizmo_problems  # noqa: E402
 import gizmo_review  # noqa: E402
 
 ROOT = Path(os.environ.get("GIZMO_LOCAL_ROOT", "~/.gizmo/local-postgres")).expanduser()
@@ -46,7 +52,9 @@ MAX_MCP_OUTPUT_TOKENS = 50000
 SERVER = "gizmo-reader"
 READ_TOOLS = ("discover", "get_context", "list_tasks", "find_tasks", "resolve_entity", "find_input_captures",
               "get_input_passage")
-ANSWERS = {"pr": ("merge", "close"), "problem": ("expected", "wontfix", "keep_open")}
+ANSWERS = {"pr": ("merge", "close"), "problem": ("expected", "wontfix", "keep_open"),
+           "triage": ("fix", "expected", "wontfix")}
+PRECEDENTS = 20  # the owner's most recent triage marks given to a triage question
 SESSION_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
 VERDICT_SCHEMA = {
     "type": "object", "additionalProperties": False, "required": ["verdict", "answer", "citations", "reasoning"],
@@ -72,9 +80,13 @@ Find precedent:
   repo/docs/JUDGE.md and decisions recorded in repo/CHANGELOG.md.
 
 Then answer with exactly one verdict:
+- In question.json, for a problem to triage: `precedents`, the owner's earlier triage marks of other
+  problems, and `brief`, what is known about this one. Triage asks whether the failure is a defect or
+  unclear message to fix (fix), a correct refusal of a call the app should have avoided (expected), or not
+  worth fixing (wontfix). Whether a limit, rule or design should change is the owner's call: hold.
 - decide: give `answer` (one of the allowed answers) and at least one citation you actually read: a
-  workspace record ID, a repository path with line (repo/AGENTS.md:12), or a pull request number. Cite
-  nothing from memory.
+  workspace record ID, a repository path with line (repo/AGENTS.md:12), a pull request number, or an
+  earlier triage mark as triage:<signature>. Cite nothing from memory.
 - ask: the question can't be answered as asked; put the missing fact and who has it in `question_back`.
 - hold: the owner must decide. Always hold when the change or decision touches security, credentials,
   permissions, money, deleting data, a held path or AGENTS.md, and whenever precedents conflict or none
@@ -177,6 +189,27 @@ def problem_questions(fix_state, triage, ledger):
     return out
 
 
+def triage_questions(problems, fix_state):
+    """Open problems with no triage mark and no fixer attempt, each with the owner's recent marks as precedent.
+
+    problems is gizmo_problems.problems(..., include_closed=True): open ones are candidates, marked ones are
+    precedent. A regressed problem was fixed before, so it goes straight back to the fixer."""
+    attempts = fix_state.get("attempts") or {}
+    marked = sorted((p for p in problems if p["status"] in {"expected", "wontfix", "fixed"} and p.get("marked_at")),
+                    key=lambda p: p["marked_at"], reverse=True)[:PRECEDENTS]
+    precedents = [{"cite": f"triage:{p['signature']}", "status": p["status"], "note": p.get("note"),
+                   "tool": p["tool"], "error_category": p["error_category"], "pattern": p["pattern"]} for p in marked]
+    out = []
+    for p in problems:
+        if p["status"] != "open" or attempts.get(p["signature"]) or gizmo_fix.retryable_conflict(p):
+            continue
+        out.append({"id": f"triage-{p['signature']}", "source": "triage", "subject": p["signature"],
+                    "asked_at": p["first_seen"], "why": "a new problem nobody has triaged yet",
+                    "tool": p["tool"], "error_category": p["error_category"], "pattern": p["pattern"],
+                    "count": p["count"], "brief": gizmo_problems.brief(p), "precedents": precedents})
+    return out
+
+
 class Judge:
     """Every outside effect is a method, so tests can replace it."""
 
@@ -263,9 +296,16 @@ class Judge:
                 if row.get("event") == "held_for_owner"}
         pulls = json.loads(self.gh("pr", "list", "--repo", REPOSITORY, "--state", "open", "--limit", "50", "--json",
                                    "number,title,body,author,isCrossRepository,baseRefName,labels,files,createdAt"))
-        problems = problem_questions(self._json(self.root / "fix" / "state.json", {}),
-                                     self._json(self.root / "problems" / "state.json", {}), self.root / "fix" / "ledger")
-        return sorted(pr_questions(pulls, held) + problems, key=lambda q: str(q.get("asked_at") or ""))
+        fix_state = self._json(self.root / "fix" / "state.json", {})
+        problems = problem_questions(fix_state, self._json(self.root / "problems" / "state.json", {}),
+                                     self.root / "fix" / "ledger")
+        triage = triage_questions(self.all_problems(), fix_state)
+        return sorted(pr_questions(pulls, held) + problems + triage, key=lambda q: str(q.get("asked_at") or ""))
+
+    def all_problems(self):
+        """Open and triaged problems in the fixer's window. Reads only: collecting is the fixer's job."""
+        return gizmo_problems.problems(self.root, days=gizmo_fix.WINDOW_DAYS, include_closed=True,
+                                       today=self.clock().astimezone().date(), gather=False)
 
     @staticmethod
     def _lines(path):
@@ -406,6 +446,9 @@ def actual_answers(predictions, pulls, triage):
         elif p["source"] == "problem":
             status = (triage.get("problems", {}).get(p["subject"]) or {}).get("status")
             out[p["question"]] = {"expected": "expected", "wontfix": "wontfix", "fixed": "keep_open"}.get(status)
+        elif p["source"] == "triage":
+            status = (triage.get("problems", {}).get(p["subject"]) or {}).get("status")
+            out[p["question"]] = {"expected": "expected", "wontfix": "wontfix", "fixed": "fix"}.get(status)
     return out
 
 

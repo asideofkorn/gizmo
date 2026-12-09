@@ -6,7 +6,8 @@
 
 Plain code decides what to fix; no model chooses. Each run takes the most frequent open or regressed
 problem from gizmo_problems.py (problems marked expected, wontfix or fixed are never picked) that has no
-open pull request and no recent attempt, and gives its fix brief to the fixer.
+open pull request and no recent attempt, and gives its fix brief to the fixer. Write conflicts the app
+retries (RETRYABLE_CATEGORIES) are skipped until they reach CONFLICT_SPIKE in the window.
 
 The fixer is a pinned, headless Claude Code session (model, effort, turns and time fixed in FIXER, no
 fallback) in its own throwaway clone of main with its own virtual environment. Its shell runs inside
@@ -55,6 +56,11 @@ PRIVATE_TERMS = Path("~/.gizmo/private-terms.txt").expanduser()
 # happens again after the attempt.
 RETRY_AFTER = {"failed": timedelta(days=1), "rejected": timedelta(days=1), "not_fixed": timedelta(days=7),
                "correct_refusal": timedelta(days=7)}
+# A write that lost an optimistic-concurrency race is refused so the app retries it with the same operation ID;
+# that is the design working, not a defect. Such a problem is skipped until it spikes, which may mean real
+# contention worth fixing.
+RETRYABLE_CATEGORIES = {"Conflict"}
+CONFLICT_SPIKE = 20
 DENY_READ = gizmo_review.DENY_READ  # the whole home folder; see gizmo_review
 SESSION_PATH = "/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 SCRATCH = (".venv/", ".tmp/", "problem-brief.md")  # session files that must never be committed
@@ -195,6 +201,11 @@ def waiting(problem, attempts, at):
     return f"recent_{last['outcome']}" if pause and at - started < pause else None
 
 
+def retryable_conflict(problem):
+    """A concurrency refusal the app retries, below the count that would suggest real contention."""
+    return problem.get("error_category") in RETRYABLE_CATEGORIES and problem.get("count", 0) < CONFLICT_SPIKE
+
+
 def select(problems, state, pulls, at):
     """The most frequent open or regressed problem that has no open PR and no attempt still waiting."""
     skipped = []
@@ -202,7 +213,8 @@ def select(problems, state, pulls, at):
         if problem.get("status") not in {"open", "regressed"}:
             continue
         sig = problem["signature"]
-        reason = "open_pr" if has_open_pr(sig, pulls) else waiting(problem, state["attempts"].get(sig, []), at)
+        reason = ("retryable_conflict" if retryable_conflict(problem) else "open_pr" if has_open_pr(sig, pulls)
+                  else waiting(problem, state["attempts"].get(sig, []), at))
         if reason:
             skipped.append({"signature": sig, "reason": reason})
             continue
