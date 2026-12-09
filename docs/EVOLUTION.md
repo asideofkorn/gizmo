@@ -43,7 +43,8 @@ are separate. All relevant source/conflict checks run before ranking. Request
 
 Saved inputs include expansion metadata. Use
 `get_input_passage(source_id, revision, start_line, end_line)` for an exact,
-revision-checked passage (up to 200 lines and 20,000 characters). Results retain
+revision-checked passage (up to 200 lines and 20,000 characters per call; lines are
+1-based and inclusive, anywhere in the source). Results retain
 source coverage and attribution; changed or withdrawn evidence is rejected.
 Full exact-input retrieval remains available. Binary originals use the existing
 media operation. A saved recipe without an exact canonical record is labeled
