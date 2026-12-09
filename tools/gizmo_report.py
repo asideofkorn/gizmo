@@ -2,12 +2,21 @@
 """How well Gizmo and its workers ran: daily rollups of tool-call metrics and a readable report.
 
   gizmo_report.py rollup            fold per-call metrics into per-day summaries kept for 90 days
-  gizmo_report.py report [--days 7] [--json]
+  gizmo_report.py report [--days 7] [--json] [--no-github]
 
-Reads only local operational files: each profile's telemetry/metrics*.jsonl (per-call timings,
-content-free, kept 7 days by Core), the coordinator log, the worker dispatch ledger and the backup
-log. Writes only telemetry/metrics-daily.jsonl next to each profile's metrics. Nothing here goes into
-the Gizmo workspace itself, and nothing runs inside a Gizmo call.
+Reads local operational files: each profile's telemetry/metrics*.jsonl (per-call timings,
+content-free, kept 7 days by Core), the coordinator log, the worker dispatch ledger, the backup
+log, and for the Flow section the deploy and review logs and problem triage. The report command also
+reads this repository's pull requests from GitHub for lead times (--no-github skips that). Writes only
+telemetry/metrics-daily.jsonl next to each profile's metrics and the problem collector's files. Nothing
+here goes into the Gizmo workspace itself, and nothing runs inside a Gizmo call.
+
+Flow: how changes move from a pull request to the live server. Deploys per day; lead time from PR
+opened to merged to deployed (a deploy covers every PR merged up to the commit it shipped; merges that
+change no runtime file are counted apart); review pass rate and the wait from PR opened to its first
+verdict; how long PRs wait for the owner (unlabelled PRs, and PRs the gate held); the change-failure
+rate (rollbacks per deploy) and time to restore (deploy to rollback); and time from a problem's first
+occurrence to the deploy that marked it fixed. Durations are medians in hours.
 """
 import argparse
 from collections import Counter, defaultdict
@@ -15,11 +24,14 @@ from datetime import date, datetime, timedelta
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 
 ROOT = Path(os.environ.get("GIZMO_LOCAL_ROOT", "~/.gizmo/local-postgres")).expanduser()
 KEEP_DAYS = 90
 DAILY = "metrics-daily.jsonl"
+REPOSITORY = "asideofkorn/gizmo"
+LABEL = "agent-ready"
 
 
 def _lines(path):
@@ -101,7 +113,133 @@ def _merge(counter, mapping):
         counter[key] += value
 
 
-def report(root=ROOT, days=7, today=None):
+def _when(stamp):
+    try:
+        value = datetime.fromisoformat(str(stamp).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return value if value.tzinfo else value.astimezone()
+
+
+def _hours(seconds_list):
+    middle = _pct(seconds_list, 0.5)
+    return round(middle / 3600, 2) if middle is not None else None
+
+
+def github_pulls(repository=REPOSITORY):
+    """This repository's recent pull requests, or None when GitHub can't be reached."""
+    fields = "number,createdAt,mergedAt,closedAt,state,labels,mergeCommit,author"
+    try:
+        out = subprocess.run(["gh", "pr", "list", "--repo", repository, "--state", "all", "--limit", "200",
+                              "--json", fields], capture_output=True, text=True, check=True, timeout=60).stdout
+        return json.loads(out)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+
+
+def flow(root=ROOT, start=None, end=None, pulls=None, now=None):
+    """Flow metrics for local days start..end (ISO dates). pulls=None means GitHub data wasn't read."""
+    now = now or datetime.now().astimezone()
+    def in_window(stamp):
+        day = _local_day(stamp)
+        return bool(day) and start <= day <= end
+
+    deploy_log = [r for r in _lines(root / "deploy" / "deploy-log.jsonl") if _when(r.get("time"))]
+    deployed = [r for r in deploy_log if r.get("event") == "deployed"]
+    per_day = Counter(_local_day(r["time"]) for r in deployed if in_window(r["time"]))
+    window_deploys = [r for r in deployed if in_window(r["time"])]
+    rollbacks = [r for r in deploy_log if r.get("event") == "rolled_back" and in_window(r["time"])]
+    restore = []
+    for rollback in rollbacks:
+        shipped = [d for d in deployed if d.get("release") == rollback.get("release")
+                   and _when(d["time"]) <= _when(rollback["time"])]
+        if shipped:
+            restore.append((_when(rollback["time"]) - _when(shipped[-1]["time"])).total_seconds())
+
+    review_log = list(_lines(root / "review" / "review-log.jsonl"))
+    verdicts = [r for r in review_log if r.get("event") == "reviewed" and in_window(r.get("time"))]
+    first_verdict, held_prs = {}, set()
+    for row in review_log:
+        if row.get("event") == "reviewed" and row.get("pr") is not None:
+            first_verdict.setdefault(row["pr"], _when(row.get("time")))
+        if row.get("event") == "held_for_owner":
+            held_prs.add(row.get("pr"))
+
+    out = {
+        "deploys": {"total": len(window_deploys), "per_day": round(len(window_deploys) / max(1, (date.fromisoformat(end) - date.fromisoformat(start)).days + 1), 2),
+                    "by_day": dict(sorted(per_day.items()))},
+        "change_failure": {"rollbacks": len(rollbacks),
+                           "rate": round(len(rollbacks) / len(window_deploys), 3) if window_deploys else None,
+                           "time_to_restore_hours": _hours(restore)},
+        "review": {"verdicts": len(verdicts), "passed": sum(1 for r in verdicts if r.get("verdict") == "pass"),
+                   "pass_rate": round(sum(1 for r in verdicts if r.get("verdict") == "pass") / len(verdicts), 3) if verdicts else None,
+                   "no_verdict": sum(1 for r in review_log if r.get("event") == "review_failed" and in_window(r.get("time"))),
+                   "wait_hours": None},
+        "lead_time": None, "owner_wait": None,
+        "problem_to_fix": _problem_to_fix(root, start, end),
+    }
+    if pulls is None:
+        out["github"] = "not read"
+        return out
+    out["github"] = "read"
+    merged = sorted((p for p in pulls if p.get("mergedAt")), key=lambda p: p["mergedAt"])
+    by_sha = {(p.get("mergeCommit") or {}).get("oid", "")[:7]: p for p in merged if p.get("mergeCommit")}
+    shipped_at, no_runtime = {}, set()
+    covered = 0
+    for row in deploy_log:
+        if row.get("event") not in {"deployed", "skipped_no_runtime_change"}:
+            continue
+        sha = (row.get("release") or "").removeprefix("gizmo-") if row["event"] == "deployed" else str(row.get("commit") or "")[:7]
+        pr = by_sha.get(sha[:7])
+        limit = _when(pr["mergedAt"]) if pr else _when(row["time"])
+        while covered < len(merged) and _when(merged[covered]["mergedAt"]) <= limit:
+            number = merged[covered]["number"]
+            if row["event"] == "deployed":
+                shipped_at[number] = _when(row["time"])
+            else:
+                no_runtime.add(number)
+            covered += 1
+    opened_to_merged, merged_to_deployed, opened_to_deployed = [], [], []
+    for p in merged:
+        if not in_window(p["mergedAt"]):
+            continue
+        opened, merged_at = _when(p["createdAt"]), _when(p["mergedAt"])
+        opened_to_merged.append((merged_at - opened).total_seconds())
+        if p["number"] in shipped_at:
+            merged_to_deployed.append((shipped_at[p["number"]] - merged_at).total_seconds())
+            opened_to_deployed.append((shipped_at[p["number"]] - opened).total_seconds())
+    out["lead_time"] = {"merged_prs": len(opened_to_merged), "opened_to_merged_hours": _hours(opened_to_merged),
+                        "merged_to_deployed_hours": _hours(merged_to_deployed),
+                        "opened_to_deployed_hours": _hours(opened_to_deployed),
+                        "deployed_prs": len(merged_to_deployed),
+                        "no_runtime_change_prs": sum(1 for p in merged if in_window(p["mergedAt"]) and p["number"] in no_runtime),
+                        "not_yet_deployed_prs": sum(1 for p in merged if in_window(p["mergedAt"])
+                                                    and p["number"] not in shipped_at and p["number"] not in no_runtime)}
+    waits = [(first_verdict[p["number"]] - _when(p["createdAt"])).total_seconds() for p in pulls
+             if p["number"] in first_verdict and in_window(p["createdAt"]) and first_verdict[p["number"]]]
+    out["review"]["wait_hours"] = _hours(waits)
+    owner = [p for p in pulls if p["number"] in held_prs or not any(l.get("name") == LABEL for l in p.get("labels") or [])]
+    done = [(_when(p["mergedAt"]) - _when(p["createdAt"])).total_seconds() for p in owner
+            if p.get("mergedAt") and in_window(p["mergedAt"])]
+    waiting = [(now - _when(p["createdAt"])).total_seconds() for p in owner if p.get("state") == "OPEN"]
+    out["owner_wait"] = {"merged_prs": len(done), "opened_to_merged_hours": _hours(done),
+                         "open_prs_waiting": len(waiting), "oldest_open_hours": round(max(waiting) / 3600, 2) if waiting else None}
+    return out
+
+
+def _problem_to_fix(root, start, end):
+    """Problems a deploy marked fixed in the window: first occurrence to that deploy."""
+    import gizmo_problems
+    spans = []
+    for p in gizmo_problems.problems(root, days=0, include_closed=True, gather=False):
+        marked, first = _when(p.get("marked_at")), _when(p.get("first_seen"))
+        if (p["status"] in {"fixed", "regressed"} and marked and first and str(p.get("note") or "").startswith("deployed")
+                and start <= marked.astimezone().date().isoformat() <= end):
+            spans.append((marked - first).total_seconds())
+    return {"fixed": len(spans), "first_seen_to_fix_deployed_hours": _hours(spans)}
+
+
+def report(root=ROOT, days=7, today=None, pulls=None):
     today = today or date.today()
     start = (today - timedelta(days=days - 1)).isoformat()
     rollup(root, today)
@@ -165,6 +303,7 @@ def report(root=ROOT, days=7, today=None):
         "backups": {"runs": len(backups), "failed": sum(1 for b in backups if b.get("status") != "ok"),
                     "last": backups[-1].get("backup") if backups else None},
         "problems": gizmo_problems.summary(root, days, today),
+        "flow": flow(root, start, today.isoformat(), pulls),
     }
 
 
@@ -189,7 +328,28 @@ def as_text(data):
     lines += [f"- {t['signature']} {t['tool']} {t['error_category']} ×{t['count']}: {t['pattern'][:100]}" for t in pr["top"]]
     if pr["top"]:
         lines.append("Details and a fix brief: `gizmo_problems.py brief <signature>`.")
+    lines += flow_text(data["flow"])
     return "\n".join(lines) + "\n"
+
+
+def flow_text(f):
+    d, c, r, fix = f["deploys"], f["change_failure"], f["review"], f["problem_to_fix"]
+    lines = ["", "## Flow", f"Deploys: {d['total']} ({d['per_day']} a day). Rollbacks: {c['rollbacks']} "
+             f"(change-failure rate {c['rate']}); time to restore {c['time_to_restore_hours']} h.",
+             f"Reviews: {r['verdicts']} verdicts, {r['passed']} passed (pass rate {r['pass_rate']}), {r['no_verdict']} "
+             f"without a verdict; PR opened to first verdict {r['wait_hours']} h.",
+             f"Problems fixed by a deploy: {fix['fixed']}; first seen to fix deployed {fix['first_seen_to_fix_deployed_hours']} h."]
+    if f["github"] != "read":
+        lines.append("Lead time and owner wait need GitHub, which wasn't read.")
+        return lines
+    lead, owner = f["lead_time"], f["owner_wait"]
+    lines += [f"Lead time for {lead['merged_prs']} merged PRs: opened to merged {lead['opened_to_merged_hours']} h, merged to "
+              f"deployed {lead['merged_to_deployed_hours']} h, opened to deployed {lead['opened_to_deployed_hours']} h "
+              f"({lead['deployed_prs']} deployed, {lead['no_runtime_change_prs']} with no runtime change, "
+              f"{lead['not_yet_deployed_prs']} not yet deployed).",
+              f"Waiting for the owner: {owner['merged_prs']} merged PRs, opened to merged {owner['opened_to_merged_hours']} h; "
+              f"{owner['open_prs_waiting']} open now, oldest {owner['oldest_open_hours']} h."]
+    return lines
 
 
 def main():
@@ -199,11 +359,12 @@ def main():
     shown = sub.add_parser("report")
     shown.add_argument("--days", type=int, default=7)
     shown.add_argument("--json", action="store_true")
+    shown.add_argument("--no-github", action="store_true", help="skip reading pull requests for lead times")
     args = parser.parse_args()
     if args.command == "rollup":
         print(json.dumps({"daily_rows": rollup()}))
         return
-    data = report(days=max(1, args.days))
+    data = report(days=max(1, args.days), pulls=None if args.no_github else github_pulls())
     sys.stdout.write(json.dumps(data, indent=2) + "\n" if args.json else as_text(data))
 
 

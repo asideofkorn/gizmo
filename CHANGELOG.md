@@ -14,6 +14,15 @@ storage compatibility and rollback so the notes remain useful across jumps.
 
 ## Unreleased
 
+- **Flow metrics in the report.** `gizmo_report.py report` (and `--json`) has a Flow section. Durations are medians in hours.
+  - Deploys per day.
+  - Lead time from PR opened to merged to deployed. A deploy covers every PR merged up to the commit it shipped. Merges with no runtime change, and merges not yet deployed, are counted apart.
+  - The review pass rate, reviews without a verdict, and the wait from PR opened to its first verdict.
+  - How long PRs wait for the owner: unlabelled PRs and PRs the gate held, merged and still open.
+  - The change-failure rate (rollbacks per deploy) and time to restore (deploy to rollback).
+  - The time from a problem's first occurrence to the deploy that marked it fixed.
+
+  Pull requests come from GitHub through `gh`. `--no-github`, or GitHub being unreachable, leaves out lead time and owner wait and keeps the rest.
 - **Problems from outside tool calls.** Before, only failed MCP tool calls became problems. `gizmo_problems.py` now also collects:
   - shared-server tracebacks and starts that never reached listening, from `runtime/mcp.log`
   - failed, rolled-back and held deploys, but not a schema-change hold, which waits by design
