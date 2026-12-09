@@ -55,10 +55,11 @@ PRIVATE_TERMS = Path("~/.gizmo/private-terms.txt").expanduser()
 # happens again after the attempt.
 RETRY_AFTER = {"failed": timedelta(days=1), "rejected": timedelta(days=1), "not_fixed": timedelta(days=7),
                "correct_refusal": timedelta(days=7)}
-# The sandbox lets the shell read the whole disk by default; the fixer has no business in these.
-DENY_READ = ("~/.gizmo", "~/.claude", "~/.claude.json", "~/.ssh", "~/.config", "~/.aws", "~/.netrc", "~/.gitconfig",
-             "~/Library/Keychains", "~/Library/Application Support", "~/Library/Mail", "~/Library/Messages",
-             "~/Documents", "~/Desktop", "~/Downloads")
+# The sandbox lets the shell read the whole disk by default. The session needs nothing in the home folder: its clone,
+# virtual environment and temporary files live in the system temporary folder. Deny the whole of it, not a list:
+# naming privacy-protected folders such as ~/Documents makes the sandbox wait forever on a permission prompt
+# nobody sees when launchd starts the session.
+DENY_READ = ("~",)
 SESSION_PATH = "/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 SCRATCH = (".venv/", ".tmp/", "problem-brief.md")  # session files that must never be committed
 MODEL_ID = re.compile(r"\bclaude-(?:opus|sonnet|haiku|fable|instant)[-\w.]*", re.I)
@@ -332,8 +333,12 @@ class Fixer:
 
     # ---- the fixer session ---------------------------------------------------------------------------------
     def workdir(self, run_id):
-        """A private (0700) folder outside the local root, so the sandbox can deny the session all of ~/.gizmo."""
-        return Path(tempfile.mkdtemp(prefix=f"gizmo-{run_id}-")) / "checkout"
+        """A private (0700) folder in the system temporary folder, outside the home folder the sandbox denies."""
+        folder = Path(tempfile.mkdtemp(prefix=f"gizmo-{run_id}-"))
+        if folder.resolve().is_relative_to(Path.home().resolve()):
+            os.rmdir(folder)
+            raise RuntimeError("the session folder must be outside the home folder, which the sandbox denies")
+        return folder / "checkout"
 
     def prepare(self, problem, workdir, branch):
         """A standalone clone of main for the session, with its own venv; nothing in it is trusted afterwards."""

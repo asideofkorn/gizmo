@@ -305,6 +305,18 @@ class SessionEnvironment(unittest.TestCase):
         self.assertEqual(env["TMPDIR"], "/tmp/w/checkout/.tmp")
         self.assertEqual(env["GIT_AUTHOR_EMAIL"], "owner@example.invalid")
 
+    def test_session_folder_is_refused_inside_the_denied_home_folder(self):
+        with TemporaryDirectory() as home:
+            with mock.patch.object(Path, "home", return_value=Path(home)), \
+                    mock.patch.dict(os.environ, {"TMPDIR": home}), mock.patch("tempfile.tempdir", None):
+                with self.assertRaisesRegex(RuntimeError, "outside the home folder"):
+                    gf.Fixer.workdir(None, "fx-20261209-180000-aaaa1111")
+                self.assertEqual(list(Path(home).iterdir()), [])
+            with TemporaryDirectory() as other, mock.patch.object(Path, "home", return_value=Path(other)):
+                workdir = gf.Fixer.workdir(None, "fx-1")
+                self.assertEqual(workdir.name, "checkout")
+                os.rmdir(workdir.parent)
+
     def test_command_pins_model_effort_and_tools_with_a_closed_sandbox(self):
         command = gf.Fixer(root=Path("/nonexistent")).command(problem())
         value = lambda flag: command[command.index(flag) + 1]
@@ -321,7 +333,7 @@ class SessionEnvironment(unittest.TestCase):
         self.assertTrue(sandbox["enabled"] and sandbox["failIfUnavailable"])
         self.assertFalse(sandbox["allowUnsandboxedCommands"])
         self.assertEqual(sandbox["network"]["allowedDomains"], [])
-        self.assertIn("~/.gizmo", sandbox["filesystem"]["denyRead"])
+        self.assertEqual(sandbox["filesystem"]["denyRead"], ["~"])  # the whole home folder, named once
         prompt = value("-p")
         self.assertIn("Fixes problem aaaa111111", prompt)
         for form in ("`.venv/bin/python ...`", "`git add <paths>`", "`git commit -m"):
