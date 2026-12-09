@@ -225,6 +225,25 @@ class SourceTests(unittest.TestCase):
         self.assertEqual(data["problems"]["by_source"], {"call": 1})
         self.assertEqual(oct((self.root / "problems" / f"collected-{month}.jsonl").stat().st_mode & 0o777), "0o600")
 
+    def test_failed_runs_say_how_they_failed_and_which_record_to_open(self):
+        self.append("workers/runs/coordinator-log.jsonl",
+                    {"started_at": self.when(4), "status": "failed", "run_id": "coord-a", "exit_code": None},
+                    {"started_at": self.when(3), "status": "failed", "run_id": "coord-b", "exit_code": "timeout", "num_turns": 9},
+                    {"started_at": self.when(2), "status": "failed", "run_id": "coord-c", "exit_code": 1, "num_turns": 3},
+                    {"started_at": self.when(1), "status": "failed", "run_id": "coord-d", "exit_code": 0,
+                     "model_pin_honoured": False, "note": "private detail that must not be copied"})
+        found = self.collect()
+        self.assertEqual([(r["message"], r["ref"]) for r in found], [
+            ("coordinator run failed before a session ran", "coord-a"),
+            ("coordinator run hit its time limit", "coord-b"),
+            ("coordinator run session exited with an error", "coord-c"),
+            ("coordinator run ran on a model other than its pin", "coord-d")])
+        self.assertNotIn("private detail", json.dumps(found))
+        problems = gizmo_problems.problems(self.root, days=7, gather=False)
+        self.assertEqual(len(problems), 4)  # each way of failing is its own problem
+        timed_out = next(p for p in problems if "time limit" in p["pattern"])
+        self.assertIn("(record: coord-b)", gizmo_problems.brief(timed_out))
+
     def test_old_collected_months_are_pruned(self):
         folder = self.root / "problems"
         folder.mkdir()
