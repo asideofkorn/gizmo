@@ -29,8 +29,9 @@ GIZMO_PRIVATE_TERMS=/path/outside/repo/private-terms.txt python tools/privacy_ch
 before pushing. Findings show only file, line and rule. A reviewed exception (a fixture
 binary, the scrubber's fake credentials) goes in `tools/privacy-allow.json`.
 
-## Enforcement status
+## Enforcement
 
-`main` is protected by convention, not by GitHub: branch protection on a private repository
-needs a paid plan. When the repository becomes public, protect `main` with required pull
-requests, a required **CI** check, no force pushes and no deletion.
+`main` is protected on GitHub. Every change needs a pull request, the **test** check
+must pass on a branch that is up to date with `main`, and conversations must be resolved.
+Force pushes and deletion are blocked. The rules apply to the owner too, so no person or
+agent can push straight to `main`. Workflow runs from forks wait for the owner's approval.
