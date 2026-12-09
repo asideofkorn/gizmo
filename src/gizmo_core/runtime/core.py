@@ -1003,14 +1003,21 @@ class Core:
 
     def get_input_passage(self, source_id: str, revision: str, start_line: int, end_line: int,
                           historical: bool = False) -> dict[str, Any]:
-        """Expand 1–200 exact source lines, at most 20,000 characters, with coverage and attribution.
-        Pass the source revision returned by get_context. Withdrawn sources are never served.
+        """Expand up to 200 exact source lines per call, at most 20,000 characters, with coverage and attribution.
+        start_line and end_line are 1-based and inclusive, anywhere in the source; read longer spans in
+        successive calls. Pass the source revision returned by get_context. Withdrawn sources are never served.
         PostgreSQL permits explicitly historical reads; these are not current claim evidence.
         Original media must use get_image_original; reference-only coverage remains reference-only.
         """
-        if (type(start_line) is not int or type(end_line) is not int or start_line < 1
-                or end_line < start_line or end_line - start_line >= 200):
-            raise ValueError("Use a valid range of 1–200 source lines.")
+        if type(start_line) is not int or type(end_line) is not int:
+            raise ValueError("start_line and end_line must be integers.")
+        if start_line < 1:
+            raise ValueError("Source lines are 1-based: start_line must be 1 or more.")
+        if end_line < start_line:
+            raise ValueError("end_line must be at or after start_line; both are inclusive.")
+        if end_line - start_line >= 200:
+            raise ValueError("A passage covers at most 200 lines per call (end_line - start_line + 1 <= 200). "
+                             "Any lines of the source can be read: request longer spans in successive calls.")
         workspace_revision, state = self.store.read()
         if source_id in state.get("withdrawn_inputs", {}):
             return {"source_id": source_id, "status": "withdrawn", "workspace_revision": workspace_revision}
