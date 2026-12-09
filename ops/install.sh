@@ -67,8 +67,12 @@ case "${1:-}" in
     [ -f "$RELAY_SRC" ] || { echo "The current release has no gizmo_relay.py; deploy a release that includes the relay first" >&2; exit 1; }
     mkdir -p "$RUNTIME/bin"
     chmod 700 "$RUNTIME/bin"
-    cp "$RELAY_SRC" "$RUNTIME/bin/gizmo-relay.py"
-    chmod 700 "$RUNTIME/bin/gizmo-relay.py"
+    # Running relays restart themselves into a replaced file, so install it atomically (write beside, then
+    # rename) and keep the previous copy for rollback.
+    [ -f "$RUNTIME/bin/gizmo-relay.py" ] && cp -p "$RUNTIME/bin/gizmo-relay.py" "$RUNTIME/bin/gizmo-relay.py.prev"
+    cp "$RELAY_SRC" "$RUNTIME/bin/gizmo-relay.py.new"
+    chmod 700 "$RUNTIME/bin/gizmo-relay.py.new"
+    mv -f "$RUNTIME/bin/gizmo-relay.py.new" "$RUNTIME/bin/gizmo-relay.py"
     install_agent local.gizmo.mcp
     for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
       [ -S "$HOME/.gizmo/local-postgres/run/core-write.sock" ] && { echo "Shared Gizmo server listening; relay at $RUNTIME/bin/gizmo-relay.py"; exit 0; }

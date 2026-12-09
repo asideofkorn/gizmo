@@ -6,8 +6,8 @@ inputs and model traces never enter it, not even in tests, examples or commit me
 
 ## Workflow
 
-- Branch from current `main`, open a pull request, merge only after CI passes. Never push
-  to or force-push `main`.
+- Branch from current `main`, open a pull request, merge only after CI passes. GitHub
+  enforces this on `main`, for the owner too.
 - The pull request is the record of a change: what changed, why, how it was tested, and
   what is still open. Don't add status logs or session notes to the repository.
 - Add an **Unreleased** entry to CHANGELOG.md for any change in behavior, setup, storage
