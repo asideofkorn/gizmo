@@ -3,6 +3,7 @@
 
   gizmo_deploy.py deploy [--commit SHA] [--allow-schema-change]   deploy main now (run after merging)
   gizmo_deploy.py deploy --dry-run                                 build and smoke-test only; switch nothing
+  gizmo_deploy.py deploy --force                                   deploy even if no runtime file changed
   gizmo_deploy.py check                                            backstop, every 15 minutes: deploy if main
                                                                    moved, and judge the release being watched
   gizmo_deploy.py status                                           what is live and what happened last
@@ -42,6 +43,10 @@ WATCH_MINUTES = 30
 NEW_PROBLEM_LIMIT = 3
 BASELINE_DAYS = 14
 SCHEMA_FILE = "postgres_schema.sql"
+# A merge that changes nothing here (docs, CI, ops scripts installed by hand) is not deployed.
+RUNTIME_PATHS = ("src/", "tools/", "pyproject.toml")
+KEEP_RELEASES = 10
+KEEP_BACKUPS = 10
 _FIXES = re.compile(r"(?i)\bproblems?\s+([0-9a-f]{10})\b")
 
 
@@ -126,6 +131,25 @@ class Deployer:
 
     def short(self, commit):
         return self.git("rev-parse", "--short=7", commit)
+
+    def changed_paths(self, old, new):
+        """Files changed between two commits, or None when that can't be told (then deploy)."""
+        try:
+            return [p for p in self.git("diff", "--name-only", old, new).splitlines() if p]
+        except subprocess.CalledProcessError:
+            return None
+
+    def prune(self, protect):
+        """Keep the newest KEEP_RELEASES release folders and KEEP_BACKUPS predeploy backups."""
+        releases = sorted((p for p in self.releases.iterdir()
+                           if p.is_dir() and not p.is_symlink() and p.name not in protect and p.name != "current"),
+                          key=lambda p: p.stat().st_mtime, reverse=True)
+        backups = sorted((self.root / "backups").glob("predeploy-*"), reverse=True)
+        removed = [*releases[max(0, KEEP_RELEASES - len(protect)):], *backups[KEEP_BACKUPS:]]
+        for path in removed:
+            shutil.rmtree(path)
+        return {"releases": sum(1 for p in removed if p.parent == self.releases),
+                "backups": sum(1 for p in removed if p.parent != self.releases)}
 
     def messages(self, old, new):
         if not old:
@@ -335,7 +359,7 @@ def _socket_identity(path):
         return result["structuredContent"]
 
 
-def deploy(d, commit=None, allow_schema_change=False, dry_run=False):
+def deploy(d, commit=None, allow_schema_change=False, dry_run=False, force=False):
     """Deploy one commit on main. Returns the log row of the outcome."""
     with d.locked() as held:
         if not held:
@@ -350,6 +374,13 @@ def deploy(d, commit=None, allow_schema_change=False, dry_run=False):
         previous = d.current()
         if previous == release and not dry_run:
             return d.log("up_to_date", release=release)
+        live = state.get("live") or {}
+        if not (dry_run or force) and live.get("commit_full") and live.get("release") == previous:
+            changed = d.changed_paths(live["commit_full"], commit)
+            if changed is not None and not any(p.startswith(RUNTIME_PATHS) for p in changed):
+                state["considered"] = sha
+                d.save(state)
+                return d.log("skipped_no_runtime_change", commit=sha, live=live.get("commit"), changed=len(changed))
         if dry_run:
             release = f"dryrun-{sha}"
         try:
@@ -405,7 +436,9 @@ def deploy(d, commit=None, allow_schema_change=False, dry_run=False):
         d.save(state)
         marked = d.mark_fixed(release, old_commit, commit)
         d.refresh_self(release)
-        return d.log("deployed", release=release, previous=previous, backup=backup, marked_fixed=marked)
+        pruned = d.prune({release, previous} - {None})
+        return d.log("deployed", release=release, previous=previous, backup=backup, marked_fixed=marked,
+                     pruned=pruned)
 
 
 def roll_back(d, state, release, previous, reason):
@@ -444,7 +477,7 @@ def check(d):
             d.log("stable", release=live["release"])
     main = d.fetch_main()
     sha = d.short(main)
-    if f"gizmo-{sha}" == d.current():
+    if f"gizmo-{sha}" == d.current() or state.get("considered") == sha:
         return {"event": "up_to_date"}
     if sha in state.get("rejected", []):
         return {"event": "skipped_rejected", "commit": sha}
@@ -458,6 +491,7 @@ def main(argv=None):
     sub = parser.add_subparsers(dest="command", required=True)
     run = sub.add_parser("deploy")
     run.add_argument("--commit")
+    run.add_argument("--force", action="store_true", help="Deploy even if no runtime file changed.")
     run.add_argument("--dry-run", action="store_true", help="Build and smoke-test against the live workspace; "
                      "switch nothing.")
     run.add_argument("--allow-schema-change", action="store_true",
@@ -467,8 +501,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     d = Deployer()
     if args.command == "deploy":
-        row = deploy(d, args.commit, args.allow_schema_change, args.dry_run)
-        return 0 if row["event"] in {"deployed", "up_to_date"} or (row["event"] == "dry_run"
+        row = deploy(d, args.commit, args.allow_schema_change, args.dry_run, args.force)
+        return 0 if row["event"] in {"deployed", "up_to_date", "skipped_no_runtime_change"} or (row["event"] == "dry_run"
                                                                    and not row["smoke_problems"]) else 1
     if args.command == "check":
         check(d)
