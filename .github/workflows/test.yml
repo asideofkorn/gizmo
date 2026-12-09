@@ -24,3 +24,45 @@ jobs:
       - run: python -m pip install '.[postgres]'
       - name: Full suite on fictional data
         run: python run_tests.py
+
+  postgres:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: gizmo_admin
+          POSTGRES_PASSWORD: integration_only
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U gizmo_admin -d postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      GIZMO_TEST_PG_DSN: host=127.0.0.1 port=5432 dbname=gizmo_ci user=gizmo_runtime password=integration_only
+      PGPASSWORD: integration_only
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Create the non-superuser test role and database
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y postgresql-client
+          psql -h 127.0.0.1 -U gizmo_admin -d postgres -v ON_ERROR_STOP=1 \
+            -c "CREATE ROLE gizmo_runtime LOGIN PASSWORD 'integration_only' NOSUPERUSER NOBYPASSRLS CREATEDB" \
+            -c "CREATE DATABASE gizmo_ci OWNER gizmo_runtime"
+      - name: Configure a throwaway Git identity for test workspaces
+        run: |
+          git config --global user.name "Gizmo CI"
+          git config --global user.email "ci@example.invalid"
+          git config --global init.defaultBranch main
+      - run: python -m pip install '.[postgres]'
+      - name: PostgreSQL storage and runtime tests against a real database (no skips allowed)
+        run: |
+          RUNTIME="$(python -c 'import gizmo_core; print(gizmo_core.RUNTIME)')"
+          python .github/scripts/run_required_tests.py --path "$RUNTIME" --path tests --min-tests 95 \
+            test_postgres_store test_postgres_runtime
