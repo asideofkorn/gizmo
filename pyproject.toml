@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=69"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -8,6 +8,8 @@ version = "0.9.0.dev8"
 description = "Portable context and reference-first work memory through MCP"
 readme = "README.md"
 requires-python = ">=3.12"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 classifiers = ["Private :: Do Not Upload"]
 dependencies = ["mcp==1.29.0", "Pillow>=13,<14"]
 
