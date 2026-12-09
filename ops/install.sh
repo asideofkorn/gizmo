@@ -4,6 +4,7 @@
 #   sh install.sh backup     nightly backup at 03:15
 #   sh install.sh coordinator  Claude Code coordinator hourly, skipping when idle (needs workers/coordinator.json)
 #   sh install.sh mcp        shared local Gizmo server plus the app relay in runtime/bin (DR-026)
+#   sh install.sh deploy     deploy-on-merge: the deployer in runtime/bin and its 15-minute backstop check
 # Re-running replaces the installed scripts and reloads the agent.
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -80,5 +81,15 @@ case "${1:-}" in
     echo "The shared server did not start; see $RUNTIME/mcp.log" >&2
     exit 1
     ;;
-  *) echo "Usage: install.sh postgres|backup|coordinator|mcp" >&2; exit 2 ;;
+  deploy)
+    # Like the relay, the deployer lives outside the release folders, so a bad release can't break rollback.
+    mkdir -p "$RUNTIME/bin" "$HOME/.gizmo/local-postgres/deploy"
+    chmod 700 "$RUNTIME/bin" "$HOME/.gizmo/local-postgres/deploy"
+    cp "$HERE/../tools/gizmo_deploy.py" "$RUNTIME/bin/gizmo-deploy.py.new"
+    chmod 700 "$RUNTIME/bin/gizmo-deploy.py.new"
+    mv -f "$RUNTIME/bin/gizmo-deploy.py.new" "$RUNTIME/bin/gizmo-deploy.py"
+    install_agent local.gizmo.deploy
+    echo "Deploy backstop checks every 15 minutes. Deploy now with: $RUNTIME/bin/gizmo-deploy.py deploy"
+    ;;
+  *) echo "Usage: install.sh postgres|backup|coordinator|mcp|deploy" >&2; exit 2 ;;
 esac

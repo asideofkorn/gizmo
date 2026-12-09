@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>local.gizmo.deploy</string>
+  <!-- Backstop for deploy-on-merge: every 15 minutes, judge the release being watched and deploy main if it
+       moved. Merges normally deploy right away by running the same tool. No model runs here. -->
+  <key>ProgramArguments</key>
+  <array>
+    <string>/opt/homebrew/bin/python3.12</string>
+    <string>-I</string>
+    <string>__RUNTIME__/bin/gizmo-deploy.py</string>
+    <string>check</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>LC_ALL</key>
+    <string>en_US.UTF-8</string>
+    <key>LANG</key>
+    <string>en_US.UTF-8</string>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+  <key>StartInterval</key>
+  <integer>900</integer>
+  <key>StandardOutPath</key>
+  <string>__HOME__/.gizmo/local-postgres/deploy/launchd.log</string>
+  <key>StandardErrorPath</key>
+  <string>__HOME__/.gizmo/local-postgres/deploy/launchd.log</string>
+</dict>
+</plist>
