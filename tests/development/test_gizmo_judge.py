@@ -230,6 +230,13 @@ class Session(unittest.TestCase):
         self.assertEqual(server["args"][-1], "serve")
         self.assertTrue(server["args"][1].endswith("profiles/reader"))
 
+    def test_precedent_is_scoped_to_the_core_domain(self):
+        command = gj.Judge(root=Path("/nonexistent/root")).command(Path("/tmp/jd/work"), Path("/tmp/jd/mcp.json"))
+        prompt = command[command.index("-p") + 1]
+        self.assertIn(f'domain="{gj.CORE_DOMAIN}"', prompt)
+        self.assertIn("out of scope", prompt)
+        self.assertNotIn("{core}", prompt)
+
     def test_environment_carries_no_credentials(self):
         inherited = {"HOME": "/Users/example", "GH_TOKEN": "t", "GITHUB_TOKEN": "t", "SSH_AUTH_SOCK": "/s",
                      "ANTHROPIC_API_KEY": "k", gj.DSN_ENV: "dsn", "GIZMO_LOCAL_ROOT": "/x", "CLAUDECODE": "1"}

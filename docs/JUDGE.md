@@ -4,6 +4,20 @@ The judge answers questions that today wait for the owner, using the owner's own
 precedent. It starts in shadow mode: it predicts, its predictions are compared with what the owner
 actually decided, and it acts on nothing until that comparison earns it.
 
+## Scope: Gizmo itself
+
+This judge answers questions about Gizmo, the product in this repository: pull requests, problem triage and
+Gizmo design decisions. The owner's workspace also holds decisions about the rest of their life and work (a
+job search, a household, other projects). Those are out of scope here. They belong to workspace judges that
+run outside this repository, with their own precedent, hold rules and agreement reports; the pattern
+(precedent, decide/ask/hold, shadow mode) is shared, the instances and their data are not.
+
+The boundary is the record's domain. Workspace decisions about Gizmo are recorded in domain `gizmo-core`
+(`CORE_DOMAIN` in `tools/gizmo_judge.py`). The judge reads precedent only from that domain and from this
+repository, and source 3 below takes only questions in that domain. Today the boundary is in the judge's
+instructions: its read-only connection can technically read the whole workspace. A reader profile limited
+to one domain would make it a hard boundary; that is not built.
+
 ## Pins and budget
 
 Model `claude-fable-5-2`, effort `medium`, no fallback model, no paid API fallback. At most 10 judge
@@ -16,10 +30,10 @@ The judge doesn't get a hand-written rulebook. It reads precedent from the Gizmo
 time, through a read-only MCP connection (`gizmo-core` with the `reader` profile and no `--write`; its
 allowed tools are only the read tools):
 
-- **Decisions:** `record_decision` entries with status `stated` or `confirmed` and the owner as
-  `decided_by`, including their rationale and the alternatives they rejected.
-- **Corrections:** records the owner corrected (`correct_record` keeps the earlier version and the
-  `correction_reason`), and `correct_entity` reasons. A correction shows what the owner considers wrong.
+- **Decisions:** `record_decision` entries in domain `gizmo-core` with status `stated` or `confirmed` and
+  the owner as `decided_by`, including their rationale and the alternatives they rejected.
+- **Corrections:** `gizmo-core` records the owner corrected (`correct_record` keeps the earlier version and
+  the `correction_reason`). A correction shows what the owner considers wrong.
 - **Design decisions in the repository:** AGENTS.md, SECURITY.md, the held paths in
   `tools/gizmo_review.py`, the DR-numbered decisions in CHANGELOG.md, and the owner's past merges and closes.
 
@@ -48,8 +62,9 @@ A decision the judge would get wrong costs more than one it holds, so it is told
 2. **Problems the fixer handed back:** a fixer run that reported `correct_refusal` or `not_fixed`
    (`fix/state.json`). Question: should this problem be marked expected or wontfix, or stay open? The
    owner's answer is the triage mark in `problems/state.json`.
-3. **Open questions agents record:** a `record_decision` with status `proposed`, proposed by an agent
-   and not decided by anyone. The owner's answer is the later correction to `stated` or `confirmed`
+3. **Open questions agents record:** a `record_decision` in domain `gizmo-core` with status `proposed`,
+   proposed by an agent and not decided by anyone. Proposed decisions in other domains go to the workspace
+   judge for that domain, never here. The owner's answer is the later correction to `stated` or `confirmed`
    (accepted, possibly reworded) or its withdrawal (rejected). Finding these needs a small read addition in
    Core (`list_decisions(status="proposed")`), which comes with the goals proposal below. Shadow mode started
    with sources 1 and 2.
