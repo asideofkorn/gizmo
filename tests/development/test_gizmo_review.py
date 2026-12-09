@@ -86,6 +86,15 @@ class FakeGate(gr.Gate):
         return [c[0] for c in self.calls]
 
 
+class PromptTests(unittest.TestCase):
+    def test_prompt_names_every_allowed_shell_form_and_requires_a_test_run(self):
+        for allowed in gr.ALLOWED:
+            if allowed.startswith("Bash("):
+                self.assertIn(allowed[5:].split(":")[0], gr.PROMPT)
+        self.assertIn("no pipes", gr.PROMPT)
+        self.assertIn("Run at least one test command", gr.PROMPT)
+
+
 class GateTests(unittest.TestCase):
     def setUp(self):
         temp = TemporaryDirectory()
