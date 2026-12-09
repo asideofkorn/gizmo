@@ -6,6 +6,7 @@
 #   sh install.sh mcp        shared local Gizmo server plus the app relay in runtime/bin (DR-026)
 #   sh install.sh deploy     deploy-on-merge: the deployer in runtime/bin and its 15-minute backstop check
 #   sh install.sh review     adversarial review and auto-merge of agent-ready PRs, every 15 minutes
+#   sh install.sh fixer      the fixer scheduler: open problems become agent-ready PRs, hourly
 # Re-running replaces the installed scripts and reloads the agent.
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -99,5 +100,12 @@ case "${1:-}" in
     install_agent local.gizmo.review
     echo "Review gate runs every 15 minutes. Stop it with: touch $HOME/.gizmo/local-postgres/automerge.disabled"
     ;;
-  *) echo "Usage: install.sh postgres|backup|coordinator|mcp|deploy|review" >&2; exit 2 ;;
+  fixer)
+    [ -f "$RUNTIME/releases/current/tools/gizmo_fix.py" ] || { echo "Deploy a release that includes tools/gizmo_fix.py first" >&2; exit 1; }
+    mkdir -p "$HOME/.gizmo/local-postgres/fix"
+    chmod 700 "$HOME/.gizmo/local-postgres/fix"
+    install_agent local.gizmo.fixer
+    echo "Fixer runs hourly. Stop it with: touch $HOME/.gizmo/local-postgres/automerge.disabled"
+    ;;
+  *) echo "Usage: install.sh postgres|backup|coordinator|mcp|deploy|review|fixer" >&2; exit 2 ;;
 esac
