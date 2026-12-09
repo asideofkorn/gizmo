@@ -174,26 +174,44 @@ def from_deploy_log(lines):
         if not ts:
             continue
         if event in DEPLOY_FAILURES:
-            out.append(_event("deploy", "deploy", event, row.get("reason") or event, ts))
+            out.append(_event("deploy", "deploy", event, row.get("reason") or event, ts,
+                              ref=row.get("release") or row.get("commit")))
         elif event == "held" and row.get("reason") != "schema change":  # a schema change waits by design
             out.append(_event("deploy", "deploy", "held", row.get("reason") or "held", ts))
     return out
 
 
 def from_review_log(lines):
-    return [_event("review", "review", row["event"], row["event"].replace("_", " "), _stamp(row.get("time")))
+    return [_event("review", "review", row["event"], row["event"].replace("_", " "), _stamp(row.get("time")),
+                   ref=f"PR #{row['pr']}" if row.get("pr") is not None else None)
             for row in _json_rows(lines) if row.get("event") in REVIEW_FAILURES and _stamp(row.get("time"))]
 
 
 def from_backup_log(lines):
     return [_event("backup", "backup", "backup_failed", f"nightly backup {row.get('status') or 'failed'}",
-                   _stamp(row.get("time")))
+                   _stamp(row.get("time")), ref=row.get("backup"))
             for row in _json_rows(lines) if row.get("status") != "ok" and _stamp(row.get("time"))]
 
 
+def how_it_failed(row):
+    """A plain category for a failed model run, from fields the run records; never its note or output."""
+    code = row.get("exit_code")
+    if row.get("model_pin_honoured") is False:
+        return "ran on a model other than its pin"
+    if code == "timeout":
+        return "hit its time limit"
+    if isinstance(code, str) and code.startswith("prepare_failed"):
+        return "failed while preparing, before the session started"
+    if isinstance(code, int) and code != 0:
+        return "session exited with an error"
+    if code is None and not row.get("num_turns"):
+        return "failed before a session ran"
+    return "failed after the session finished"
+
+
 def from_coordinator_log(lines):
-    return [_event("coordinator", "coordinator", "run_failed", f"coordinator run {row['status']}",
-                   _stamp(row.get("started_at") or row.get("time")))
+    return [_event("coordinator", "coordinator", "run_failed", f"coordinator run {how_it_failed(row)}",
+                   _stamp(row.get("started_at") or row.get("time")), ref=row.get("run_id"))
             for row in _json_rows(lines)
             if row.get("status") in {"failed", "error"} and _stamp(row.get("started_at") or row.get("time"))]
 
@@ -205,9 +223,11 @@ def from_dispatch(record):
         return None
     role = str(record.get("role") or "worker")
     if record.get("model_pin_honoured") is False:
-        return _event("dispatch", f"worker:{role}", "model_pin_violation", "worker ran on a model other than its pin", ts)
+        return _event("dispatch", f"worker:{role}", "model_pin_violation", "worker ran on a model other than its pin", ts,
+                      ref=record.get("dispatch_id"))
     if record.get("status") == "failed":
-        return _event("dispatch", f"worker:{role}", "dispatch_failed", f"worker dispatch failed, exit {record.get('exit_code')}", ts)
+        return _event("dispatch", f"worker:{role}", "dispatch_failed", f"worker dispatch {how_it_failed(record)}", ts,
+                      ref=record.get("dispatch_id"))
     return None
 
 
@@ -344,7 +364,8 @@ def group(all_rows, state, since=None):
         if row.get("frames"):
             entry["frames"][" > ".join(row["frames"])] += 1
         if len(entry["samples"]) < SAMPLES and row.get("message") not in [s["message"] for s in entry["samples"]]:
-            entry["samples"].append({"ts": row["ts"], "message": row.get("message"), "request_id": row.get("request_id")})
+            entry["samples"].append({"ts": row["ts"], "message": row.get("message"), "request_id": row.get("request_id"),
+                                     "ref": row.get("ref")})
     out = []
     for sig, entry in found.items():
         triage = state.get("problems", {}).get(sig, {})
@@ -421,7 +442,8 @@ def brief(problem):
              f"to {problem['last_seen'][:16]} UTC.",
              f"Core builds: {problem['builds']}. Apps: {problem['apps']}. Profiles: {problem['profiles']}.", "",
              "## Messages (scrubbed; arguments are never recorded)"]
-    lines += [f"- {s['ts'][:19]}: {s['message']}" for s in problem["samples"]]
+    lines += [f"- {s['ts'][:19]}: {s['message']}" + (f" (record: {s['ref']})" if s.get("ref") else "")
+              for s in problem["samples"]]
     if problem["frames"]:
         lines += ["", "## Where it failed (innermost last)"] + [f"- {f}" for f in problem["frames"]]
     lines += ["", "## What to do", kind,

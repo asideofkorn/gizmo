@@ -14,6 +14,7 @@ storage compatibility and rollback so the notes remain useful across jumps.
 
 ## Unreleased
 
+- **Collected problems say how a run failed and which record to open.** A failed coordinator run or worker dispatch is now a problem for each way it failed: hit its time limit, exited with an error, failed before or while starting, or ran on another model. Before, every failure was one "coordinator run failed". Collected problems also carry the ID of their record (run, dispatch, release, PR or backup), and the fix brief lists it. The fixer's first real run asked for this: it couldn't tell how a coordinator run had failed. The run's note and output are still never copied.
 - **Flow metrics in the report.** `gizmo_report.py report` (and `--json`) has a Flow section. Durations are medians in hours.
   - Deploys per day.
   - Lead time from PR opened to merged to deployed. A deploy covers every PR merged up to the commit it shipped. Merges with no runtime change, and merges not yet deployed, are counted apart.
