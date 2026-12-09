@@ -12,6 +12,10 @@ inputs and model traces never enter it, not even in tests, examples or commit me
   what is still open. Don't add status logs or session notes to the repository.
 - Add an **Unreleased** entry to CHANGELOG.md for any change in behavior, setup, storage
   or worker instructions. Update the guide that describes the behavior you changed.
+- Merging deploys. On the machine running the local service, run the installed
+  `gizmo-deploy.py deploy` right after merging, or the 15-minute backstop picks the merge up.
+  Only commits on `main` deploy. When a commit fixes a problem from `tools/gizmo_problems.py`,
+  write `Fixes problem <signature>` in its message so the deploy marks it fixed.
 - Keep working files (screenshots, scratch exports, logs) outside the repository.
 - Preserve unrelated work in a shared checkout.
 
