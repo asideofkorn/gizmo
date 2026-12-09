@@ -116,6 +116,7 @@ gizmo-core --workspace "$PROFILE" --write serve-socket --socket ~/.gizmo/run/cor
 - **Authority.** The profile flags work as they do for `serve`. `--apply` (with `--write`) lets clients apply previews the user confirmed, through `execute_operation`, without `--execute`'s evolution review tools. Worker identities and `--file-root` are refused, and the server reads no local files by path.
 - **Clients.** Apps launch `gizmo_relay.py --socket <path>`, a standard-library script. Copy it outside the release folders so deploys don't change it.
 - **Deploys.** When the server restarts, the relay reconnects and replays the app's own `initialize`. A call in flight at that moment gets a retryable error; reuse its `operation_id`.
+- **Relay updates.** When its own file is replaced (atomically, as `install.sh mcp` does), a running relay restarts itself in place once no call is waiting for an answer. Apps don't restart. A file that is incomplete, still changing, or doesn't compile is skipped. Set `GIZMO_RELAY_SELF_UPDATE=0` in the app's relay environment to turn this off.
 
 ## Qualification
 

@@ -172,6 +172,235 @@ class RelayTests(unittest.TestCase):
         self.assertEqual(proc.wait(10), 1)
 
 
+def closed(read):
+    """Wait until the relay closes this connection (it restarted itself)."""
+    try:
+        read()
+    except ValueError:
+        return True
+    return False
+
+
+class RelayFileCase(unittest.TestCase):
+    """Helpers for a relay run from a temporary copy of its file, which a test then replaces."""
+
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.dir = Path(temp.name)
+        self.sock = self.dir / "s"
+        self.script = self.dir / "relay.py"
+        self.script.write_bytes(RELAY.read_bytes())
+        self.marker = self.dir / "marker"
+
+    def start(self, **env):
+        clean = {k: v for k, v in os.environ.items() if k not in ("CLAUDE_CODE_SESSION_ID", gizmo_relay.RESUME_ENV)}
+        proc = subprocess.Popen([sys.executable, "-I", str(self.script), "--socket", str(self.sock), "--wait", "5"],
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                env={**clean, "GIZMO_RELAY_CHECK_SECONDS": "0.05", "GIZMO_RELAY_SETTLE_SECONDS": "0.1",
+                                     "RELAY_TEST_MARKER": str(self.marker), **env})
+        self.addCleanup(proc.kill)
+        return proc
+
+    def replace(self, text):
+        """Install a new relay file the way a deploy does: write beside it, then rename over it."""
+        staged = self.dir / "relay.py.new"
+        staged.write_text(text)
+        os.replace(staged, self.script)
+
+    def updated(self):
+        # The new version proves it runs by writing its process ID to the marker file at start-up.
+        source = RELAY.read_text()
+        anchor = 'CHECK_SECONDS = 1.0\n'
+        return source.replace(anchor, anchor + 'if os.environ.get("RELAY_TEST_MARKER"):\n'
+                              '    Path(os.environ["RELAY_TEST_MARKER"]).write_text(str(os.getpid()))\n', 1)
+
+    def write(self, proc, message):
+        proc.stdin.write(json.dumps(message).encode() + b"\n")
+        proc.stdin.flush()
+
+    def read(self, proc):
+        return json.loads(proc.stdout.readline())
+
+    def begin(self, proc):
+        self.write(proc, INIT)
+        self.assertEqual(self.read(proc)["id"], 1)
+        self.write(proc, INITIALIZED)
+
+    def wait_for(self, check, seconds=10):
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            if check():
+                return True
+            time.sleep(0.02)
+        return False
+
+
+
+class SelfUpdateTests(RelayFileCase):
+    """A deploy replaces the relay file; running relays restart into it at a quiet moment, app unaware."""
+
+    def test_a_replaced_file_restarts_the_relay_in_place(self):
+        def old(read, reply):
+            handshake(read, reply)
+            call = read()
+            reply(call["id"], {"server": "old"})
+            assert closed(read), "the relay closes its connection when it restarts"
+
+        def new(read, reply):
+            init = handshake(read, reply)
+            assert str(init["id"]).startswith(gizmo_relay.REINIT_PREFIX), init
+            assert init["params"] == INIT["params"], "the app's own initialize is replayed"
+            call = read()
+            reply(call["id"], {"server": "new"})
+
+        a = FakeServer(self.sock, old)
+        proc = self.start()
+        self.begin(proc)
+        self.write(proc, request(2, "tools/call"))
+        self.assertEqual(self.read(proc)["result"], {"server": "old"})
+        self.replace(self.updated())
+        a.join()
+        self.assertTrue(self.wait_for(self.marker.exists))
+        self.assertEqual(self.marker.read_text(), str(proc.pid), "same process: exec, not a new relay")
+        b = FakeServer(self.sock, new)
+        self.write(proc, request(3, "tools/call"))
+        self.assertEqual(self.read(proc), {"jsonrpc": "2.0", "id": 3, "result": {"server": "new"}})
+        b.join()
+        self.assertIsNone(proc.poll())
+
+    def test_a_call_in_flight_finishes_before_the_restart(self):
+        received, release = threading.Event(), threading.Event()
+
+        def slow(read, reply):
+            handshake(read, reply)
+            call = read()
+            received.set()
+            release.wait(10)
+            reply(call["id"], {"server": "old"})
+            assert closed(read)
+
+        a = FakeServer(self.sock, slow)
+        proc = self.start()
+        self.begin(proc)
+        self.write(proc, request(4, "tools/call"))
+        self.assertTrue(received.wait(10))
+        self.replace(self.updated())
+        time.sleep(0.5)  # many check intervals: the relay must wait for the answer
+        self.assertFalse(self.marker.exists())
+        release.set()
+        self.assertEqual(self.read(proc), {"jsonrpc": "2.0", "id": 4, "result": {"server": "old"}})
+        a.join()
+        self.assertTrue(self.wait_for(self.marker.exists))
+
+    def test_a_broken_file_is_skipped_until_fixed(self):
+        def old(read, reply):
+            handshake(read, reply)
+            call = read()
+            reply(call["id"], {"server": "old"})
+            assert closed(read)
+
+        def new(read, reply):
+            handshake(read, reply)
+            call = read()
+            reply(call["id"], {"server": "new"})
+
+        a = FakeServer(self.sock, old)
+        proc = self.start()
+        self.begin(proc)
+        self.replace("this is not python (\n")
+        time.sleep(0.4)  # many check intervals; the relay keeps running the code it has
+        self.write(proc, request(5, "tools/call"))
+        self.assertEqual(self.read(proc)["result"], {"server": "old"})
+        self.assertFalse(self.marker.exists())
+        self.replace(self.updated())
+        a.join()
+        self.assertTrue(self.wait_for(self.marker.exists))
+        b = FakeServer(self.sock, new)
+        self.write(proc, request(6, "tools/call"))
+        self.assertEqual(self.read(proc)["result"], {"server": "new"})
+        b.join()
+
+    def test_a_truncated_file_that_compiles_is_not_run(self):
+        def old(read, reply):
+            handshake(read, reply)
+            call = read()
+            reply(call["id"], {"server": "old"})
+
+        a = FakeServer(self.sock, old)
+        proc = self.start()
+        self.begin(proc)
+        source = self.updated()
+        cut = source[:source.index("class Relay:")]  # valid Python, but without the relay
+        self.replace(cut)
+        time.sleep(0.5)
+        self.write(proc, request(8, "tools/call"))
+        self.assertEqual(self.read(proc)["result"], {"server": "old"})
+        self.assertFalse(self.marker.exists())
+        a.join()
+
+    def test_self_update_can_be_turned_off(self):
+        def old(read, reply):
+            handshake(read, reply)
+            call = read()
+            reply(call["id"], {"server": "old"})
+
+        a = FakeServer(self.sock, old)
+        proc = self.start(GIZMO_RELAY_SELF_UPDATE="0")
+        self.begin(proc)
+        self.replace(self.updated())
+        time.sleep(0.4)
+        self.write(proc, request(7, "tools/call"))
+        self.assertEqual(self.read(proc)["result"], {"server": "old"})
+        self.assertFalse(self.marker.exists())
+        a.join()
+
+
+class RealServerSelfUpdateTests(RelayFileCase):
+    """An MCP client session keeps working across a relay update, against the real shared server."""
+
+    def test_a_session_keeps_working_across_a_relay_update(self):
+        from mcp import ClientSession, StdioServerParameters
+        from mcp.client.stdio import stdio_client
+
+        root = fixtures.synthetic_workspace(self.dir / "ws", "Relay update")
+        log = open(self.dir / "server.log", "ab")
+        self.addCleanup(log.close)
+        server = subprocess.Popen([sys.executable, str(HERE / "gateway.py"), "--workspace", str(root), "--write",
+                                   "--apply", "serve-socket", "--socket", str(self.sock)],
+                                  stdout=subprocess.DEVNULL, stderr=log)
+        self.addCleanup(lambda: server.poll() is None and server.kill())
+        self.assertTrue(self.wait_for(self.sock.exists, 20))
+        params = StdioServerParameters(command=sys.executable, args=["-I", str(self.script), "--socket", str(self.sock)],
+                                       env={"PATH": os.environ.get("PATH", ""), "TMPDIR": str(self.dir),
+                                            "GIZMO_RELAY_CHECK_SECONDS": "0.05", "GIZMO_RELAY_SETTLE_SECONDS": "0.1",
+                                            "RELAY_TEST_MARKER": str(self.marker)})
+        notes = self.dir / "notes.md"
+        notes.write_text("Fictional notes.\n")
+
+        async def scenario():
+            async with stdio_client(params) as (r, w), ClientSession(r, w) as session:
+                await session.initialize()
+                before = (await session.call_tool("discover", {})).structuredContent["revision"]
+                self.replace(self.updated())
+                for _ in range(200):
+                    if self.marker.exists():
+                        break
+                    await asyncio.sleep(0.05)
+                saved = await session.call_tool("capture_file", {
+                    "operation_id": "op-after-update", "expected_revision": before, "path": str(notes),
+                    "filename": "Clear name.md"})
+                return saved
+
+        saved = asyncio.run(scenario())
+        self.assertTrue(self.marker.exists(), "the relay restarted into the new file")
+        self.assertFalse(saved.isError, saved.content)
+        row = saved.structuredContent["result"]
+        self.assertEqual((row["filename"], row["original_filename"]), ("Clear name.md", "notes.md"))
+        server.send_signal(signal.SIGTERM)
+        server.wait(20)
+
+
 class ApplyProfileTests(unittest.TestCase):
     """--apply: any agent may apply confirmed proposals; review stays with the operator (--execute)."""
 
