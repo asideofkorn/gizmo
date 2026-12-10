@@ -8,6 +8,7 @@
 #   sh install.sh review     adversarial review and auto-merge of agent-ready PRs, every 15 minutes
 #   sh install.sh fixer      the fixer scheduler: open problems become agent-ready PRs, hourly
 #   sh install.sh judge      the decision judge in shadow mode: predictions only, hourly
+#   sh install.sh feature    the feature builder: owner-approved feature requests become held PRs, hourly
 # Re-running replaces the installed scripts and reloads the agent.
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -116,5 +117,16 @@ case "${1:-}" in
     install_agent local.gizmo.judge
     echo "Judge runs hourly in shadow mode. Agreement so far: $RUNTIME/releases/current/tools/gizmo_judge.py report"
     ;;
-  *) echo "Usage: install.sh postgres|backup|coordinator|mcp|deploy|review|fixer|judge" >&2; exit 2 ;;
+  feature)
+    [ -f "$RUNTIME/releases/current/tools/gizmo_feature.py" ] || { echo "Deploy a release that includes tools/gizmo_feature.py first" >&2; exit 1; }
+    mkdir -p "$HOME/.gizmo/local-postgres/feature"
+    chmod 700 "$HOME/.gizmo/local-postgres/feature"
+    # The review gate reads this label; publishing fails if it doesn't exist.
+    gh label create hold-for-owner --repo asideofkorn/gizmo --force --color B60205 \
+      --description "Reviewed by the gate, merged only by the owner" >/dev/null \
+      || { echo "Could not create the hold-for-owner label; run gh auth status" >&2; exit 1; }
+    install_agent local.gizmo.feature
+    echo "Feature builder runs hourly. Queue a request with: $RUNTIME/releases/current/tools/gizmo_feature.py approve <input ID>"
+    ;;
+  *) echo "Usage: install.sh postgres|backup|coordinator|mcp|deploy|review|fixer|judge|feature" >&2; exit 2 ;;
 esac

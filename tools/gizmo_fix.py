@@ -147,7 +147,12 @@ def session_env(workdir, identity):
     return env
 
 
-def summarize(stream, model):
+def valid_outcome(outcome):
+    return (isinstance(outcome, dict) and outcome.get("outcome") in {"fixed", "not_fixed", "correct_refusal"}
+            and isinstance(outcome.get("summary"), str) and isinstance(outcome.get("test"), str))
+
+
+def summarize(stream, model, valid=valid_outcome):
     """Outcome, pin check and usage from Claude Code's stream; a missing or unpinned outcome is no outcome."""
     rows = []
     for line in stream.splitlines():
@@ -164,8 +169,7 @@ def summarize(stream, model):
             outcome = json.loads(final.get("result") or "")
         except ValueError:
             outcome = None
-    if not (isinstance(outcome, dict) and outcome.get("outcome") in {"fixed", "not_fixed", "correct_refusal"}
-            and isinstance(outcome.get("summary"), str) and isinstance(outcome.get("test"), str)):
+    if not valid(outcome):
         outcome = None
     usage = final.get("usage") or {}
     return {"init_model": init.get("model"), "model_usage_models": used,
@@ -241,11 +245,14 @@ def check_branch(sig, commits, files):
 
 
 class Fixer:
-    """Every outside effect is a method, so tests can replace it."""
+    """Every outside effect is a method, so tests can replace it. gizmo_feature.Builder reuses it: `name` names
+    the folder, log and lock, `brief_name` the brief file in the session's checkout, `scratch` its session files."""
+
+    name, title, brief_name, scratch = "fix", "Gizmo fixer", "problem-brief.md", SCRATCH
 
     def __init__(self, root=ROOT, clock=now):
         self.root = Path(root)
-        self.folder = self.root / "fix"
+        self.folder = self.root / self.name
         self.clock = clock
 
     # ---- state, ledger, log, notifications ---------------------------------------------------------------
@@ -264,19 +271,19 @@ class Fixer:
     def log(self, event, **fields):
         self.folder.mkdir(parents=True, exist_ok=True, mode=0o700)
         row = {"time": self.clock().isoformat(timespec="seconds"), "event": event, **fields}
-        with open(self.folder / "fix-log.jsonl", "a") as handle:
+        with open(self.folder / f"{self.name}-log.jsonl", "a") as handle:
             handle.write(json.dumps(row, sort_keys=True) + "\n")
         print(json.dumps(row, sort_keys=True))
         return row
 
     def notify(self, message):
-        subprocess.run(["/usr/bin/osascript", "-e", f'display notification "{message}" with title "Gizmo fixer"'],
+        subprocess.run(["/usr/bin/osascript", "-e", f'display notification "{message}" with title "{self.title}"'],
                        capture_output=True, check=False)
 
     @contextmanager
     def locked(self):
         self.folder.mkdir(parents=True, exist_ok=True, mode=0o700)
-        fd = os.open(self.folder / "fix.lock", os.O_CREAT | os.O_WRONLY, 0o600)
+        fd = os.open(self.folder / f"{self.name}.lock", os.O_CREAT | os.O_WRONLY, 0o600)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -348,9 +355,9 @@ class Fixer:
                         str(workdir)], check=True)
         subprocess.run(["git", "-C", str(workdir), "checkout", "-q", "-b", branch, base], check=True)
         with open(workdir / ".git" / "info" / "exclude", "a") as handle:
-            handle.write("".join(f"/{s}\n" for s in SCRATCH))
+            handle.write("".join(f"/{s}\n" for s in self.scratch))
         (workdir / ".tmp").mkdir(mode=0o700)
-        (workdir / "problem-brief.md").write_text(self.brief(problem))
+        (workdir / self.brief_name).write_text(self.brief(problem))
         subprocess.run([PYTHON, "-m", "venv", str(workdir / ".venv")], check=True, capture_output=True)
         subprocess.run([str(workdir / ".venv" / "bin" / "python"), "-m", "pip", "install", "-q", "setuptools>=77",
                         f"{workdir}[postgres]"], check=True, capture_output=True)
@@ -414,7 +421,8 @@ class Fixer:
         return int(url.rstrip("/").rsplit("/", 1)[-1]), url
 
     def cleanup(self, workdir, ref):
-        shutil.rmtree(workdir.parent if workdir.parent.name.startswith("gizmo-fx-") else workdir, ignore_errors=True)
+        # private_workdir makes <tmp>/gizmo-<run id>-XXXX/checkout; remove the whole private folder.
+        shutil.rmtree(workdir.parent if workdir.parent.name.startswith("gizmo-") else workdir, ignore_errors=True)
         if ref:
             self.git("update-ref", "-d", ref, check=False)
 

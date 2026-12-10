@@ -17,8 +17,10 @@ as the status `review/adversarial` and as a PR comment. The review is keyed by t
 the branch from main does not cost another review.
 
 The gate merges only when the review passed, the required checks passed, GitHub reports the PR
-mergeable, the head commit is the reviewed one, and the PR touches no HELD path; then it deploys. A PR
-touching a held path is reviewed but left for the owner. Creating KILL_SWITCH stops all reviews and
+mergeable, the head commit is the reviewed one, the PR touches no HELD path and carries no HOLD_LABEL; then
+it deploys. A PR touching a held path or labelled HOLD_LABEL is reviewed but left for the owner. Feature
+pull requests (branches under FEATURE_PREFIX, opened by tools/gizmo_feature.py) are larger, so their review
+gets REVIEWER_FEATURE's turns and time. Creating KILL_SWITCH stops all reviews and
 merges. At most DAILY_CAP reviews start per local day.
 """
 import argparse
@@ -44,6 +46,11 @@ STATUS_CONTEXT = "review/adversarial"
 KILL_SWITCH = ROOT / "automerge.disabled"
 REVIEWER = {"model": "claude-fable-5-2", "effort": "medium", "max_turns": 30, "timeout_seconds": 900,
             "claude": str(Path("~/.local/bin/claude").expanduser())}
+# Same pin, more room: a feature diff spans several files and needs its own tests read and run.
+REVIEWER_FEATURE = {**REVIEWER, "max_turns": 60, "timeout_seconds": 1800}
+FEATURE_PREFIX = "feature/"
+# Reviewed like any agent-ready PR, but only the owner merges it.
+HOLD_LABEL = "hold-for-owner"
 DAILY_CAP = 10
 PYTHON = "/opt/homebrew/bin/python3.12"
 HELD = ("src/gizmo_core/runtime/postgres_schema.sql", ".github/*", "ops/*", "tools/gizmo_deploy.py",
@@ -271,20 +278,20 @@ class Gate:
     def session_env(self, workdir):
         return session_env(workdir)
 
-    def command(self):
-        return [REVIEWER["claude"], "--restricted", "--setting-sources", "", "--settings",
+    def command(self, limits=REVIEWER):
+        return [limits["claude"], "--restricted", "--setting-sources", "", "--settings",
                 json.dumps(sandboxed_settings()), "--strict-mcp-config", "--no-chrome", "--disable-slash-commands",
                 "--tools", "Read,Grep,Glob,Edit,Write,Bash", "--permission-mode", "dontAsk",
                 "--allowedTools", ",".join(ALLOWED),
-                "--model", REVIEWER["model"], "--effort", REVIEWER["effort"],
-                "--max-turns", str(REVIEWER["max_turns"]), "--no-session-persistence",
+                "--model", limits["model"], "--effort", limits["effort"],
+                "--max-turns", str(limits["max_turns"]), "--no-session-persistence",
                 "--output-format", "stream-json", "--verbose", "--json-schema", json.dumps(VERDICT_SCHEMA),
                 "-p", PROMPT]
 
-    def run_reviewer(self, workdir):
+    def run_reviewer(self, workdir, limits=REVIEWER):
         try:
-            proc = subprocess.run(self.command(), cwd=workdir, env=self.session_env(workdir), capture_output=True,
-                                  text=True, timeout=REVIEWER["timeout_seconds"])
+            proc = subprocess.run(self.command(limits), cwd=workdir, env=self.session_env(workdir),
+                                  capture_output=True, text=True, timeout=limits["timeout_seconds"])
             return proc.returncode, proc.stdout
         except subprocess.TimeoutExpired as error:
             out = error.stdout.decode() if isinstance(error.stdout, bytes) else (error.stdout or "")
@@ -327,6 +334,15 @@ def eligible(pr):
             and pr.get("baseRefName") == "main" and any(label.get("name") == LABEL for label in pr.get("labels") or []))
 
 
+def reviewer_for(pr):
+    """The reviewer's limits for this PR: feature branches get more turns and time, the same pin."""
+    return REVIEWER_FEATURE if (pr.get("headRefName") or "").startswith(FEATURE_PREFIX) else REVIEWER
+
+
+def hold_labelled(pr):
+    return any(label.get("name") == HOLD_LABEL for label in pr.get("labels") or [])
+
+
 def held_paths(pr):
     paths = [f.get("path", "") for f in pr.get("files") or []]
     return sorted(p for p in paths if any(fnmatch.fnmatch(p, pattern) for pattern in HELD))
@@ -359,14 +375,16 @@ def review(g, pr, diff, key):
         review_id = f"{base}-{attempt}"
     folder = g.folder / "ledger" / review_id
     folder.mkdir(parents=True, mode=0o700)
+    limits = reviewer_for(pr)
     record = {"review_id": review_id, "pr": pr["number"], "head": pr["headRefOid"], "diff_sha256": key,
-              "model": REVIEWER["model"], "effort": REVIEWER["effort"], "started_at": g.clock().isoformat()}
+              "model": limits["model"], "effort": limits["effort"], "max_turns": limits["max_turns"],
+              "timeout_seconds": limits["timeout_seconds"], "started_at": g.clock().isoformat()}
     (folder / "review.json").write_text(json.dumps(record, indent=2) + "\n")
     workdir = None
     try:
         workdir = g.workdir(review_id)
         g.prepare(pr, diff, workdir)
-        code, stream = g.run_reviewer(workdir)
+        code, stream = g.run_reviewer(workdir, limits)
     except (subprocess.CalledProcessError, OSError) as exc:
         code, stream = f"prepare_failed: {type(exc).__name__}", ""
     except RuntimeError as exc:
@@ -375,7 +393,7 @@ def review(g, pr, diff, key):
         if workdir is not None:
             g.cleanup(workdir)
     (folder / "stream.jsonl").write_text(stream)
-    summary = summarize(stream, REVIEWER["model"])
+    summary = summarize(stream, limits["model"])
     if not summary["model_pin_honoured"] or code != 0:
         summary["verdict"] = None
     record.update(summary, exit_code=code, finished_at=g.clock().isoformat())
@@ -433,15 +451,16 @@ def run(g):
                 g.save(state)
             if stored["verdict"] != "pass":
                 continue
-            held_files = held_paths(pr)
-            if held_files:
+            held_files, labelled = held_paths(pr), hold_labelled(pr)
+            if held_files or labelled:
                 if stored.get("held_noted") != head:
-                    g.comment(number, "Review passed, but this PR touches paths the owner merges by hand: "
-                              + ", ".join(f"`{p}`" for p in held_files) + ".")
-                    g.notify(f"#{number} passed review and waits for you (held paths)")
+                    why = ([f"it touches paths the owner merges by hand: {', '.join(f'`{p}`' for p in held_files)}"]
+                           if held_files else []) + ([f"it is labelled `{HOLD_LABEL}`"] if labelled else [])
+                    g.comment(number, "Review passed, but the owner merges this PR: " + "; ".join(why) + ".")
+                    g.notify(f"#{number} passed review and waits for you")
                     stored["held_noted"] = head
                     g.save(state)
-                events.append(g.log("held_for_owner", pr=number, paths=held_files))
+                events.append(g.log("held_for_owner", pr=number, paths=held_files, label=labelled))
                 continue
             merge_state = pr.get("mergeStateStatus")
             if merge_state == "BEHIND":
