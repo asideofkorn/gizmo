@@ -49,6 +49,7 @@ MCP_PATH = "/mcp"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8231
 MAX_BODY = 256 * 1024
+MAX_ANSWER = 1024 * 1024  # how much of a tools/call answer is read to tell a tool error from success
 RATE_LIMIT = 60  # requests per verified token per RATE_WINDOW seconds
 RATE_WINDOW = 60.0
 INTROSPECTION_LIMIT = 30  # introspection calls per RATE_WINDOW, shared by all unverified tokens
@@ -78,7 +79,12 @@ REMOTE_INSTRUCTIONS = (
     (" capture_claim may nominate a genuine contract gap; promotion is a separate reviewed operation.", ""),
 )
 REMOTE_DESCRIPTIONS = {
-    "capture_image": (("Prefer path (an absolute local path, such as a chat upload): the local relay reads the "
+    "capture_image": (("original bytes up to 20 MiB. Send the original file as uploaded: don't resize, compress or "
+                       "convert it first.",
+                       "original bytes. A request over this connection carries at most 256 KiB, so only images up to "
+                       "about 180 KB fit; for a larger original, tell the user to save it through a local Gizmo "
+                       "connection rather than shrinking it."),
+                      ("Prefer path (an absolute local path, such as a chat upload): the local relay reads the "
                        "file and sends its bytes, so they never pass through you. Otherwise supply inline "
                        "standard base64.",
                        "Supply the bytes as inline standard base64; this connection can't read local paths."),),
@@ -204,7 +210,8 @@ class IntrospectionVerifier:
         expires = data.get("exp")
         if not isinstance(expires, int) or isinstance(expires, bool) or expires <= now:
             return None
-        if data.get("sub") != self.owner or data.get("client_id") not in self.clients:
+        client = data.get("client_id")
+        if data.get("sub") != self.owner or not isinstance(client, str) or client not in self.clients:
             return None
         scope = data.get("scope")
         scopes = [s for s in scope.split() if s in {READ_SCOPE, WRITE_SCOPE}] if isinstance(scope, str) else []
@@ -279,12 +286,30 @@ def build_servers(root):
         for name, changes in REMOTE_DESCRIPTIONS.items():
             if name in tools:
                 tools[name].description = _rewrite(tools[name].description, changes)
+        _drop_problem_messages(server)
     return servers
+
+
+def _drop_problem_messages(server):
+    """Keep remote failures in the problems log without their message: Core's errors can echo argument
+    values, and a remote caller's arguments must never be logged. Category and frames stay for triage."""
+    sink = getattr(server, "request_metrics", None)
+    if sink is None:
+        return
+    record = sink.record_problem
+    sink.record_problem = lambda row: record({**row, "message": "[omitted: remote call]"})
 
 
 def _bearer(scope):
     value = Headers(scope=scope).get("authorization") or ""
     return value[7:] if value[:7].lower() == "bearer " else ""
+
+
+def _tool_failed(body):
+    """Whether a tools/call answer (JSON, as json_response gives) reports isError."""
+    message = _parse(body)
+    result = message.get("result") if isinstance(message, dict) else None
+    return isinstance(result, dict) and result.get("isError") is True
 
 
 def _outcome(status):
@@ -400,11 +425,14 @@ def build_app(root, *, resource_url, issuer, verifier, servers=None, limiter=Non
         started = time.monotonic()
         status = {"code": 500}
         body = b""
+        answer = bytearray()
         audit = {"method": None, "tool": None}
 
         async def sent(message):
             if message["type"] == "http.response.start":
                 status["code"] = message["status"]
+            elif message["type"] == "http.response.body" and audit["method"] == "tools/call" and len(answer) < MAX_ANSWER:
+                answer.extend(message.get("body", b""))
             await send(message)
 
         try:
@@ -450,10 +478,13 @@ def build_app(root, *, resource_url, issuer, verifier, servers=None, limiter=Non
             user = scope.get("user")
             token = getattr(user, "access_token", None)
             if token is not None or unverified_log.allow("log"):
+                outcome = _outcome(status["code"])
+                if outcome == "ok" and audit["method"] == "tools/call" and _tool_failed(bytes(answer)):
+                    outcome = "tool_error"  # answered with 200, but the tool refused or failed
                 line = {"event": "remote_request", "client_id": getattr(token, "client_id", None),
                         "subject_hash": (hashlib.sha256(token.subject.encode()).hexdigest()[:16]
                                          if token is not None and token.subject else None),
-                        "method": audit["method"], "tool": audit["tool"], "outcome": _outcome(status["code"]),
+                        "method": audit["method"], "tool": audit["tool"], "outcome": outcome,
                         "status": status["code"], "duration_ms": round((time.monotonic() - started) * 1000, 1)}
                 if left_out["count"]:
                     line["unverified_left_out"], left_out["count"] = left_out["count"], 0

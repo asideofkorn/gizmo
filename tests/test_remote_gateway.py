@@ -162,6 +162,8 @@ class RemoteGatewayTests(GatewayCase):
             for stale in ("capture_file", "capture_claim", "local relay", "Prefer path", "absolute paths"):
                 self.assertNotIn(stale, text)
         self.assertIn("inline standard base64", descriptions["capture_image"])
+        self.assertIn("256 KiB", descriptions["capture_image"])
+        self.assertNotIn("20 MiB", descriptions["capture_image"])
         self.assertIn("content_sha256", descriptions["find_input_captures"])
 
     @served
@@ -239,6 +241,22 @@ class RemoteGatewayTests(GatewayCase):
                 self.assertLess(response.status_code, 500, response.text)
         named = await self.rpc("ping", body=json.dumps(bodies[0]).encode())
         self.assertTrue(named.json()["result"]["isError"])
+
+    @served
+    async def test_failed_calls_keep_argument_text_out_of_every_log(self):
+        phrase = "Fictional clinic visit about a diagnosis"
+        revision = (await self.call("discover", {}))["structuredContent"]["revision"]
+        failed = await self.call("capture_input", {**capture_args(revision, "fixture-remote-op-9"), "captured": phrase})
+        self.assertTrue(failed["isError"])
+        refused = await self.call("capture_input", capture_args(revision, "fixture-remote-op-10"), "fixture-read-token")
+        self.assertTrue(refused["isError"])
+        folder = self.root / ".git" / "gizmo-core"
+        text = "".join(path.read_text() for path in folder.iterdir() if path.is_file())
+        self.assertNotIn(phrase, text)
+        self.assertIn("[omitted: remote call]", text)
+        audit = [json.loads(line) for line in text.splitlines() if '"remote_request"' in line]
+        self.assertEqual([line["outcome"] for line in audit if line["tool"] == "capture_input"],
+                         ["tool_error", "tool_error"])
 
     @served
     async def test_unknown_tool_names_stay_out_of_every_log(self):
@@ -372,6 +390,11 @@ class VerifierTests(unittest.IsolatedAsyncioTestCase):
         now[0] += 11
         self.assertIsNone(await verifier.verify_token("fixture-short-token"))
         self.assertEqual(auth.calls, 6)
+
+    async def test_odd_client_id_from_the_authorization_server_is_a_rejection(self):
+        TOKENS["fixture-odd-client-token"] = claims(client_id=[CLIENT])
+        self.addCleanup(TOKENS.pop, "fixture-odd-client-token")
+        self.assertIsNone(await FakeAuthorizationServer().verifier().verify_token("fixture-odd-client-token"))
 
     async def test_introspection_failure_is_an_outage_not_a_rejection(self):
         def down(request):
