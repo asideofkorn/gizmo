@@ -432,6 +432,18 @@ def main():
     shared = commands.add_parser("serve-socket", help="Serve local clients on an owner-only Unix socket, one child per "
                                                        "connection; clients connect through gizmo_relay.py (DR-026).")
     shared.add_argument("--socket", type=Path, required=True, help="Socket path inside an owner-only (0700) folder.")
+    remote = commands.add_parser("serve-http", help="Serve hosted connectors over OAuth-protected MCP Streamable "
+                                 "HTTP on loopback; token scopes select the read or write profile.")
+    remote.add_argument("--host", default="127.0.0.1", help="Loopback address to bind (default 127.0.0.1).")
+    remote.add_argument("--port", type=int, default=8231)
+    remote.add_argument("--resource-url", required=True, help="The public https://…/mcp URL clients use.")
+    remote.add_argument("--issuer", required=True, help="The authorization server's issuer URL.")
+    remote.add_argument("--introspection-url", required=True, help="The authorization server's RFC 7662 endpoint.")
+    remote.add_argument("--introspection-credentials", type=Path, required=True,
+                        help="Owner-only (0600) JSON file with client_id and client_secret for introspection.")
+    remote.add_argument("--owner-subject", required=True, help="The only token subject (sub) accepted.")
+    remote.add_argument("--allowed-client", action="append", required=True,
+                        help="An OAuth client ID whose tokens are accepted (repeatable).")
     call = commands.add_parser("call", help="Call the same tools with JSON arguments.")
     call.add_argument("tool", choices=list(dict.fromkeys(["get_backend_identity", *DESCRIPTIONS, *WORK_TOOLS,
         *evolution.READ_TOOLS, *evolution.WRITE_TOOLS, *evolution.REVIEW_TOOLS, *evolution.WORKER_TOOLS])))
@@ -510,6 +522,13 @@ def main():
             report = store.purge_withdrawn()
             report["call_log_lines_removed"] = calllog.forget(args.workspace, calllog.withdrawn_identifiers(state))
             print(json.dumps(report))
+            return
+        if args.command == "serve-http":
+            if args.write or args.execute or args.apply or args.worker_id or args.evolution_worker_id or args.file_root:
+                parser.error("serve-http takes no profile flags or file roots: each token's scope selects the "
+                             "read or write profile")
+            import remote_gateway
+            remote_gateway.serve(args)
             return
         if args.command == "serve-socket":
             if args.worker_id or args.evolution_worker_id or args.file_root:

@@ -60,6 +60,26 @@ The relay reconnects after a server restart and replays the app's handshake, so 
 
 Start a session by asking the agent to call `discover`. The server's instructions tell agents how to save, cite and correct. Use a workspace directory outside this repository.
 
+## Remote access
+
+Hosted assistants (custom connectors in web, phone and voice apps) call MCP servers from the provider's cloud, so they can't reach stdio or the Unix socket. `serve-http` serves MCP Streamable HTTP for them at `/mcp`, protected by OAuth on every request:
+
+```sh
+gizmo-core --workspace /absolute/path/to/workspace serve-http \
+  --resource-url https://gizmo.example/mcp --issuer https://auth.example \
+  --introspection-url https://auth.example/oauth2/introspect \
+  --introspection-credentials "$HOME/.gizmo/introspection.json" \
+  --owner-subject <your subject at the provider> --allowed-client <connector client ID>
+```
+
+- **What it exposes.** A token's scope picks an existing profile: `gizmo.read` the read profile, `gizmo.write` the `--write --apply` profile (save tools and `execute_operation` for previews the user confirmed). It never serves the operator review tools, work or evolution worker tools, `get_backend_identity` or `capture_file`, and it has no file roots: images arrive inline only. Writes go through Core as they do locally, so a retry with the same operation ID has one effect. It serves any workspace the other subcommands serve, PostgreSQL included, and takes no profile flags.
+- **Tokens.** Every request to `/mcp` needs a bearer token, checked with the authorization server's introspection endpoint (RFC 7662). A token counts only if it is active, its issuer is `--issuer`, its audience or `resource` is `--resource-url`, it hasn't expired, its subject is `--owner-subject` and its client is one of the `--allowed-client`s. Otherwise the answer is 401 with a `WWW-Authenticate: Bearer` challenge naming the metadata URL. A valid token with neither scope gets 403. Accepted tokens are cached for at most 60 seconds and never past their expiry; rejections are never cached.
+- **Metadata.** `/.well-known/oauth-protected-resource/mcp` returns the protected-resource metadata (RFC 9728) naming the resource and the authorization server. Every other path returns 404.
+- **Limits.** Request bodies over 256 KiB get 413; more than 60 requests a minute per token get 429.
+- **Audit.** Each request writes one line to the call log (`event: remote_request`): time, client ID, a hash of the subject, method, tool name, outcome and duration. Never tokens, headers, arguments or record content.
+- **Credentials file.** JSON with `client_id` and `client_secret` for introspection. The server refuses to start if group or others can read or write it (`chmod 600`).
+- **The operator's job.** The server binds to loopback only (default `127.0.0.1:8231`) and refuses any other address. Publishing it, TLS (a tunnel or reverse proxy on the same host that terminates TLS at the `--resource-url`), the OAuth provider and its clients, and isolating the process (its own OS user or database role, a service manager) are left to the operator. At runtime the server calls only the introspection endpoint.
+
 ## Running it day to day
 
 - **Workers.** [REPAIR.md](REPAIR.md) covers connecting proposer, reviewer and operator profiles. `tools/claude_coordinator.py` and `tools/claude_dispatch.py` run bounded, model-pinned Claude Code workers on a schedule, with no fallback model.
