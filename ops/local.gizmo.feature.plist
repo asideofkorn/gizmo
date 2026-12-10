@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>local.gizmo.feature</string>
+  <!-- Feature builder (tools/gizmo_feature.py): hourly, build the oldest feature request the owner approved into
+       a pull request with the pinned builder session, one feature PR open at a time and at most 1 session a day.
+       Idle when nothing is approved. Create ~/.gizmo/local-postgres/automerge.disabled to stop it. -->
+  <key>ProgramArguments</key>
+  <array>
+    <string>/opt/homebrew/bin/python3.12</string>
+    <string>-I</string>
+    <string>__RUNTIME__/releases/current/tools/gizmo_feature.py</string>
+    <string>run</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>LC_ALL</key>
+    <string>en_US.UTF-8</string>
+    <key>LANG</key>
+    <string>en_US.UTF-8</string>
+    <key>PATH</key>
+    <string>__HOME__/.local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+  <key>StartInterval</key>
+  <integer>3600</integer>
+  <key>StandardOutPath</key>
+  <string>__HOME__/.gizmo/local-postgres/feature/launchd.log</string>
+  <key>StandardErrorPath</key>
+  <string>__HOME__/.gizmo/local-postgres/feature/launchd.log</string>
+</dict>
+</plist>

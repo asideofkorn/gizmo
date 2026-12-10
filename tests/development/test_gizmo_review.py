@@ -79,8 +79,8 @@ class FakeGate(gr.Gate):
     def cleanup(self, workdir):
         pass
 
-    def run_reviewer(self, workdir):
-        self.calls.append(("review",))
+    def run_reviewer(self, workdir, limits=gr.REVIEWER):
+        self.calls.append(("review", limits["max_turns"]))
         return self.reviewer_output
 
     def log(self, event, **fields):
@@ -150,6 +150,32 @@ class GateTests(unittest.TestCase):
         self.assertEqual(sum(1 for c in self.g.calls if c[0] == "comment"), 2)
         self.assertEqual(self.events(), ["held_for_owner"])  # noted once per head
         self.assertEqual(sum(1 for c in self.g.calls if c[0] == "comment"), 2)
+
+    def test_hold_label_is_reviewed_but_left_for_the_owner(self):
+        self.g.prs = [pr(7, labels=(gr.LABEL, gr.HOLD_LABEL))]
+        self.assertEqual(self.events(), ["reviewed", "held_for_owner"])
+        self.assertNotIn("merge", self.g.kinds())
+        held = [c for c in self.g.calls if c[0] == "comment"][-1]
+        self.assertIn(gr.HOLD_LABEL, held[2])
+        self.assertEqual(self.events(), ["held_for_owner"])  # noted once per head
+        self.assertNotIn("merge", self.g.kinds())
+
+    def test_hold_label_alone_is_not_reviewed(self):
+        self.g.prs = [pr(7, labels=(gr.HOLD_LABEL,))]
+        self.assertEqual(self.events(), [])
+
+    def test_feature_branches_get_the_larger_review_budget_with_the_same_pin(self):
+        feature = pr(7)
+        feature["headRefName"] = gr.FEATURE_PREFIX + "abc"
+        self.g.prs = [feature, pr(8)]
+        self.events()
+        self.events()
+        self.assertEqual([c[1] for c in self.g.calls if c[0] == "review"],
+                         [gr.REVIEWER_FEATURE["max_turns"], gr.REVIEWER["max_turns"]])
+        self.assertEqual(gr.REVIEWER_FEATURE["model"], gr.REVIEWER["model"])
+        self.assertEqual(gr.REVIEWER_FEATURE["effort"], gr.REVIEWER["effort"])
+        command = gr.Gate(root=self.g.root).command(gr.REVIEWER_FEATURE)
+        self.assertEqual(command[command.index("--max-turns") + 1], str(gr.REVIEWER_FEATURE["max_turns"]))
 
     def test_behind_branch_is_updated_and_the_same_diff_is_not_reviewed_again(self):
         self.g.prs = [pr(7, merge="BEHIND")]
