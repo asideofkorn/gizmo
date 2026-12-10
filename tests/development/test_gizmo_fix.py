@@ -114,6 +114,17 @@ class Selection(Base):
         self.assertEqual(gf.run(self.fixer)["event"], "idle")
         self.assertEqual(self.fixer.calls, [])
 
+    def test_retryable_conflicts_are_skipped_until_they_spike(self):
+        conflict = {**problem("dddd444444", gf.CONFLICT_SPIKE - 1), "error_category": "Conflict"}
+        self.fixer.found = [conflict, problem("aaaa111111", 2)]
+        row = gf.run(self.fixer)
+        self.assertEqual(row["signature"], "aaaa111111")
+        spiking = {**conflict, "count": gf.CONFLICT_SPIKE}
+        picked, skipped = gf.select([spiking, problem("aaaa111111", 2)], {"attempts": {}}, [], T0)
+        self.assertEqual(picked["signature"], "dddd444444")
+        _, skipped = gf.select([conflict], {"attempts": {}}, [], T0)
+        self.assertEqual(skipped, [{"signature": "dddd444444", "reason": "retryable_conflict"}])
+
     def test_regressed_problem_is_picked(self):
         self.fixer.found = [problem("a4", 2, "regressed")]
         self.assertEqual(gf.run(self.fixer)["signature"], "a4")

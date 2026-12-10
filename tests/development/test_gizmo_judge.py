@@ -103,6 +103,54 @@ class Questions(Base):
         self.assertEqual(found[0]["fixer_summary"], "The refusal is right.")
 
 
+def found(sig, status="open", count=3, category="invalid_request", marked_at=None, note=None, first_seen="2026-12-09T08:00:00+00:00"):
+    return {"signature": sig, "source": "call", "tool": "capture_file", "error_category": category,
+            "pattern": f"pattern {sig}", "count": count, "status": status, "first_seen": first_seen,
+            "last_seen": "2026-12-09T09:00:00+00:00", "builds": {}, "apps": {}, "profiles": {}, "frames": [],
+            "samples": [{"ts": "2026-12-09T09:00:00+00:00", "message": f"pattern {sig}"}], "note": note,
+            "marked_at": marked_at}
+
+
+class Triage(Base):
+    def setUp(self):
+        super().setUp()
+        self.judge.problems_found = []
+        self.judge.all_problems = lambda: self.judge.problems_found
+
+    def test_new_untriaged_problems_are_asked_before_the_fixer_tries_them(self):
+        self.judge.problems_found = [
+            found("aaaa111111"),                                          # new: asked
+            found("bbbb222222"),                                          # the fixer already tried it
+            found("cccc333333", status="expected", marked_at="2026-12-09T07:00:00+00:00", note="caller error"),
+            found("dddd444444", status="regressed"),                      # fixed before: straight to the fixer
+            found("eeee555555", category="Conflict", count=2),            # a retry the app handles
+            found("ffff666666", category="Conflict", count=gj.gizmo_fix.CONFLICT_SPIKE),  # spiking: asked
+        ]
+        (self.judge.root / "fix").mkdir()
+        (self.judge.root / "fix" / "state.json").write_text(json.dumps({"attempts": {
+            "bbbb222222": [{"at": "2026-12-09T09:00:00+00:00", "run": "fx-1", "outcome": "pr", "pr": 4}]}}))
+        asked = [q for q in self.judge.questions() if q["source"] == "triage"]
+        self.assertEqual([q["subject"] for q in asked], ["aaaa111111", "ffff666666"])
+        question = asked[0]
+        self.assertEqual(question["id"], "triage-aaaa111111")
+        self.assertIn("# Gizmo problem aaaa111111", question["brief"])
+        self.assertEqual(question["precedents"], [{"cite": "triage:cccc333333", "status": "expected", "note": "caller error",
+                                                   "tool": "capture_file", "error_category": "invalid_request",
+                                                   "pattern": "pattern cccc333333"}])
+
+    def test_a_triage_prediction_is_recorded_and_nothing_is_marked(self):
+        self.judge.problems_found = [found("aaaa111111")]
+        self.judge.session_output = (0, stream({"verdict": "decide", "answer": "expected", "reasoning": "A caller error.",
+                                                "citations": ["triage:cccc333333"], "question_back": None}))
+        row = gj.run(self.judge)
+        self.assertEqual((row["event"], row["question"], row["answer"]), ("predicted", "triage-aaaa111111", "expected"))
+        self.assertFalse((self.judge.root / "problems" / "state.json").exists())
+
+    def test_a_triage_answer_outside_fix_expected_or_wontfix_becomes_a_hold(self):
+        verdict = gj.summarize(stream({**MERGE, "answer": "keep_open"}), MODEL, "triage")["verdict"]
+        self.assertEqual(verdict["verdict"], "hold")
+
+
 class Shadow(Base):
     def test_a_prediction_is_recorded_and_nothing_is_acted_on(self):
         self.judge.pulls = [pr(1)]
@@ -182,6 +230,13 @@ class Session(unittest.TestCase):
         self.assertEqual(server["args"][-1], "serve")
         self.assertTrue(server["args"][1].endswith("profiles/reader"))
 
+    def test_precedent_is_scoped_to_the_core_domain(self):
+        command = gj.Judge(root=Path("/nonexistent/root")).command(Path("/tmp/jd/work"), Path("/tmp/jd/mcp.json"))
+        prompt = command[command.index("-p") + 1]
+        self.assertIn(f'domain="{gj.CORE_DOMAIN}"', prompt)
+        self.assertIn("out of scope", prompt)
+        self.assertNotIn("{core}", prompt)
+
     def test_environment_carries_no_credentials(self):
         inherited = {"HOME": "/Users/example", "GH_TOKEN": "t", "GITHUB_TOKEN": "t", "SSH_AUTH_SOCK": "/s",
                      "ANTHROPIC_API_KEY": "k", gj.DSN_ENV: "dsn", "GIZMO_LOCAL_ROOT": "/x", "CLAUDECODE": "1"}
@@ -211,6 +266,21 @@ class Agreement(unittest.TestCase):
         self.assertEqual(report["pr"]["disagreements"], [{"question": "pr-2", "predicted": "merge", "actual": "close"}])
         self.assertEqual((report["problem"]["agreement"], report["problem"]["asked"]), (1.0, 1))
         self.assertIn("agreement 0.5", gj.as_text(report))
+
+    def test_triage_is_scored_by_the_owners_marks_and_by_deployed_fixes(self):
+        predictions = [
+            {"question": "triage-a", "source": "triage", "subject": "a", "verdict": "decide", "answer": "fix"},
+            {"question": "triage-b", "source": "triage", "subject": "b", "verdict": "decide", "answer": "fix"},
+            {"question": "triage-c", "source": "triage", "subject": "c", "verdict": "hold", "answer": None},
+            {"question": "triage-d", "source": "triage", "subject": "d", "verdict": "decide", "answer": "expected"},
+        ]
+        triage = {"problems": {"a": {"status": "fixed"}, "b": {"status": "expected"}, "c": {"status": "wontfix"},
+                               "d": {"status": "open"}}}
+        actual = gj.actual_answers(predictions, [], triage)
+        self.assertEqual(actual, {"triage-a": "fix", "triage-b": "expected", "triage-c": "wontfix", "triage-d": None})
+        report = gj.agreement(predictions, actual)["triage"]
+        self.assertEqual((report["resolved_decisions"], report["agreed"], report["holds_resolved"], report["unresolved"]),
+                         (2, 1, 1, 1))
 
 
 if __name__ == "__main__":
