@@ -400,6 +400,24 @@ class VerifierTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(await verifier.verify_token("fixture-short-token"))
         self.assertEqual(auth.calls, 6)
 
+    async def test_known_token_retries_an_outage_at_most_once_a_minute(self):
+        auth = FakeAuthorizationServer()
+        now = [time.time()]
+        verifier = auth.verifier(clock=lambda: now[0])
+        self.assertIsNotNone(await verifier.verify_token("fixture-read-token"))
+        now[0] += remote.CACHE_SECONDS + 1
+        healthy = auth.handle
+        auth.handle = lambda request: (setattr(auth, "calls", auth.calls + 1), httpx.Response(500))[1]
+        verifier.http = httpx.AsyncClient(transport=httpx.MockTransport(lambda request: auth.handle(request)))
+        calls = auth.calls
+        for _ in range(50):
+            with self.assertRaises(remote.AuthorizationUnavailable):
+                await verifier.verify_token("fixture-read-token")
+        self.assertEqual(auth.calls, calls + 1)
+        auth.handle = healthy
+        now[0] += remote.CACHE_SECONDS
+        self.assertIsNotNone(await verifier.verify_token("fixture-read-token"))
+
     async def test_odd_client_id_from_the_authorization_server_is_a_rejection(self):
         TOKENS["fixture-odd-client-token"] = claims(client_id=[CLIENT])
         self.addCleanup(TOKENS.pop, "fixture-odd-client-token")

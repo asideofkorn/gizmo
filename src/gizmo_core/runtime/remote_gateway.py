@@ -191,6 +191,7 @@ class IntrospectionVerifier:
         self.clock = clock
         self.cache = {}  # sha256(token) -> (AccessToken, valid until); positive results only
         self.known = {}  # sha256(token) -> expiry, for tokens accepted before; only the owner's can be here
+        self.failed = {}  # sha256(token) -> time a re-check of a known token last hit an outage
 
     async def _introspect(self, token):
         client = self.http or httpx.AsyncClient(timeout=INTROSPECTION_TIMEOUT)
@@ -245,10 +246,18 @@ class IntrospectionVerifier:
             if now < cached[1]:
                 return cached[0]
             del self.cache[key]
+        known = key in self.known and now < self.known[key]
+        if known and now - self.failed.get(key, float("-inf")) < CACHE_SECONDS:
+            # A known token skips the shared budget, so during an outage it would otherwise cost one
+            # introspection call per request: retry it at most once a minute instead.
+            raise AuthorizationUnavailable("introspection failed recently")
         try:
             data = await self._introspect(token)
-        except (httpx.HTTPError, ValueError):
+        except (httpx.HTTPError, ValueError, AuthorizationUnavailable):
+            if known:
+                self.failed[key] = now
             raise AuthorizationUnavailable("introspection failed") from None
+        self.failed.pop(key, None)
         accepted = self._accept(token, data, now)
         if accepted is None:
             self.known.pop(key, None)  # revoked or no longer valid: back to the shared budget
