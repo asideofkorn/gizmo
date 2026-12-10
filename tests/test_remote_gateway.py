@@ -226,6 +226,21 @@ class RemoteGatewayTests(GatewayCase):
                 self.assertIn(response.json()["error"]["code"], (-32700, -32600))
 
     @served
+    async def test_non_string_method_or_tool_name_is_never_a_500(self):
+        bodies = ({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": ["x"]}},
+                  {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": {"a": 1}}},
+                  {"jsonrpc": "2.0", "id": 1, "method": {"a": 1}},
+                  {"jsonrpc": "2.0", "id": 1, "method": ["tools/call"]})
+        for message in bodies:
+            body = json.dumps(message).encode()
+            with self.subTest(message=message):
+                self.assertEqual((await self.rpc("ping", token=None, body=body)).status_code, 401)
+                response = await self.rpc("ping", body=body)
+                self.assertLess(response.status_code, 500, response.text)
+        named = await self.rpc("ping", body=json.dumps(bodies[0]).encode())
+        self.assertTrue(named.json()["result"]["isError"])
+
+    @served
     async def test_unknown_tool_names_stay_out_of_every_log(self):
         name = "Fictional-private-phrase-as-tool"
         result = await self.call(name, {})
@@ -295,6 +310,28 @@ class AbuseLimitTests(GatewayCase):
         self.assertEqual(len([line for line in audit if line["client_id"] is None]), 4)
         self.assertEqual(audit[-1]["client_id"], CLIENT)
         self.assertEqual(audit[-1]["unverified_left_out"], 26)
+
+    async def test_a_flood_of_made_up_tokens_does_not_lock_out_a_token_in_use(self):
+        now = [time.time()]
+        self.app = remote.build_app(self.root, resource_url=RESOURCE, issuer=ISSUER,
+                                    verifier=self.auth.verifier(clock=lambda: now[0]), servers=self.servers,
+                                    introspections=remote.RateLimiter(limit=3))
+        async with self.serving():
+            self.assertEqual((await self.rpc("ping", token="fixture-read-token")).status_code, 200)
+            for n in range(5):
+                await self.rpc("ping", token=f"fixture-bogus-{n}")
+            now[0] += remote.CACHE_SECONDS + 1  # the cached answer has expired: the token is re-checked
+            calls = self.auth.calls
+            self.assertEqual((await self.rpc("ping", token="fixture-read-token")).status_code, 200)
+            self.assertEqual(self.auth.calls, calls + 1)
+            # A token never seen before still waits for the shared budget (the documented limit).
+            self.assertEqual((await self.rpc("ping", token="fixture-write-token")).status_code, 429)
+            # A revoked token loses its exemption at the next re-check.
+            TOKENS["fixture-read-token"], saved = {"active": False}, TOKENS["fixture-read-token"]
+            self.addCleanup(TOKENS.__setitem__, "fixture-read-token", saved)
+            now[0] += remote.CACHE_SECONDS + 1
+            self.assertEqual((await self.rpc("ping", token="fixture-read-token")).status_code, 401)
+            self.assertEqual((await self.rpc("ping", token="fixture-read-token")).status_code, 429)
 
     async def test_authorization_server_outage_gives_503(self):
         def down(request):

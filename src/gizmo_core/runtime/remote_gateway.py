@@ -6,8 +6,11 @@ authorization server. A token's scope selects an existing profile: gizmo.read th
 gizmo.write the --write --apply profile. Operator review, worker, evolution write, administrative and
 path-based file tools are never served. Only POST is accepted.
 
-Abuse limits: tokens the server hasn't verified in the last minute share one introspection budget, so
-made-up tokens can't flood the authorization server; verified tokens get their own per-token limit.
+Abuse limits: tokens the server has never accepted share one introspection budget, so made-up tokens
+can't flood the authorization server; accepted tokens are re-checked once a minute outside that budget
+and get their own per-token limit. While someone floods the endpoint, a token's first use can still be
+refused with 429 (for example right after the connector refreshes it): introspection needs a call per
+new token, so only checking signatures locally would remove that.
 Each request leaves one content-free audit line in the call log, and lines for requests without a
 verified token are capped per minute, with a count of those left out. An unreachable authorization
 server gives 503, not 401, so connectors retry instead of signing the owner out.
@@ -170,6 +173,7 @@ class IntrospectionVerifier:
         self.http = http
         self.clock = clock
         self.cache = {}  # sha256(token) -> (AccessToken, valid until); positive results only
+        self.known = {}  # sha256(token) -> expiry, for tokens accepted before; only the owner's can be here
 
     async def _introspect(self, token):
         client = self.http or httpx.AsyncClient(timeout=INTROSPECTION_TIMEOUT)
@@ -207,10 +211,12 @@ class IntrospectionVerifier:
         return AccessToken(token=token, client_id=data["client_id"], scopes=scopes, expires_at=expires,
                            resource=self.resource, subject=data["sub"], claims={"iss": self.issuer})
 
-    def cached(self, token):
-        """Whether the token was verified recently enough to be answered without introspection."""
-        entry = self.cache.get(hashlib.sha256(token.encode()).hexdigest())
-        return entry is not None and self.clock() < entry[1]
+    def vouched(self, token):
+        """Whether the token was accepted before and hasn't expired. Such a token is re-checked once a
+        minute for revocation without drawing on the introspection budget made-up tokens share, so a
+        flood of them can't lock out a token the owner is already using."""
+        expires = self.known.get(hashlib.sha256(token.encode()).hexdigest())
+        return expires is not None and self.clock() < expires
 
     async def verify_token(self, token):
         """The AccessToken, or None for a rejected token. Raises IntrospectionUnavailable on an outage."""
@@ -226,10 +232,15 @@ class IntrospectionVerifier:
         except (httpx.HTTPError, ValueError):
             raise IntrospectionUnavailable("introspection failed") from None
         accepted = self._accept(token, data, now)
-        if accepted is not None:
-            for stale in [k for k, (_, until) in self.cache.items() if until <= now]:
-                del self.cache[stale]
-            self.cache[key] = (accepted, min(now + CACHE_SECONDS, accepted.expires_at))
+        if accepted is None:
+            self.known.pop(key, None)  # revoked or no longer valid: back to the shared budget
+            return None
+        for stale in [k for k, (_, until) in self.cache.items() if until <= now]:
+            del self.cache[stale]
+        for stale in [k for k, expires in self.known.items() if expires <= now]:
+            del self.known[stale]
+        self.cache[key] = (accepted, min(now + CACHE_SECONDS, accepted.expires_at))
+        self.known[key] = accepted.expires_at
         return accepted
 
 
@@ -306,10 +317,10 @@ def _called(message, tools):
     if not isinstance(message, dict):
         return None, None
     method = message.get("method")
-    method = method if method in KNOWN_METHODS else None if method is None else "other"
+    method = None if method is None else method if isinstance(method, str) and method in KNOWN_METHODS else "other"
     params = message.get("params") if isinstance(message.get("params"), dict) else {}
     name = params.get("name")
-    tool = (name if name in tools else "unknown") if method == "tools/call" else None
+    tool = (name if isinstance(name, str) and name in tools else "unknown") if method == "tools/call" else None
     return method, tool
 
 
@@ -371,7 +382,8 @@ def build_app(root, *, resource_url, issuer, verifier, servers=None, limiter=Non
             return
         if message.get("method") == "tools/call":
             params = message.get("params") if isinstance(message.get("params"), dict) else {}
-            if params.get("name") not in served[chosen]:
+            name = params.get("name")
+            if not isinstance(name, str) or name not in served[chosen]:
                 # Answered here so the caller's tool name never reaches the problems log.
                 await _jsonrpc(message.get("id"), result={
                     "content": [{"type": "text", "text": "Unknown tool; use tools/list."}],
@@ -418,7 +430,7 @@ def build_app(root, *, resource_url, issuer, verifier, servers=None, limiter=Non
             parsed = _parse(body)
             audit["method"], audit["tool"] = _called(parsed, tools)
             bearer = _bearer(scope)
-            if bearer and not verifier.cached(bearer) and not introspections.allow("introspection"):
+            if bearer and not verifier.vouched(bearer) and not introspections.allow("introspection"):
                 await Response(status_code=429, headers={"retry-after": str(int(RATE_WINDOW))})(scope, receive, sent)
                 return
             if isinstance(parsed, dict) and _strip_relay_meta(parsed):
