@@ -1,4 +1,5 @@
 """Core 0.7.0: bulk capture of a whole file (DR-017 build step 2). All names are fictional."""
+import asyncio
 import json
 import os
 from pathlib import Path
@@ -8,6 +9,7 @@ import unittest
 
 from core import Core
 import file_import
+import fixtures
 import gateway
 
 CARDS = """BEGIN:VCARD
@@ -206,6 +208,21 @@ class PathTests(Base):
 
 
 class GatewayTests(unittest.TestCase):
+    def test_json_file_sent_as_an_object_is_kept_as_json_text(self):
+        with TemporaryDirectory() as temp:
+            root = fixtures.synthetic_workspace(Path(temp) / "ws", "fictional")
+            server = gateway.build_server(root, True, False)
+            call = lambda tool, args: asyncio.run(server.call_tool(tool, args))[1]
+            data = {"people": [{"name": "Jordan Lee", "city": "Berkeley"}, {"name": "Ana Cruz"}]}
+            result = call("capture_file", {"operation_id": "op-json-1", "content": data, "filename": "people.json",
+                                           "expected_revision": call("discover", {})["revision"]})["result"]
+            self.assertEqual(result["format"], "json")
+            hits = call("get_context", {"query": "Jordan Berkeley", "domain": "inputs"})["matches"]
+            self.assertEqual(hits[0]["source_id"], result["source_id"])
+            listed = call("capture_file", {"operation_id": "op-json-2", "content": data["people"],
+                                           "expected_revision": call("discover", {})["revision"]})["result"]
+            self.assertEqual((listed["format"], listed["items"]), ("json", 2))
+
     def test_tool_is_described_for_writers(self):
         text = gateway.DESCRIPTIONS["capture_file"]
         self.assertIn("path", text)
