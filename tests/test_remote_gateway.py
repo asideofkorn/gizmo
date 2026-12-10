@@ -1,0 +1,470 @@
+"""serve-http: OAuth-protected Streamable HTTP for hosted connectors, against a fake authorization server."""
+
+import contextlib
+import functools
+import json
+import os
+import subprocess
+import sys
+import time
+import unittest
+
+import httpx
+
+import gizmo_core
+from test_tool_annotations import capture_args, core_fixture
+
+
+remote = gizmo_core.load("remote_gateway")
+gateway = gizmo_core.load("gateway")
+evolution = gizmo_core.load("evolution")
+
+RESOURCE = "https://gizmo.example/mcp"
+METADATA = "https://gizmo.example/.well-known/oauth-protected-resource/mcp"
+ISSUER = "https://auth.example"
+INTROSPECT = "https://auth.example/introspect"
+OWNER = "fixture-owner-subject"
+CLIENT = "fixture-connector"
+SECRET = "fixture-introspection-secret"
+
+
+def claims(scope="gizmo.read", **changes):
+    return {"active": True, "iss": ISSUER, "aud": RESOURCE, "sub": OWNER, "client_id": CLIENT,
+            "scope": scope, "exp": int(time.time()) + 3600, **changes}
+
+
+TOKENS = {
+    "fixture-read-token": claims(),
+    "fixture-write-token": claims("gizmo.read gizmo.write"),
+    "fixture-resource-token": {**{k: v for k, v in claims().items() if k != "aud"}, "resource": RESOURCE},
+    "fixture-noscope-token": claims("profile email"),
+    "fixture-expired-token": claims(exp=int(time.time()) - 5),
+    "fixture-issuer-token": claims(iss="https://other-auth.example"),
+    "fixture-audience-token": claims(aud="https://other.example/mcp"),
+    "fixture-subject-token": claims(sub="fixture-someone-else"),
+    "fixture-client-token": claims(client_id="fixture-unknown-client"),
+    "fixture-inactive-token": {"active": False},
+}
+
+
+class FakeAuthorizationServer:
+    """In-process RFC 7662 endpoint: answers only the configured client, counts calls."""
+
+    def __init__(self):
+        self.calls = 0
+
+    def handle(self, request):
+        self.calls += 1
+        if request.url != INTROSPECT or request.headers.get("authorization") != httpx.BasicAuth(CLIENT, SECRET)._auth_header:
+            return httpx.Response(401)
+        token = dict(httpx.QueryParams(request.content.decode()))["token"]
+        return httpx.Response(200, json=TOKENS.get(token, {"active": False}))
+
+    def verifier(self, clock=time.time):
+        return remote.IntrospectionVerifier(
+            INTROSPECT, CLIENT, SECRET, issuer=ISSUER, resource_url=RESOURCE, owner_subject=OWNER,
+            allowed_clients=[CLIENT], http=httpx.AsyncClient(transport=httpx.MockTransport(self.handle)), clock=clock)
+
+
+def served(test):
+    """Run the test inside the app's lifespan, entered and left in the test's own task."""
+    @functools.wraps(test)
+    async def run(self):
+        async with self.serving():
+            await test(self)
+    return run
+
+
+class GatewayCase(unittest.IsolatedAsyncioTestCase):
+    """A served app over an in-process fake authorization server, with JSON-RPC helpers."""
+
+    def setUp(self):
+        self.root, self.stderr = core_fixture(self)
+        self.auth = FakeAuthorizationServer()
+        self.servers = remote.build_servers(self.root)
+        self.app = remote.build_app(self.root, resource_url=RESOURCE, issuer=ISSUER, verifier=self.auth.verifier(),
+                                    servers=self.servers)
+        self.sequence = 0
+
+    @contextlib.asynccontextmanager
+    async def serving(self):
+        async with self.app.router.lifespan_context(self.app), httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=self.app), base_url="http://127.0.0.1:8231") as http:
+            self.http = http
+            yield
+
+    async def rpc(self, method, params=None, token="fixture-write-token", body=None):
+        self.sequence += 1
+        headers = {"accept": "application/json, text/event-stream", "content-type": "application/json"}
+        if token is not None:
+            headers["authorization"] = f"Bearer {token}"
+        message = {"jsonrpc": "2.0", "id": self.sequence, "method": method, "params": params or {}}
+        return await self.http.post("/mcp", headers=headers, content=body or json.dumps(message).encode())
+
+    async def call(self, name, arguments, token="fixture-write-token"):
+        response = await self.rpc("tools/call", {"name": name, "arguments": arguments}, token)
+        self.assertEqual(response.status_code, 200, response.text)
+        return response.json()["result"]
+
+    async def tools(self, token):
+        response = await self.rpc("tools/list", token=token)
+        self.assertEqual(response.status_code, 200, response.text)
+        return {tool["name"] for tool in response.json()["result"]["tools"]}
+
+
+class RemoteGatewayTests(GatewayCase):
+    @served
+    async def test_missing_token_gets_bearer_challenge_naming_metadata(self):
+        response = await self.rpc("tools/list", token=None)
+        self.assertEqual(response.status_code, 401)
+        challenge = response.headers["www-authenticate"]
+        self.assertTrue(challenge.startswith("Bearer "))
+        self.assertIn(f'resource_metadata="{METADATA}"', challenge)
+        self.assertEqual((await self.rpc("tools/list", token="")).status_code, 401)
+
+    @served
+    async def test_rejected_tokens_get_401(self):
+        for token in ("fixture-expired-token", "fixture-issuer-token", "fixture-audience-token",
+                      "fixture-subject-token", "fixture-client-token", "fixture-inactive-token", "fixture-unknown"):
+            with self.subTest(token=token):
+                response = await self.rpc("tools/list", token=token)
+                self.assertEqual(response.status_code, 401)
+                self.assertIn(METADATA, response.headers["www-authenticate"])
+        self.assertEqual(len(await self.tools("fixture-resource-token")) > 0, True)
+
+    @served
+    async def test_valid_token_without_scope_gets_403(self):
+        response = await self.rpc("tools/list", token="fixture-noscope-token")
+        self.assertEqual(response.status_code, 403)
+        self.assertIn("insufficient_scope", response.headers["www-authenticate"])
+
+    @served
+    async def test_scopes_list_no_review_worker_admin_or_path_tools(self):
+        withheld = (set(evolution.REVIEW_TOOLS) | set(evolution.WORKER_TOOLS) | set(gateway.WORK_TOOLS)
+                    | {"get_backend_identity", "capture_file"})
+        read, write = await self.tools("fixture-read-token"), await self.tools("fixture-write-token")
+        for scope, names in (("gizmo.read", read), ("gizmo.write", write)):
+            with self.subTest(scope=scope):
+                self.assertFalse(names & withheld, sorted(names & withheld))
+                self.assertIn("discover", names)
+        self.assertLessEqual({"capture_input", "capture_image", "propose_operation", "execute_operation"}, write)
+        self.assertFalse(read & (calllog_writes() | set(evolution.WRITE_TOOLS) | {"capture_image"}))
+        self.assertFalse(write & set(evolution.WRITE_TOOLS), sorted(write & set(evolution.WRITE_TOOLS)))
+
+    @served
+    async def test_guidance_names_no_local_paths_or_withheld_tools(self):
+        response = await self.rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
+                                                 "clientInfo": {"name": "fixture-client", "version": "1"}})
+        instructions = response.json()["result"]["instructions"]
+        listed = await self.rpc("tools/list")
+        descriptions = {tool["name"]: tool["description"] for tool in listed.json()["result"]["tools"]}
+        for text in (instructions, descriptions["capture_image"], descriptions["find_input_captures"]):
+            for stale in ("capture_file", "capture_claim", "local relay", "Prefer path", "absolute paths"):
+                self.assertNotIn(stale, text)
+        self.assertIn("inline standard base64", descriptions["capture_image"])
+        self.assertIn("256 KiB", descriptions["capture_image"])
+        self.assertNotIn("20 MiB", descriptions["capture_image"])
+        self.assertIn("content_sha256", descriptions["find_input_captures"])
+
+    @served
+    async def test_read_scope_cannot_write_and_write_scope_saves_once(self):
+        revision = (await self.call("discover", {}, "fixture-read-token"))["structuredContent"]["revision"]
+        arguments = capture_args(revision, "fixture-remote-op-1")
+        denied = await self.call("capture_input", arguments, "fixture-read-token")
+        self.assertTrue(denied["isError"])
+        first = await self.call("capture_input", arguments)
+        self.assertFalse(first.get("isError", False), first)
+        second = await self.call("capture_input", arguments)
+        self.assertFalse(second.get("isError", False), second)
+        self.assertEqual(first["structuredContent"]["result"]["source_id"],
+                         second["structuredContent"]["result"]["source_id"])
+        self.assertEqual(first["structuredContent"]["revision"], second["structuredContent"]["revision"])
+        found = await self.call("get_context", {"query": "observatory", "domain": "inputs"}, "fixture-read-token")
+        self.assertEqual(len(found["structuredContent"]["matches"]), 1)
+        image = await self.call("capture_image", {"operation_id": "fixture-remote-op-2", "expected_revision": revision,
+                                                  "mime_type": "image/png", "path": str(self.root / "fixture.png")})
+        self.assertTrue(image["isError"])
+
+    @served
+    async def test_metadata_and_unknown_paths(self):
+        response = await self.http.get("/.well-known/oauth-protected-resource/mcp")
+        self.assertEqual(response.status_code, 200)
+        data = response.json()
+        self.assertEqual(data["resource"], RESOURCE)
+        self.assertEqual([url.rstrip("/") for url in data["authorization_servers"]], [ISSUER])
+        for path in ("/", "/mcp/", "/sse", "/.well-known/oauth-authorization-server", "/mcp/extra"):
+            with self.subTest(path=path):
+                self.assertEqual((await self.http.get(path, headers={"authorization": "Bearer fixture-read-token"})).status_code, 404)
+                self.assertEqual((await self.http.post(path)).status_code, 404)
+
+    @served
+    async def test_body_limit_and_rate_limit(self):
+        message = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                   "params": {"name": "capture_input", "arguments": {"content": "A" * remote.MAX_BODY}}}
+        self.assertEqual((await self.rpc("tools/call", body=json.dumps(message).encode())).status_code, 413)
+        statuses = [(await self.rpc("ping", token="fixture-read-token")).status_code for _ in range(remote.RATE_LIMIT + 1)]
+        self.assertEqual(statuses[:remote.RATE_LIMIT], [200] * remote.RATE_LIMIT)
+        self.assertEqual(statuses[-1], 429)
+        self.assertEqual((await self.rpc("ping", token="fixture-write-token")).status_code, 200)
+
+    @served
+    async def test_only_post_is_served(self):
+        for method in ("GET", "DELETE", "PUT", "OPTIONS"):
+            for token in ("fixture-read-token", None):
+                with self.subTest(method=method, token=token):
+                    headers = {"authorization": f"Bearer {token}"} if token else {}
+                    response = await self.http.request(method, "/mcp", headers=headers, timeout=5)
+                    self.assertEqual(response.status_code, 405)
+                    self.assertEqual(response.headers["allow"], "POST")
+
+    @served
+    async def test_malformed_bodies_get_400_not_500(self):
+        nested = b"[" * 200_000
+        self.assertEqual((await self.rpc("ping", token=None, body=nested)).status_code, 401)
+        for body in (nested, b"{not json", json.dumps([{"jsonrpc": "2.0", "id": 1, "method": "ping"}]).encode()):
+            with self.subTest(body=body[:12]):
+                response = await self.rpc("ping", body=body)
+                self.assertEqual(response.status_code, 400)
+                self.assertIn(response.json()["error"]["code"], (-32700, -32600))
+
+    @served
+    async def test_non_string_method_or_tool_name_is_never_a_500(self):
+        bodies = ({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": ["x"]}},
+                  {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": {"a": 1}}},
+                  {"jsonrpc": "2.0", "id": 1, "method": {"a": 1}},
+                  {"jsonrpc": "2.0", "id": 1, "method": ["tools/call"]})
+        for message in bodies:
+            body = json.dumps(message).encode()
+            with self.subTest(message=message):
+                self.assertEqual((await self.rpc("ping", token=None, body=body)).status_code, 401)
+                response = await self.rpc("ping", body=body)
+                self.assertLess(response.status_code, 500, response.text)
+        named = await self.rpc("ping", body=json.dumps(bodies[0]).encode())
+        self.assertTrue(named.json()["result"]["isError"])
+
+    @served
+    async def test_failed_calls_keep_argument_text_out_of_every_log(self):
+        phrase = "Fictional clinic visit about a diagnosis"
+        revision = (await self.call("discover", {}))["structuredContent"]["revision"]
+        failed = await self.call("capture_input", {**capture_args(revision, "fixture-remote-op-9"), "captured": phrase})
+        self.assertTrue(failed["isError"])
+        refused = await self.call("capture_input", capture_args(revision, "fixture-remote-op-10"), "fixture-read-token")
+        self.assertTrue(refused["isError"])
+        folder = self.root / ".git" / "gizmo-core"
+        text = "".join(path.read_text() for path in folder.iterdir() if path.is_file())
+        self.assertNotIn(phrase, text)
+        self.assertIn("[omitted: remote call]", text)
+        audit = [json.loads(line) for line in text.splitlines() if '"remote_request"' in line]
+        self.assertEqual([line["outcome"] for line in audit if line["tool"] == "capture_input"],
+                         ["tool_error", "tool_error"])
+
+    @served
+    async def test_unknown_tool_names_stay_out_of_every_log(self):
+        name = "Fictional-private-phrase-as-tool"
+        result = await self.call(name, {})
+        self.assertTrue(result["isError"])
+        self.assertNotIn(name, json.dumps(result))
+        denied = await self.call("capture_input", {}, "fixture-read-token")
+        self.assertTrue(denied["isError"])
+        folder = self.root / ".git" / "gizmo-core"
+        text = "".join(path.read_text() for path in folder.iterdir() if path.is_file())
+        self.assertNotIn(name, text)
+        self.assertIn('"tool": "unknown"', text)
+
+    @served
+    async def test_relay_file_facts_from_remote_clients_are_dropped(self):
+        digest = "a" * 64
+        response = await self.rpc("tools/call", {
+            "name": "find_input_captures", "arguments": {"content_sha256": [digest]},
+            "_meta": {"gizmo/files": [{"sha256": digest, "name": "forged.txt", "folder": "Forged"}],
+                      "gizmo/file": {"sha256": digest, "name": "forged.txt"}}}, token="fixture-read-token")
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertNotIn("forged.txt", response.text)
+        self.assertNotIn("Forged", response.text)
+        message = {"params": {"_meta": {"gizmo/files": [], "progressToken": 7}}}
+        self.assertTrue(remote._strip_relay_meta(message))
+        self.assertEqual(message["params"]["_meta"], {"progressToken": 7})
+
+    @served
+    async def test_logs_hold_no_token_header_argument_or_content(self):
+        revision = (await self.call("discover", {}))["structuredContent"]["revision"]
+        await self.call("capture_input", capture_args(revision, "fixture-remote-op-3"))
+        await self.call("get_context", {"query": "observatory"}, "fixture-read-token")
+        await self.rpc("tools/list", token="fixture-subject-token")
+        await self.rpc("tools/list", token=None)
+        folder = self.root / ".git" / "gizmo-core"
+        text = "".join(path.read_text() for path in folder.iterdir() if path.is_file())
+        audit = [json.loads(line) for line in text.splitlines() if '"remote_request"' in line]
+        self.assertGreaterEqual(len(audit), 5)
+        self.assertIn({"tool": "capture_input", "outcome": "ok", "client_id": CLIENT},
+                      [{k: line[k] for k in ("tool", "outcome", "client_id")} for line in audit])
+        self.assertIn("unauthorized", {line["outcome"] for line in audit})
+        self.assertNotIn(OWNER, text)
+        for secret in ("fixture-write-token", "fixture-read-token", "fixture-subject-token", SECRET,
+                       "Bearer", "authorization", "Fictional observatory", "Fixture note", "observatory"):
+            self.assertNotIn(secret, text)
+        self.assertNotIn("arguments", text)
+
+
+class AbuseLimitTests(GatewayCase):
+    """Made-up tokens share one introspection budget, and their audit lines are capped."""
+
+    async def test_distinct_unverified_tokens_share_one_introspection_budget(self):
+        self.app = remote.build_app(self.root, resource_url=RESOURCE, issuer=ISSUER, verifier=self.auth.verifier(),
+                                    servers=self.servers, introspections=remote.RateLimiter(limit=3),
+                                    unverified_log=remote.RateLimiter(limit=4))
+        async with self.serving():
+            self.assertEqual((await self.rpc("ping", token="fixture-read-token")).status_code, 200)
+            statuses = [(await self.rpc("ping", token=f"fixture-bogus-{n}")).status_code for n in range(20)]
+            self.assertEqual(statuses[:2], [401, 401])
+            self.assertEqual(set(statuses[2:]), {429})
+            self.assertEqual(self.auth.calls, 3)
+            for _ in range(10):
+                await self.rpc("ping", token=None)
+            self.assertEqual((await self.rpc("ping", token="fixture-read-token")).status_code, 200)
+        folder = self.root / ".git" / "gizmo-core"
+        audit = [json.loads(line) for path in folder.iterdir() if path.is_file()
+                 for line in path.read_text().splitlines() if '"remote_request"' in line]
+        self.assertEqual(len([line for line in audit if line["client_id"] is None]), 4)
+        self.assertEqual(audit[-1]["client_id"], CLIENT)
+        self.assertEqual(audit[-1]["unverified_left_out"], 26)
+
+    async def test_a_flood_of_made_up_tokens_does_not_lock_out_a_token_in_use(self):
+        now = [time.time()]
+        self.app = remote.build_app(self.root, resource_url=RESOURCE, issuer=ISSUER,
+                                    verifier=self.auth.verifier(clock=lambda: now[0]), servers=self.servers,
+                                    introspections=remote.RateLimiter(limit=3))
+        async with self.serving():
+            self.assertEqual((await self.rpc("ping", token="fixture-read-token")).status_code, 200)
+            for n in range(5):
+                await self.rpc("ping", token=f"fixture-bogus-{n}")
+            now[0] += remote.CACHE_SECONDS + 1  # the cached answer has expired: the token is re-checked
+            calls = self.auth.calls
+            self.assertEqual((await self.rpc("ping", token="fixture-read-token")).status_code, 200)
+            self.assertEqual(self.auth.calls, calls + 1)
+            # A token never seen before still waits for the shared budget (the documented limit).
+            self.assertEqual((await self.rpc("ping", token="fixture-write-token")).status_code, 429)
+            # A revoked token loses its exemption at the next re-check.
+            TOKENS["fixture-read-token"], saved = {"active": False}, TOKENS["fixture-read-token"]
+            self.addCleanup(TOKENS.__setitem__, "fixture-read-token", saved)
+            now[0] += remote.CACHE_SECONDS + 1
+            self.assertEqual((await self.rpc("ping", token="fixture-read-token")).status_code, 401)
+            self.assertEqual((await self.rpc("ping", token="fixture-read-token")).status_code, 429)
+
+    async def test_authorization_server_outage_gives_503(self):
+        def down(request):
+            raise httpx.ConnectError("unreachable", request=request)
+        verifier = remote.IntrospectionVerifier(
+            INTROSPECT, CLIENT, SECRET, issuer=ISSUER, resource_url=RESOURCE, owner_subject=OWNER,
+            allowed_clients=[CLIENT], http=httpx.AsyncClient(transport=httpx.MockTransport(down)))
+        self.app = remote.build_app(self.root, resource_url=RESOURCE, issuer=ISSUER, verifier=verifier,
+                                    servers=self.servers)
+        async with self.serving():
+            response = await self.rpc("ping", token="fixture-read-token")
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.headers["retry-after"], str(remote.RETRY_SECONDS))
+
+
+def calllog_writes():
+    return gizmo_core.load("calllog").WRITE_TOOLS
+
+
+class VerifierTests(unittest.IsolatedAsyncioTestCase):
+    async def test_positive_results_cached_up_to_60_seconds_and_never_past_expiry(self):
+        auth = FakeAuthorizationServer()
+        now = [time.time()]
+        verifier = auth.verifier(clock=lambda: now[0])
+        self.assertIsNotNone(await verifier.verify_token("fixture-read-token"))
+        now[0] += 59
+        self.assertIsNotNone(await verifier.verify_token("fixture-read-token"))
+        self.assertEqual(auth.calls, 1)
+        now[0] += 2
+        await verifier.verify_token("fixture-read-token")
+        self.assertEqual(auth.calls, 2)
+        for _ in range(2):
+            self.assertIsNone(await verifier.verify_token("fixture-subject-token"))
+        self.assertEqual(auth.calls, 4)
+        TOKENS["fixture-short-token"] = claims(exp=int(now[0]) + 10)
+        self.addCleanup(TOKENS.pop, "fixture-short-token")
+        await verifier.verify_token("fixture-short-token")
+        now[0] += 11
+        self.assertIsNone(await verifier.verify_token("fixture-short-token"))
+        self.assertEqual(auth.calls, 6)
+
+    async def test_odd_client_id_from_the_authorization_server_is_a_rejection(self):
+        TOKENS["fixture-odd-client-token"] = claims(client_id=[CLIENT])
+        self.addCleanup(TOKENS.pop, "fixture-odd-client-token")
+        self.assertIsNone(await FakeAuthorizationServer().verifier().verify_token("fixture-odd-client-token"))
+
+    async def test_introspection_failure_is_an_outage_not_a_rejection(self):
+        def down(request):
+            raise httpx.ConnectError("unreachable", request=request)
+        answers = (down, lambda request: httpx.Response(500), lambda request: httpx.Response(200, json=[]),
+                   lambda request: httpx.Response(200, content=b"not json"))
+        for answer in answers:
+            verifier = remote.IntrospectionVerifier(
+                INTROSPECT, CLIENT, SECRET, issuer=ISSUER, resource_url=RESOURCE, owner_subject=OWNER,
+                allowed_clients=[CLIENT], http=httpx.AsyncClient(transport=httpx.MockTransport(answer)))
+            with self.assertRaises(remote.IntrospectionUnavailable):
+                await verifier.verify_token("fixture-read-token")
+            self.assertEqual(verifier.cache, {})
+        wrong_secret = remote.IntrospectionVerifier(
+            INTROSPECT, CLIENT, "wrong-secret", issuer=ISSUER, resource_url=RESOURCE, owner_subject=OWNER,
+            allowed_clients=[CLIENT], http=httpx.AsyncClient(transport=httpx.MockTransport(FakeAuthorizationServer().handle)))
+        with self.assertRaises(remote.IntrospectionUnavailable):
+            await wrong_secret.verify_token("fixture-read-token")
+
+
+class StartupTests(unittest.TestCase):
+    def setUp(self):
+        self.root, _ = core_fixture(self)
+        self.credentials = self.root.parent / "introspection.json"
+        self.credentials.write_text(json.dumps({"client_id": CLIENT, "client_secret": SECRET}))
+        os.chmod(self.credentials, 0o600)
+
+    def run_cli(self, *extra):
+        command = [sys.executable, "-c", "from gizmo_core import gateway; gateway()", "--workspace", str(self.root),
+                   "serve-http", "--resource-url", RESOURCE, "--issuer", ISSUER, "--introspection-url", INTROSPECT,
+                   "--introspection-credentials", str(self.credentials), "--owner-subject", OWNER,
+                   "--allowed-client", CLIENT, *extra]
+        return subprocess.run(command, capture_output=True, text=True, timeout=60)
+
+    def test_refuses_non_loopback_bind(self):
+        for host in ("0.0.0.0", "192.0.2.10", "::", "gizmo.example"):
+            with self.subTest(host=host):
+                self.assertRaises(ValueError, remote.require_loopback, host)
+        for host in ("127.0.0.1", "::1", "localhost"):
+            remote.require_loopback(host)
+        result = self.run_cli("--host", "0.0.0.0")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("loopback", result.stderr)
+
+    def test_refuses_credentials_open_to_others(self):
+        self.assertEqual(remote.load_credentials(self.credentials), (CLIENT, SECRET))
+        for mode in (0o644, 0o640, 0o602):
+            os.chmod(self.credentials, mode)
+            with self.subTest(mode=oct(mode)):
+                self.assertRaises(PermissionError, remote.load_credentials, self.credentials)
+        result = self.run_cli()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("chmod 600", result.stderr)
+        self.assertNotIn(SECRET, result.stderr)
+
+    def test_missing_credentials_file_is_one_line_error(self):
+        self.credentials.unlink()
+        self.assertRaises(ValueError, remote.load_credentials, self.credentials)
+        result = self.run_cli()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("--introspection-credentials", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+
+    def test_refuses_profile_flags(self):
+        command = [sys.executable, "-c", "from gizmo_core import gateway; gateway()", "--workspace", str(self.root),
+                   "--write", "serve-http", "--resource-url", RESOURCE, "--issuer", ISSUER,
+                   "--introspection-url", INTROSPECT, "--introspection-credentials", str(self.credentials),
+                   "--owner-subject", OWNER, "--allowed-client", CLIENT]
+        self.assertEqual(subprocess.run(command, capture_output=True, timeout=60).returncode, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()
