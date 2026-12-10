@@ -310,7 +310,8 @@ class JWTVerifier:
         self.clock = clock
         self.keys = {}  # kid -> (PyJWK, the alg the key set declares for it, or None)
         self.attempted = None  # when keys were last fetched, successfully or not
-        self.failed = False
+        self.failed = False  # whether that fetch failed
+        self.fetching = asyncio.Lock()  # requests that need a fetch wait for the one in flight
 
     def vouched(self, token):
         """Every token is checked locally, so none needs the introspection budget."""
@@ -353,11 +354,21 @@ class JWTVerifier:
                 keys[entry["kid"]] = (jwt.PyJWK(entry), entry.get("alg"))
             except (jwt.PyJWKError, jwt.InvalidKeyError, ValueError, TypeError):
                 continue
+        if not keys:
+            # An empty or unusable answer is an outage, not a rotation: keep the keys that work.
+            raise AuthorizationUnavailable("the key set has no usable signing keys")
         self.keys = keys
 
     async def _key(self, kid, now):
-        """The key for kid, refetching the key set at most once a minute. None if it isn't published."""
-        if kid not in self.keys:
+        """The key for kid, refetching the key set at most once a minute. None if it isn't published.
+
+        Raises AuthorizationUnavailable when kid is unknown and the last fetch, within the minute, failed:
+        the key may well exist, so that is an outage, not a rejection."""
+        if kid in self.keys:
+            return self.keys[kid]
+        async with self.fetching:  # a request arriving mid-fetch waits for that fetch's outcome
+            if kid in self.keys:
+                return self.keys[kid]
             if self.attempted is None or now - self.attempted >= KEY_REFRESH_SECONDS:
                 self.attempted = now
                 try:
@@ -365,10 +376,9 @@ class JWTVerifier:
                     self.failed = False
                 except (httpx.HTTPError, ValueError, AuthorizationUnavailable):
                     self.failed = True
-                    raise AuthorizationUnavailable("the signing keys could not be fetched") from None
-            elif self.failed and not self.keys:
+            if self.failed:
                 raise AuthorizationUnavailable("the signing keys could not be fetched")
-        return self.keys.get(kid)
+            return self.keys.get(kid)
 
     async def verify_token(self, token):
         """The AccessToken, or None for a rejected token. Raises AuthorizationUnavailable when the keys

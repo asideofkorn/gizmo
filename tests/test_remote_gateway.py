@@ -1,6 +1,7 @@
 """serve-http: OAuth-protected Streamable HTTP for hosted connectors, against a fake authorization server."""
 
 import argparse
+import asyncio
 import base64
 import contextlib
 import functools
@@ -581,6 +582,53 @@ class JWTVerifierTests(unittest.IsolatedAsyncioTestCase):
             await verifier.verify_token(signed(okta_claims()))
         self.assertEqual(keys.calls, calls)  # no second fetch within the minute
         self.assertIs(remote.IntrospectionUnavailable, remote.AuthorizationUnavailable)
+
+    async def test_requests_during_a_key_fetch_wait_for_its_outcome(self):
+        keys = FakeKeyServer()
+        slow = keys.handle
+
+        async def handle(request):
+            await asyncio.sleep(0.05)
+            return slow(request)
+
+        verifier = remote.JWTVerifier(issuer=ISSUER, resource_url=RESOURCE, owner_subject=OWNER, allowed_clients=[CLIENT],
+                                      http=httpx.AsyncClient(transport=httpx.MockTransport(handle)))
+        results = await asyncio.gather(*[verifier.verify_token(signed(okta_claims())) for _ in range(3)])
+        self.assertTrue(all(result is not None for result in results), results)
+        self.assertEqual(keys.calls, 2)  # one discovery and one key fetch for all three
+        keys.down = True
+        outage = remote.JWTVerifier(issuer=ISSUER, resource_url=RESOURCE, owner_subject=OWNER, allowed_clients=[CLIENT],
+                                    http=httpx.AsyncClient(transport=httpx.MockTransport(handle)))
+        results = await asyncio.gather(*[outage.verify_token(signed(okta_claims())) for _ in range(3)],
+                                       return_exceptions=True)
+        self.assertTrue(all(isinstance(result, remote.AuthorizationUnavailable) for result in results), results)
+
+    async def test_a_failed_refetch_is_an_outage_for_unknown_keys_all_minute(self):
+        keys = FakeKeyServer()
+        now = [time.time()]
+        verifier = keys.verifier(clock=lambda: now[0])
+        good = signed(okta_claims())
+        self.assertIsNotNone(await verifier.verify_token(good))
+        now[0] += remote.KEY_REFRESH_SECONDS
+        keys.down = True
+        rotated = signed(okta_claims(), key=OTHER_KEY, kid="fixture-rotated")
+        for _ in range(2):
+            with self.assertRaises(remote.AuthorizationUnavailable):
+                await verifier.verify_token(rotated)
+        self.assertIsNotNone(await verifier.verify_token(good))  # a known key still works
+
+    async def test_an_empty_key_set_answer_keeps_the_working_keys(self):
+        keys = FakeKeyServer()
+        now = [time.time()]
+        verifier = keys.verifier(clock=lambda: now[0])
+        good = signed(okta_claims())
+        self.assertIsNotNone(await verifier.verify_token(good))
+        now[0] += remote.KEY_REFRESH_SECONDS
+        working, keys.keys = keys.keys, []
+        with self.assertRaises(remote.AuthorizationUnavailable):
+            await verifier.verify_token(signed(okta_claims(), key=OTHER_KEY, kid="fixture-junk"))
+        keys.keys = working
+        self.assertIsNotNone(await verifier.verify_token(good))
 
     async def test_explicit_jwks_url_skips_discovery(self):
         keys = FakeKeyServer()
