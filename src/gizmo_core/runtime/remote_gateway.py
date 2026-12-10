@@ -3,8 +3,14 @@
 The endpoint binds to loopback only; an operator publishes it behind a TLS-terminating tunnel or
 proxy. Every MCP request carries a bearer token checked by RFC 7662 introspection at the configured
 authorization server. A token's scope selects an existing profile: gizmo.read the read profile,
-gizmo.write the --write --apply profile. Operator review, worker, administrative and path-based file
-tools are never served. Each request leaves one content-free audit line in the call log.
+gizmo.write the --write --apply profile. Operator review, worker, evolution write, administrative and
+path-based file tools are never served. Only POST is accepted.
+
+Abuse limits: tokens the server hasn't verified in the last minute share one introspection budget, so
+made-up tokens can't flood the authorization server; verified tokens get their own per-token limit.
+Each request leaves one content-free audit line in the call log, and lines for requests without a
+verified token are capped per minute, with a count of those left out. An unreachable authorization
+server gives 503, not 401, so connectors retry instead of signing the owner out.
 """
 import asyncio
 import collections
@@ -24,6 +30,7 @@ from mcp.server.auth.provider import AccessToken
 from mcp.server.auth.routes import build_resource_metadata_url, create_protected_resource_routes
 from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
 from starlette.applications import Starlette
+from starlette.authentication import AuthenticationError
 from starlette.datastructures import Headers
 from starlette.middleware.authentication import AuthenticationMiddleware
 from starlette.responses import JSONResponse, Response
@@ -39,8 +46,11 @@ MCP_PATH = "/mcp"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8231
 MAX_BODY = 256 * 1024
-RATE_LIMIT = 60  # requests per token per RATE_WINDOW seconds
+RATE_LIMIT = 60  # requests per verified token per RATE_WINDOW seconds
 RATE_WINDOW = 60.0
+INTROSPECTION_LIMIT = 30  # introspection calls per RATE_WINDOW, shared by all unverified tokens
+UNVERIFIED_LOG_LIMIT = 60  # audit lines per RATE_WINDOW for requests without a verified token
+RETRY_SECONDS = 30  # Retry-After when the authorization server can't answer
 CACHE_SECONDS = 60
 INTROSPECTION_TIMEOUT = 10.0
 READ_SCOPE, WRITE_SCOPE = "gizmo.read", "gizmo.write"
@@ -51,9 +61,38 @@ KNOWN_METHODS = {"initialize", "notifications/initialized", "ping", "tools/list"
 
 
 def withheld_tools():
-    """Tools no remote scope serves: operator review, workers, administration and path-based files."""
-    return (set(evolution.REVIEW_TOOLS) | set(evolution.WORKER_TOOLS) | set(gateway.WORK_TOOLS)
-            | ADMIN_TOOLS | PATH_FILE_TOOLS)
+    """Tools no remote scope serves: operator review, workers, evolution writes, administration and
+    path-based files."""
+    return (set(evolution.REVIEW_TOOLS) | set(evolution.WORKER_TOOLS) | set(evolution.WRITE_TOOLS)
+            | set(gateway.WORK_TOOLS) | ADMIN_TOOLS | PATH_FILE_TOOLS)
+
+
+# Local guidance that doesn't hold over HTTP: (text, replacement). Each text must be present, so a
+# change to the local wording fails the tests instead of leaving stale advice for hosted assistants.
+REMOTE_INSTRUCTIONS = (
+    ("For a whole file, such as a contacts export, use capture_file once. ", ""),
+    ("Evolution mutations use their own evolution revision, not the Core revision. ", ""),
+    (" capture_claim may nominate a genuine contract gap; promotion is a separate reviewed operation.", ""),
+)
+REMOTE_DESCRIPTIONS = {
+    "capture_image": (("Prefer path (an absolute local path, such as a chat upload): the local relay reads the "
+                       "file and sends its bytes, so they never pass through you. Otherwise supply inline "
+                       "standard base64.",
+                       "Supply the bytes as inline standard base64; this connection can't read local paths."),),
+    "find_input_captures": (("Before importing files, pass their absolute paths as paths: the local relay sends "
+                             "only each file's SHA-256, and each fingerprint lists the inputs that already hold "
+                             "those bytes, so skip those.",
+                             "Before importing files, look each one up by content_sha256 and skip those already "
+                             "saved; this connection can't read local paths."),),
+}
+
+
+def _rewrite(text, changes):
+    for old, new in changes:
+        if old not in text:
+            raise ValueError(f"Remote guidance is out of date: {old[:40]!r} is no longer in the local text.")
+        text = text.replace(old, new)
+    return text
 
 
 def _trim(url):
@@ -76,7 +115,11 @@ def require_loopback(host):
 def load_credentials(path):
     """Introspection client ID and secret from an owner-only JSON file."""
     path = Path(path).expanduser()
-    info = os.stat(path)
+    try:
+        info = os.stat(path)
+    except OSError:
+        raise ValueError("The introspection credentials file can't be read; check "
+                         "--introspection-credentials.") from None
     if not stat.S_ISREG(info.st_mode):
         raise ValueError("The introspection credentials must be a regular file.")
     if info.st_mode & 0o077:
@@ -107,6 +150,10 @@ def _check_url(url, name, *, path=None):
     return url
 
 
+class IntrospectionUnavailable(AuthenticationError):
+    """The authorization server didn't answer usably: an outage or misconfiguration, not a bad token."""
+
+
 class IntrospectionVerifier:
     """mcp TokenVerifier that accepts only the owner's active tokens from allowed clients (RFC 7662)."""
 
@@ -133,9 +180,11 @@ class IntrospectionVerifier:
             if self.http is None:
                 await client.aclose()
         if response.status_code != 200:
-            return None
+            raise IntrospectionUnavailable("introspection answered with an error status")
         data = response.json()
-        return data if isinstance(data, dict) else None
+        if not isinstance(data, dict):
+            raise IntrospectionUnavailable("introspection answered with something other than an object")
+        return data
 
     def _accept(self, token, data, now):
         if data.get("active") is not True or not isinstance(data.get("iss"), str):
@@ -158,7 +207,13 @@ class IntrospectionVerifier:
         return AccessToken(token=token, client_id=data["client_id"], scopes=scopes, expires_at=expires,
                            resource=self.resource, subject=data["sub"], claims={"iss": self.issuer})
 
+    def cached(self, token):
+        """Whether the token was verified recently enough to be answered without introspection."""
+        entry = self.cache.get(hashlib.sha256(token.encode()).hexdigest())
+        return entry is not None and self.clock() < entry[1]
+
     async def verify_token(self, token):
+        """The AccessToken, or None for a rejected token. Raises IntrospectionUnavailable on an outage."""
         key = hashlib.sha256(token.encode()).hexdigest()
         now = self.clock()
         cached = self.cache.get(key)
@@ -169,8 +224,8 @@ class IntrospectionVerifier:
         try:
             data = await self._introspect(token)
         except (httpx.HTTPError, ValueError):
-            return None
-        accepted = self._accept(token, data, now) if data is not None else None
+            raise IntrospectionUnavailable("introspection failed") from None
+        accepted = self._accept(token, data, now)
         if accepted is not None:
             for stale in [k for k, (_, until) in self.cache.items() if until <= now]:
                 del self.cache[stale]
@@ -206,8 +261,13 @@ def build_servers(root):
         WRITE_SCOPE: gateway.build_server(root, True, True, client_label="remote-http", can_review=False),
     }
     for server in servers.values():
-        for name in withheld_tools() & set(server._tool_manager._tools):
+        tools = server._tool_manager._tools
+        for name in withheld_tools() & set(tools):
             server.remove_tool(name)
+        server._mcp_server.instructions = _rewrite(server._mcp_server.instructions, REMOTE_INSTRUCTIONS)
+        for name, changes in REMOTE_DESCRIPTIONS.items():
+            if name in tools:
+                tools[name].description = _rewrite(tools[name].description, changes)
     return servers
 
 
@@ -217,16 +277,32 @@ def _bearer(scope):
 
 
 def _outcome(status):
-    return {401: "unauthorized", 403: "forbidden", 413: "too_large", 429: "rate_limited"}.get(
-        status, "ok" if status < 400 else "error")
+    return {400: "bad_request", 401: "unauthorized", 403: "forbidden", 405: "method_not_allowed",
+            413: "too_large", 429: "rate_limited", 503: "unavailable"}.get(status, "ok" if status < 400 else "error")
 
 
-def _called(body, tools):
-    """(method, tool) from a JSON-RPC body, limited to known names so no argument text is kept."""
+def _parse(body):
+    """The JSON-RPC message, or None when the body isn't JSON (including nesting too deep to decode)."""
     try:
-        message = json.loads(body)
-    except ValueError:
-        return None, None
+        return json.loads(body)
+    except (ValueError, RecursionError):
+        return None
+
+
+def _strip_relay_meta(message):
+    """Drop gizmo/ keys from params._meta: locally the relay vouches for them; a remote client can't."""
+    params = message.get("params")
+    meta = params.get("_meta") if isinstance(params, dict) else None
+    if not isinstance(meta, dict):
+        return False
+    relay = [key for key in meta if isinstance(key, str) and key.startswith("gizmo/")]
+    for key in relay:
+        del meta[key]
+    return bool(relay)
+
+
+def _called(message, tools):
+    """(method, tool) from a JSON-RPC message, limited to known names so no argument text is kept."""
     if not isinstance(message, dict):
         return None, None
     method = message.get("method")
@@ -247,20 +323,37 @@ class _ASGI:
         await self.app(scope, receive, send)
 
 
-def build_app(root, *, resource_url, issuer, verifier, servers=None, limiter=None, log=None):
-    """The Starlette app: metadata, the authenticated /mcp endpoint and 404 for anything else."""
+def _jsonrpc(message_id, **fields):
+    return JSONResponse({"jsonrpc": "2.0", "id": message_id, **fields})
+
+
+def build_app(root, *, resource_url, issuer, verifier, servers=None, limiter=None, introspections=None,
+              unverified_log=None, log=None):
+    """The Starlette app: metadata, the authenticated /mcp endpoint and 404 for anything else.
+
+    limiter counts requests per verified token; introspections is the budget shared by tokens not
+    verified in the last minute; unverified_log caps audit lines for requests without a verified token."""
     resource_url = _check_url(resource_url, "--resource-url", path=MCP_PATH)
     servers = servers or build_servers(root)
     limiter = limiter or RateLimiter()
+    introspections = introspections or RateLimiter(limit=INTROSPECTION_LIMIT)
+    unverified_log = unverified_log or RateLimiter(limit=UNVERIFIED_LOG_LIMIT)
     log = log or calllog.CallLog(root, workspace=gateway.workspace_id(root), profile="remote-http",
                                  core_version=VERSION, client_label="remote-http")
     managers = {scope: StreamableHTTPSessionManager(server._mcp_server, stateless=True, json_response=True,
                                                     max_request_body_size=MAX_BODY)
                 for scope, server in servers.items()}
-    tools = set().union(*(server._tool_manager._tools for server in servers.values()))
+    served = {scope: set(server._tool_manager._tools) for scope, server in servers.items()}
+    tools = set().union(*served.values())
     metadata_url = build_resource_metadata_url(resource_url)
+    left_out = {"count": 0}
 
     async def dispatch(scope, receive, send):
+        """Runs only for a verified token: per-token limit, scope, then checks the SDK shouldn't see."""
+        token = scope["user"].access_token
+        if not limiter.allow(hashlib.sha256(token.token.encode()).hexdigest()):
+            await Response(status_code=429, headers={"retry-after": str(int(RATE_WINDOW))})(scope, receive, send)
+            return
         granted = scope["auth"].scopes
         chosen = WRITE_SCOPE if WRITE_SCOPE in granted else READ_SCOPE if READ_SCOPE in granted else None
         if chosen is None:
@@ -269,10 +362,27 @@ def build_app(root, *, resource_url, issuer, verifier, servers=None, limiter=Non
             await JSONResponse({"error": "insufficient_scope"}, status_code=403,
                                headers={"www-authenticate": challenge})(scope, receive, send)
             return
+        message = scope["gizmo.message"]
+        if not isinstance(message, dict):
+            # Unparseable or a batch: answer here, so the SDK never decodes a body this module couldn't.
+            error = ({"code": -32700, "message": "Parse error"} if message is None
+                     else {"code": -32600, "message": "Send one JSON-RPC message per request."})
+            await JSONResponse({"jsonrpc": "2.0", "id": None, "error": error}, status_code=400)(scope, receive, send)
+            return
+        if message.get("method") == "tools/call":
+            params = message.get("params") if isinstance(message.get("params"), dict) else {}
+            if params.get("name") not in served[chosen]:
+                # Answered here so the caller's tool name never reaches the problems log.
+                await _jsonrpc(message.get("id"), result={
+                    "content": [{"type": "text", "text": "Unknown tool; use tools/list."}],
+                    "isError": True})(scope, receive, send)
+                return
         await managers[chosen].handle_request(scope, receive, send)
 
-    authenticated = AuthenticationMiddleware(RequireAuthMiddleware(dispatch, [], metadata_url),
-                                             backend=BearerAuthBackend(verifier))
+    authenticated = AuthenticationMiddleware(
+        RequireAuthMiddleware(dispatch, [], metadata_url), backend=BearerAuthBackend(verifier),
+        on_error=lambda _conn, _exc: JSONResponse({"error": "temporarily_unavailable"}, status_code=503,
+                                                  headers={"retry-after": str(RETRY_SECONDS)}))
 
     async def endpoint(scope, receive, send):
         started = time.monotonic()
@@ -286,6 +396,10 @@ def build_app(root, *, resource_url, issuer, verifier, servers=None, limiter=Non
             await send(message)
 
         try:
+            if scope["method"] != "POST":
+                # Stateless JSON mode has no stream to offer, and a GET would otherwise hang open.
+                await Response(status_code=405, headers={"allow": "POST"})(scope, receive, sent)
+                return
             declared = Headers(scope=scope).get("content-length")
             too_large = declared is not None and declared.isdigit() and int(declared) > MAX_BODY
             more = not too_large
@@ -301,10 +415,15 @@ def build_app(root, *, resource_url, issuer, verifier, servers=None, limiter=Non
             if too_large:
                 await Response(status_code=413)(scope, receive, sent)
                 return
-            audit["method"], audit["tool"] = _called(body, tools)
-            if not limiter.allow(hashlib.sha256(_bearer(scope).encode()).hexdigest()):
+            parsed = _parse(body)
+            audit["method"], audit["tool"] = _called(parsed, tools)
+            bearer = _bearer(scope)
+            if bearer and not verifier.cached(bearer) and not introspections.allow("introspection"):
                 await Response(status_code=429, headers={"retry-after": str(int(RATE_WINDOW))})(scope, receive, sent)
                 return
+            if isinstance(parsed, dict) and _strip_relay_meta(parsed):
+                body = json.dumps(parsed).encode()
+            scope["gizmo.message"] = parsed
             replayed = False
 
             async def replay():
@@ -318,11 +437,17 @@ def build_app(root, *, resource_url, issuer, verifier, servers=None, limiter=Non
         finally:
             user = scope.get("user")
             token = getattr(user, "access_token", None)
-            log.write({"event": "remote_request", "client_id": getattr(token, "client_id", None),
-                       "subject_hash": (hashlib.sha256(token.subject.encode()).hexdigest()[:16]
-                                        if token is not None and token.subject else None),
-                       "method": audit["method"], "tool": audit["tool"], "outcome": _outcome(status["code"]),
-                       "status": status["code"], "duration_ms": round((time.monotonic() - started) * 1000, 1)})
+            if token is not None or unverified_log.allow("log"):
+                line = {"event": "remote_request", "client_id": getattr(token, "client_id", None),
+                        "subject_hash": (hashlib.sha256(token.subject.encode()).hexdigest()[:16]
+                                         if token is not None and token.subject else None),
+                        "method": audit["method"], "tool": audit["tool"], "outcome": _outcome(status["code"]),
+                        "status": status["code"], "duration_ms": round((time.monotonic() - started) * 1000, 1)}
+                if left_out["count"]:
+                    line["unverified_left_out"], left_out["count"] = left_out["count"], 0
+                log.write(line)
+            else:
+                left_out["count"] += 1
 
     @contextlib.asynccontextmanager
     async def lifespan(_app):
@@ -336,6 +461,7 @@ def build_app(root, *, resource_url, issuer, verifier, servers=None, limiter=Non
               Route(MCP_PATH, endpoint=_ASGI(endpoint))]
     app = Starlette(routes=routes, lifespan=lifespan)
     app.router.redirect_slashes = False
+    app.state.call_log = log
     return app
 
 
@@ -351,6 +477,7 @@ def serve(args):
                                      resource_url=args.resource_url, owner_subject=args.owner_subject,
                                      allowed_clients=args.allowed_client)
     app = build_app(args.workspace, resource_url=args.resource_url, issuer=args.issuer, verifier=verifier)
+    app.state.call_log.write({"event": "start", "mode": "serve-http"})
     gateway._emit({"event": "start", "workspace": gateway.workspace_id(args.workspace), "profile": "remote-http",
                    "version": gateway.DESCRIPTION, "mode": "serve-http"})
     asyncio.run(uvicorn.Server(uvicorn.Config(app, host=host, port=args.port, log_level="warning",
