@@ -839,7 +839,8 @@ class Core:
         return {"source_id": source_id, "revision": receipt["revision"], "original_image": original,
                 "original_integrity": "verified", "data_base64": base64.b64encode(raw).decode("ascii")}
 
-    def capture_file(self, operation_id: str, expected_revision: str, content: str | None = None,
+    def capture_file(self, operation_id: str, expected_revision: str,
+                     content: str | dict[str, Any] | list[Any] | None = None,
                      path: str | None = None, filename: str | None = None, title: str | None = None,
                      author: str | None = None, captured: str | None = None, tags: list[str] | None = None,
                      sensitivity: Sensitivity = "normal", source_ref: str | None = None) -> dict[str, Any]:
@@ -850,6 +851,7 @@ class Core:
         path. Core recognises the format; for contacts (vCard) it creates one entity handle per card with
         its emails and phones as identity keys, and flags likely duplicates in possible_same_as instead of
         merging them. Other formats are kept and searchable. An omitted original date remains unknown.
+        A JSON file sent as an object or array rather than its text is kept as JSON text.
 
         filename is the name to show: the chat's when given, else the file's own. When Core or the local relay
         read the file, original_filename and source_folder record its own name and the one folder it sits in
@@ -862,6 +864,8 @@ class Core:
         _required(operation_id, "operation ID")
         if (content is None) == (path is None):
             raise ValueError("Send either the file's content or its path, not both.")
+        if isinstance(content, (dict, list)):
+            content = json.dumps(content, ensure_ascii=False, indent=2) + "\n"
         origin = None
         if path is not None:
             _required(path, "path")

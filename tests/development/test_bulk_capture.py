@@ -1,4 +1,5 @@
 """Core 0.7.0: bulk capture of a whole file (DR-017 build step 2). All names are fictional."""
+import asyncio
 import json
 import os
 from pathlib import Path
@@ -203,6 +204,24 @@ class PathTests(Base):
         with self.assertRaises(ValueError):
             self.core.capture_file(operation_id="op-y", content="x", path=str(self.write("a.txt")),
                                    expected_revision=self.rev())
+
+
+class StructuredContentTests(Base):
+    def test_json_file_sent_as_an_object_is_kept_as_json_text(self):
+        server = gateway.build_server(self.root, writable=True, can_execute=False)
+        data = {"people": [{"name": "Jordan Lee", "city": "Berkeley"}, {"name": "Sam Okafor", "city": "Oakland"}]}
+        args = {"operation_id": "op-json", "expected_revision": self.rev(), "content": data,
+                "filename": "people.json"}
+        asyncio.run(server.call_tool("capture_file", args))
+        hits = self.core.get_context("Jordan Berkeley", domain="inputs")["matches"]
+        self.assertEqual(len(hits), 1)
+        self.assertEqual((hits[0]["filename"], hits[0]["format"]), ("people.json", "json"))
+        self.assertEqual(json.loads(hits[0]["excerpt"]), data)
+
+    def test_list_content_is_kept_as_json_text(self):
+        rows = [{"a": 1}, {"a": 2}]
+        result = self.capture(op="op-list", content=rows, filename="rows.json")["result"]
+        self.assertEqual((result["format"], result["items"]), ("json", 2))
 
 
 class GatewayTests(unittest.TestCase):
