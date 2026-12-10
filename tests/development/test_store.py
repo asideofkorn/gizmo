@@ -1,9 +1,11 @@
 import concurrent.futures
+import os
 from pathlib import Path
 import subprocess
 import tempfile
 import threading
 import unittest
+from unittest import mock
 
 from store import Conflict, Store
 
@@ -21,6 +23,18 @@ def workspace(root):
 
 
 class StoreTests(unittest.TestCase):
+    def test_git_keeps_config_file_choice_and_drops_other_git_variables(self):
+        # A sandbox points Git's global config away from the home folder; Core must not undo that.
+        config = self.root / "fixture-global.gitconfig"
+        config.write_text("[user]\n\tname = Fixture Global\n")
+        outside = {"GIT_CONFIG_GLOBAL": str(config), "GIT_CONFIG_NOSYSTEM": "1", "GIT_DIR": "/nonexistent",
+                   "GIT_CONFIG_PARAMETERS": "'user.name'='Injected'"}
+        with mock.patch.dict(os.environ, outside):
+            name = self.store._git("config", "user.name").stdout.decode().strip()
+            top = self.store._git("rev-parse", "--show-toplevel").stdout.decode().strip()
+        self.assertEqual(name, "Fixture Global")
+        self.assertEqual(Path(top).resolve(), self.root.resolve())
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)

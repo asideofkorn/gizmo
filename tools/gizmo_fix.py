@@ -62,7 +62,6 @@ RETRY_AFTER = {"failed": timedelta(days=1), "rejected": timedelta(days=1), "not_
 RETRYABLE_CATEGORIES = {"Conflict"}
 CONFLICT_SPIKE = 20
 DENY_READ = gizmo_review.DENY_READ  # the whole home folder; see gizmo_review
-SESSION_PATH = "/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 SCRATCH = (".venv/", ".tmp/", "problem-brief.md")  # session files that must never be committed
 MODEL_ID = re.compile(r"\bclaude-(?:opus|sonnet|haiku|fable|instant)[-\w.]*", re.I)
 ALLOWED = ("Read(./**)", "Grep(./**)", "Glob(./**)", "Edit(./**)", "Write(./**)", "Bash(.venv/bin/python:*)",
@@ -136,12 +135,8 @@ def sandbox_settings():
 
 
 def session_env(workdir, identity):
-    """An allowlisted environment: nothing inherited but the basics, no credentials of any kind."""
-    env = {k: os.environ[k] for k in ("HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TERM") if k in os.environ}
-    env.update(PATH=SESSION_PATH, TMPDIR=str(Path(workdir) / ".tmp"), SHELL="/bin/zsh",
-               GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null", GIT_TERMINAL_PROMPT="0",
-               GH_CONFIG_DIR=str(Path(workdir) / ".tmp" / "no-gh"), PIP_NO_CACHE_DIR="1", PIP_NO_INPUT="1",
-               PYTHONDONTWRITEBYTECODE="1")
+    """The reviewer's allowlisted environment plus the commit identity: no credentials of any kind."""
+    env = gizmo_review.session_env(workdir)
     name, email = identity
     env.update(GIT_AUTHOR_NAME=name, GIT_AUTHOR_EMAIL=email, GIT_COMMITTER_NAME=name, GIT_COMMITTER_EMAIL=email)
     return env
