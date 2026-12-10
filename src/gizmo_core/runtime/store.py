@@ -10,6 +10,17 @@ import request_metrics
 import read_session
 
 
+# Git variables a caller may set for the workspace's Git: they only choose which config files are read
+# (a sandbox sets GIT_CONFIG_GLOBAL=/dev/null so Git never reads the home folder). Every other GIT_
+# variable, such as GIT_DIR or GIT_CONFIG_PARAMETERS, could point Git elsewhere or inject settings.
+GIT_CONFIG_FILES = ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM")
+
+
+def git_env():
+    """The process environment for workspace Git, without GIT_ variables other than GIT_CONFIG_FILES."""
+    return {k: v for k, v in os.environ.items() if not k.startswith("GIT_") or k in GIT_CONFIG_FILES}
+
+
 class Conflict(ValueError):
     """Changed request or workspace revision; reload before submitting new work."""
 
@@ -117,7 +128,7 @@ class Store:
 
     @request_metrics.measured("git", "git_calls")
     def _git(self, *args, data=None, index=None, check=True):
-        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        env = git_env()
         if index:
             env["GIT_INDEX_FILE"] = str(index)
         return subprocess.run(["git", "-C", str(self.root), *args], input=data,

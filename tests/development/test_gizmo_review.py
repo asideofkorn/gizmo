@@ -234,6 +234,7 @@ class GateTests(unittest.TestCase):
         self.assertEqual({k for k in env if k in inherited}, {"HOME", "USER", "PATH"})
         self.assertEqual(env["GIT_CONFIG_GLOBAL"], "/dev/null")
         self.assertEqual(env["TMPDIR"], "/private/tmp/gizmo-rv-x/checkout/.tmp")
+        self.assertEqual(env["XDG_CONFIG_HOME"], "/private/tmp/gizmo-rv-x/checkout/.tmp/config")
         self.assertNotIn("/Users/example", env["PATH"])
 
     def test_reviewer_command_pins_and_closes_the_sandbox(self):

@@ -140,12 +140,17 @@ def private_workdir(prefix):
 
 
 def session_env(workdir):
-    """An allowlisted environment: nothing inherited but the basics, no credentials of any kind."""
+    """An allowlisted environment: nothing inherited but the basics, no credentials of any kind.
+
+    HOME stays (Claude Code reads its own settings there), but Git is pointed away from the home folder,
+    which the sandbox denies: no global config, and XDG_CONFIG_HOME (~/.config/git/ignore and
+    attributes) inside the session's own temporary folder."""
     env = {k: os.environ[k] for k in ("HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TERM") if k in os.environ}
-    env.update(PATH=SESSION_PATH, TMPDIR=str(Path(workdir) / ".tmp"), SHELL="/bin/zsh",
+    temporary = Path(workdir) / ".tmp"
+    env.update(PATH=SESSION_PATH, TMPDIR=str(temporary), SHELL="/bin/zsh",
                GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null", GIT_TERMINAL_PROMPT="0",
-               GH_CONFIG_DIR=str(Path(workdir) / ".tmp" / "no-gh"), PIP_NO_CACHE_DIR="1", PIP_NO_INPUT="1",
-               PYTHONDONTWRITEBYTECODE="1")
+               XDG_CONFIG_HOME=str(temporary / "config"), GH_CONFIG_DIR=str(temporary / "no-gh"),
+               PIP_NO_CACHE_DIR="1", PIP_NO_INPUT="1", PYTHONDONTWRITEBYTECODE="1")
     return env
 
 
