@@ -110,7 +110,7 @@ class CoreTests(unittest.TestCase):
 
     def test_read_only_discovery_and_stale_proposal(self):
         import evolution
-        self.assertEqual(set(self.reader.discover()["capabilities"]), {"discover", "get_context", "list_tasks", "find_tasks", "resolve_entity", "identity_questions", "get_capture_receipt", "find_input_captures", "get_image_original", "get_input_passage", *evolution.READ_TOOLS})
+        self.assertEqual(set(self.reader.discover()["capabilities"]), {"discover", "get_context", "list_tasks", "find_tasks", "resolve_entity", "identity_questions", "get_capture_receipt", "find_input_captures", "get_image_original", "get_input_passage", "get_capture_skill", *evolution.READ_TOOLS})
         with patch("core.inventory_domain.preview", return_value={"ok": True}):
             p = self.writer.propose_operation("p", "move", {"subject": "fixture"}, self.rev)
         next_rev = self.writer.record_feedback("f", "other", "fixture", "reviewed",

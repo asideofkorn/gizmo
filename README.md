@@ -8,7 +8,7 @@ Gizmo gives AI agents a durable memory they can share across apps and sessions. 
 
 | Area | What agents can do | Limits today |
 | --- | --- | --- |
-| Capture | Save what the user said verbatim (`capture_input`), whole files and images with their originals, and interpreted facts linked to the people and places they concern (`capture_observation`). Every save records when it was saved and by which app. | Agents decide what to save. A conversation no agent saved is a coverage gap. |
+| Capture | Save what the user said verbatim (`capture_input`), whole files and images with their originals, and interpreted facts linked to the people and places they concern (`capture_observation`). Every save records when it was saved and by which app. [skills/capture/SKILL.md](skills/capture/SKILL.md) says how agents copy a source exactly. | Agents decide what to save. A conversation no agent saved is a coverage gap. |
 | People, places and things | Resolve or create handles (`resolve_entity`, `capture_entity`), flag possible duplicates and merge them only when the user confirms. | No automatic merges; merge undo is not implemented. |
 | Commitments and decisions | Tasks with priority, due dates and status (`capture_task`, `list_tasks`), decisions and feedback with their sources. | No goals or workstreams yet. |
 | Domains | Inventory and a recipe catalog with ratings and cooking history; agents preview changes and apply them once the user confirms. | Domain rules ship with Core today. |

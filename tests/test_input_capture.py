@@ -90,6 +90,16 @@ class CaptureTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(Conflict):  # edits to existing records still need the current revision
             self.core.withdraw_input("op-new", committed["result"]["source_id"], "fixture", request["expected_revision"])
 
+    def test_capture_date_refuses_a_timestamp_with_the_date_format_message(self):
+        # A post's timestamp is a natural thing to pass; the refusal must say to send the date alone.
+        for captured in ("2026-01-01T11:58:00", "2026-01-01 11:58", "2026-13-01", "20260101", 20260101):
+            with self.subTest(captured=captured), self.assertRaisesRegex(ValueError, r"YYYY-MM-DD.*no time"):
+                self.core.capture_input(**{**arguments("op-date", self.seed, "Opening. Main lesson.", "full"),
+                                           "captured": captured})
+        self.assertEqual(self.core.get_capture_receipt("op-date")["status"], "not_found")
+        saved = self.core.capture_input(**arguments("op-date", self.seed, "Opening. Main lesson.", "full"))
+        self.assertEqual(saved["result"]["captured"], "2026-01-01")
+
     def test_reference_excerpt_summary_and_version_completeness(self):
         capture = self.core.capture_input
         with self.assertRaisesRegex(ValueError, "URL alone"):
