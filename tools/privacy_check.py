@@ -5,7 +5,8 @@
   python tools/privacy_check.py PATH ...   scan only these files
 
 CI runs the generic rules: non-example email addresses, credential shapes, IP addresses
-other than loopback, home-directory paths and tailnet host names. Locally, set
+other than loopback, 0.0.0.0 and the RFC 5737 documentation ranges, home-directory paths and
+tailnet host names. Locally, set
 GIZMO_PRIVATE_TERMS to a file outside the repository with one private name or phrase per
 line (people, places, employers, projects); a phrase matches ignoring case and spacing, a
 single capitalized word matches exactly. Findings report file, line and rule only, never
@@ -14,6 +15,7 @@ binary files by SHA-256 and reviewed per-file rule exceptions (for example the f
 credentials the log scrubber's tests use).
 """
 import hashlib
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -32,9 +34,19 @@ PATTERNS = {
     "local-path": re.compile(r"/(?:Users|home)/(?!runner\b|example\b|user\b|you\b|someone\b)[A-Za-z0-9._-]+|\b[A-Za-z0-9-]+\.ts\.net\b"),
 }
 ALLOWED_EMAIL_DOMAINS = ("example.invalid", "example.com", "example.org", "example.net", "anthropic.com")
-ALLOWED_ADDRESSES = {"127.0.0.1", "0.0.0.0"}
+# Addresses that can never point at someone's machine: loopback, unspecified, and the ranges RFC 5737 reserves
+# for documentation and examples (192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24).
+DOCUMENTATION_NETWORKS = tuple(ipaddress.ip_network(n) for n in ("192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24"))
 # The scanner's own sources name these rules; skip only those files' rule definitions.
 SELF = {"tools/privacy_check.py", "tests/development/test_privacy_check.py"}
+
+
+def harmless_address(text):
+    try:
+        address = ipaddress.ip_address(text)
+    except ValueError:
+        return False  # not a valid address, such as 999.1.1.1: still flagged, as before
+    return address.is_loopback or address.is_unspecified or any(address in n for n in DOCUMENTATION_NETWORKS)
 
 
 def term_patterns(lines):
@@ -82,7 +94,7 @@ def scan(paths, root=ROOT, terms=(), allow=None):
                     for match in pattern.finditer(line):
                         if rule == "email" and match.group(1).casefold().endswith(ALLOWED_EMAIL_DOMAINS):
                             continue
-                        if rule == "ip-address" and match.group() in ALLOWED_ADDRESSES:
+                        if rule == "ip-address" and harmless_address(match.group()):
                             continue
                         findings.append({"file": rel, "line": number, "rule": rule})
             if any(p.search(line) for p in terms):

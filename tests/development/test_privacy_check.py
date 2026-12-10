@@ -21,6 +21,12 @@ class PrivacyCheckTests(unittest.TestCase):
                                    "/Users/someone/x\n10.1.2.3 and 127.0.0.1\n"})
         self.assertEqual([(f["line"], f["rule"]) for f in found], [(1, "email"), (3, "local-path"), (5, "ip-address")])
 
+    def test_loopback_unspecified_and_documentation_addresses_are_allowed(self):
+        harmless = "127.0.0.1 127.0.0.2 0.0.0.0 192.0.2.10 198.51.100.7 203.0.113.255\n"
+        self.assertEqual(self.scan({"a.py": harmless}), [])
+        found = self.scan({"a.py": "10.0.0.5\n192.0.3.1\n172.16.4.2\n8.8.8.8\n999.1.1.1\n"})
+        self.assertEqual([f["line"] for f in found], [1, 2, 3, 4, 5])
+
     def test_private_terms_match_phrases_loosely_and_names_exactly(self):
         found = self.scan({"a.md": "Fictional  Place Name\nfictional place name\nQuillon\nquillon\n"},
                           terms=["Fictional Place Name", "Quillon", "# a comment"])
