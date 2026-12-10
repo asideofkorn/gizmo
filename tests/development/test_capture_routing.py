@@ -134,6 +134,21 @@ class RecipeFromCaptureTests(Base):
                              capture_output=True, text=True, check=True).stdout
         self.assertIn(f"input:{source}", log)
 
+    def recipe_from_capture_dated(self, captured):
+        saved = self.capture_recipe(captured=captured)
+        proposal = self.propose("op-prop-dated", saved["result"]["source_id"])
+        self.core.execute_operation("op-exec-dated", "op-prop-dated", proposal["revision"], True)
+        return next(m for m in self.core.get_context("lentil soup", domain="recipes")["matches"]
+                    if m["id"] == "lentil-soup")
+
+    def test_undated_input_becomes_a_recipe_with_an_unknown_date(self):
+        # Core asks for captured=null when the date is unknown; the recipe must not invent one.
+        self.assertIsNone(self.recipe_from_capture_dated(None)["source"]["captured_on"])
+
+    def test_timestamped_input_gives_the_recipe_its_date(self):
+        recipe = self.recipe_from_capture_dated("2026-11-29T18:05:00-08:00")
+        self.assertEqual(recipe["source"]["captured_on"], "2026-11-29")
+
     def attribute_feedback(self, person_id, *, with_record):
         """Give the existing soup a recorded rating from a fictional cook, as real catalogs have."""
         feedback = self.root / "personal/recipes/feedback.json"

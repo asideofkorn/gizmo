@@ -305,7 +305,8 @@ def validate_instructions(rows, requirements):
 def validate_source(source):
     require(source.get('kind') in {'import', 'voice', 'authored'} and text(source.get('original_text')),
             'Recipe source requires kind and original text')
-    day(source.get('captured_on'))
+    if source.get('captured_on') is not None:
+        day(source['captured_on'])
     if source['kind'] == 'import' or 'url' in source:
         require(text(source.get('url')), 'Imported source requires its URL')
         url = urlsplit(source['url'])

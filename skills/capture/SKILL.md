@@ -77,7 +77,7 @@ also wants, save the article as its own input.
 | `title` | Descriptive; include the original title in quotes when there is one. |
 | `input_type` | `external-article` for articles and posts, `call-transcript`, `research`, `observation`, `feature-request`, `support-ticket`, `recipe` or `file`. |
 | `author` | As published. For a platform handle, name the platform: `fictional.author (Threads)`. |
-| `captured` | The date the original was published or recorded, as `YYYY-MM-DD` with no time. Not today's date. `null` when unknown. |
+| `captured` | When the original was published or recorded, not today. Keep the precision the source shows: `YYYY-MM-DD` for a date, or an RFC 3339 timestamp with the source's own offset (`2026-01-01T17:20:42-08:00`) when it shows the time. Never a time without an offset, never a time the source doesn't show. `null` when unknown. |
 | `coverage` | `full`, `excerpt`, `summary`, `user_description`, `reference` or `transcribed`: what you actually retained, not what the user asked for. |
 | `source_url` | The canonical URL from step 2. |
 | `tags` | Two to five lowercase, hyphenated, reusable topic tags. No local paths. |
