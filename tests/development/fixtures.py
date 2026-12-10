@@ -16,9 +16,9 @@ def _sha256(data):
 
 
 def _git(root, *args, check=True):
-    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    # Core's own Git environment, so a sandbox's GIT_CONFIG_GLOBAL=/dev/null holds here too.
     return subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True,
-                          env=env, check=check).stdout.strip()
+                          env=gizmo_core.load("store").git_env(), check=check).stdout.strip()
 
 
 def file_state(root):

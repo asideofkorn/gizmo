@@ -314,6 +314,7 @@ class SessionEnvironment(unittest.TestCase):
         self.assertEqual((env["HOME"], env["GIT_CONFIG_GLOBAL"], env["GIT_CONFIG_NOSYSTEM"]), ("/Users/example", "/dev/null", "1"))
         self.assertEqual(env["GH_CONFIG_DIR"], "/tmp/w/checkout/.tmp/no-gh")
         self.assertEqual(env["TMPDIR"], "/tmp/w/checkout/.tmp")
+        self.assertEqual(env["XDG_CONFIG_HOME"], "/tmp/w/checkout/.tmp/config")
         self.assertEqual(env["GIT_AUTHOR_EMAIL"], "owner@example.invalid")
 
     def test_session_folder_is_refused_inside_the_denied_home_folder(self):

@@ -10,16 +10,15 @@ import tempfile
 
 import inventory_domain
 import recipe_domain
-from store import Store
+from store import Store, git_env
 
 MANIFEST = ".gizmo-seed.json"
 DOMAINS = ("recipes", "inventory")
 
 
 def git(root, *args, data=None):
-    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     return subprocess.run(["git", "-C", root, *args], input=data, capture_output=True,
-                          check=True, env=env).stdout
+                          check=True, env=git_env()).stdout
 
 
 def encode(value):
