@@ -1,16 +1,19 @@
 """Serve Core to hosted connectors over OAuth-protected MCP Streamable HTTP (serve-http).
 
 The endpoint binds to loopback only; an operator publishes it behind a TLS-terminating tunnel or
-proxy. Every MCP request carries a bearer token checked by RFC 7662 introspection at the configured
-authorization server. A token's scope selects an existing profile: gizmo.read the read profile,
+proxy. Every MCP request carries a bearer token, checked one of two ways. Signature mode (the default)
+verifies a signed JWT access token locally against the issuer's published keys: no secret and no call
+per token. Introspection mode (--introspection-url) asks the authorization server about each token
+(RFC 7662), for providers whose access tokens are opaque. A token's scope selects an existing profile: gizmo.read the read profile,
 gizmo.write the --write --apply profile. Operator review, worker, evolution write, administrative and
 path-based file tools are never served. Only POST is accepted.
 
-Abuse limits: tokens the server has never accepted share one introspection budget, so made-up tokens
-can't flood the authorization server; accepted tokens are re-checked once a minute outside that budget
-and get their own per-token limit. While someone floods the endpoint, a token's first use can still be
-refused with 429 (for example right after the connector refreshes it): introspection needs a call per
-new token, so only checking signatures locally would remove that.
+Abuse limits: in introspection mode, tokens the server has never accepted share one introspection
+budget, so made-up tokens can't flood the authorization server; accepted tokens are re-checked once a
+minute outside that budget. While someone floods the endpoint, a token's first use can still be refused
+with 429 there. Signature mode needs no budget: a made-up token fails locally without a network call,
+and an unknown key ID refetches the keys at most once a minute. Every accepted token gets its own
+per-token limit.
 Each request leaves one content-free audit line in the call log, and lines for requests without a
 verified token are capped per minute, with a count of those left out. An unreachable authorization
 server gives 503, not 401, so connectors retry instead of signing the owner out.
@@ -28,6 +31,7 @@ import time
 from urllib.parse import urlsplit
 
 import httpx
+import jwt
 from mcp.server.auth.middleware.bearer_auth import BearerAuthBackend, RequireAuthMiddleware
 from mcp.server.auth.provider import AccessToken
 from mcp.server.auth.routes import build_resource_metadata_url, create_protected_resource_routes
@@ -57,6 +61,10 @@ UNVERIFIED_LOG_LIMIT = 60  # audit lines per RATE_WINDOW for requests without a 
 RETRY_SECONDS = 30  # Retry-After when the authorization server can't answer
 CACHE_SECONDS = 60
 INTROSPECTION_TIMEOUT = 10.0
+SIGNING_ALGORITHMS = ("RS256", "RS384", "RS512", "ES256", "ES384", "PS256")  # never none or HMAC
+KEY_REFRESH_SECONDS = 60  # at most one key fetch a minute, whatever tokens arrive
+CLOCK_LEEWAY = 30  # seconds of clock skew allowed for exp, nbf and iat
+METADATA_PATHS = ("/.well-known/oauth-authorization-server", "/.well-known/openid-configuration")
 READ_SCOPE, WRITE_SCOPE = "gizmo.read", "gizmo.write"
 ADMIN_TOOLS = {"get_backend_identity"}
 PATH_FILE_TOOLS = {"capture_file"}
@@ -159,8 +167,11 @@ def _check_url(url, name, *, path=None):
     return url
 
 
-class IntrospectionUnavailable(AuthenticationError):
+class AuthorizationUnavailable(AuthenticationError):
     """The authorization server didn't answer usably: an outage or misconfiguration, not a bad token."""
+
+
+IntrospectionUnavailable = AuthorizationUnavailable  # the name before signature mode existed
 
 
 class IntrospectionVerifier:
@@ -190,10 +201,10 @@ class IntrospectionVerifier:
             if self.http is None:
                 await client.aclose()
         if response.status_code != 200:
-            raise IntrospectionUnavailable("introspection answered with an error status")
+            raise AuthorizationUnavailable("introspection answered with an error status")
         data = response.json()
         if not isinstance(data, dict):
-            raise IntrospectionUnavailable("introspection answered with something other than an object")
+            raise AuthorizationUnavailable("introspection answered with something other than an object")
         return data
 
     def _accept(self, token, data, now):
@@ -226,7 +237,7 @@ class IntrospectionVerifier:
         return expires is not None and self.clock() < expires
 
     async def verify_token(self, token):
-        """The AccessToken, or None for a rejected token. Raises IntrospectionUnavailable on an outage."""
+        """The AccessToken, or None for a rejected token. Raises AuthorizationUnavailable on an outage."""
         key = hashlib.sha256(token.encode()).hexdigest()
         now = self.clock()
         cached = self.cache.get(key)
@@ -237,7 +248,7 @@ class IntrospectionVerifier:
         try:
             data = await self._introspect(token)
         except (httpx.HTTPError, ValueError):
-            raise IntrospectionUnavailable("introspection failed") from None
+            raise AuthorizationUnavailable("introspection failed") from None
         accepted = self._accept(token, data, now)
         if accepted is None:
             self.known.pop(key, None)  # revoked or no longer valid: back to the shared budget
@@ -249,6 +260,141 @@ class IntrospectionVerifier:
         self.cache[key] = (accepted, min(now + CACHE_SECONDS, accepted.expires_at))
         self.known[key] = accepted.expires_at
         return accepted
+
+
+def _scopes(claims):
+    """gizmo scopes from scope (a space-separated string) or scp (Okta and Entra: a list or a string)."""
+    found = []
+    for value in (claims.get("scope"), claims.get("scp")):
+        if isinstance(value, str):
+            found += value.split()
+        elif isinstance(value, list):
+            found += [item for item in value if isinstance(item, str)]
+    return sorted({s for s in found if s in {READ_SCOPE, WRITE_SCOPE}})
+
+
+def _client(claims):
+    """The OAuth client: client_id (RFC 9068), else cid (Okta), else azp (Auth0, Entra)."""
+    for name in ("client_id", "cid", "azp"):
+        if isinstance(claims.get(name), str) and claims[name]:
+            return claims[name]
+    return None
+
+
+class JWTVerifier:
+    """mcp TokenVerifier for signed JWT access tokens, checked locally against the issuer's keys.
+
+    Keys come from --jwks-url, or from jwks_uri in the issuer's metadata. Only asymmetric algorithms
+    are accepted. A token counts only with the right issuer, audience, owner subject and client, and
+    an unexpired exp. Revocation takes effect when the token expires, so keep access tokens short."""
+
+    def __init__(self, *, issuer, resource_url, owner_subject, allowed_clients, jwks_url=None, http=None,
+                 clock=time.time):
+        if not allowed_clients:
+            raise ValueError("Name at least one --allowed-client.")
+        if not owner_subject:
+            raise ValueError("Name the --owner-subject.")
+        self.issuer, self.resource = _trim(issuer), _trim(resource_url)
+        self.owner, self.clients = owner_subject, set(allowed_clients)
+        self.jwks_url = jwks_url
+        self.http = http
+        self.clock = clock
+        self.keys = {}  # kid -> (PyJWK, the alg the key set declares for it, or None)
+        self.attempted = None  # when keys were last fetched, successfully or not
+        self.failed = False
+
+    def vouched(self, token):
+        """Every token is checked locally, so none needs the introspection budget."""
+        return True
+
+    async def _get(self, url):
+        client = self.http or httpx.AsyncClient(timeout=INTROSPECTION_TIMEOUT)
+        try:
+            response = await client.get(url, headers={"accept": "application/json"})
+        finally:
+            if self.http is None:
+                await client.aclose()
+        if response.status_code != 200:
+            raise AuthorizationUnavailable("the authorization server answered with an error status")
+        data = response.json()
+        if not isinstance(data, dict):
+            raise AuthorizationUnavailable("the authorization server answered with something other than an object")
+        return data
+
+    async def _discover(self):
+        for path in METADATA_PATHS:
+            try:
+                data = await self._get(self.issuer + path)
+            except (AuthorizationUnavailable, httpx.HTTPError, ValueError):
+                continue
+            uri = data.get("jwks_uri")
+            if isinstance(data.get("issuer"), str) and _trim(data["issuer"]) == self.issuer and isinstance(uri, str):
+                return _check_url(uri, "jwks_uri")
+        raise AuthorizationUnavailable("the issuer's metadata names no jwks_uri")
+
+    async def _refresh(self):
+        if self.jwks_url is None:
+            self.jwks_url = await self._discover()
+        data = await self._get(self.jwks_url)
+        keys = {}
+        for entry in data.get("keys") if isinstance(data.get("keys"), list) else []:
+            if not isinstance(entry, dict) or not isinstance(entry.get("kid"), str) or entry.get("use", "sig") != "sig":
+                continue
+            try:
+                keys[entry["kid"]] = (jwt.PyJWK(entry), entry.get("alg"))
+            except (jwt.PyJWKError, jwt.InvalidKeyError, ValueError, TypeError):
+                continue
+        self.keys = keys
+
+    async def _key(self, kid, now):
+        """The key for kid, refetching the key set at most once a minute. None if it isn't published."""
+        if kid not in self.keys:
+            if self.attempted is None or now - self.attempted >= KEY_REFRESH_SECONDS:
+                self.attempted = now
+                try:
+                    await self._refresh()
+                    self.failed = False
+                except (httpx.HTTPError, ValueError, AuthorizationUnavailable):
+                    self.failed = True
+                    raise AuthorizationUnavailable("the signing keys could not be fetched") from None
+            elif self.failed and not self.keys:
+                raise AuthorizationUnavailable("the signing keys could not be fetched")
+        return self.keys.get(kid)
+
+    async def verify_token(self, token):
+        """The AccessToken, or None for a rejected token. Raises AuthorizationUnavailable when the keys
+        can't be fetched."""
+        now = self.clock()
+        try:
+            header = jwt.get_unverified_header(token)
+        except jwt.PyJWTError:
+            return None
+        algorithm, kid = header.get("alg"), header.get("kid")
+        if algorithm not in SIGNING_ALGORITHMS or not isinstance(kid, str):
+            return None
+        key = await self._key(kid, now)
+        if key is None or (key[1] is not None and key[1] != algorithm):
+            return None
+        try:
+            claims = jwt.decode(token, key[0].key, algorithms=[algorithm], leeway=CLOCK_LEEWAY,
+                                options={"verify_aud": False, "verify_iss": False,
+                                         "require": ["exp", "iss", "sub"]})
+        except (jwt.PyJWTError, ValueError, TypeError):
+            return None
+        if not isinstance(claims.get("iss"), str) or _trim(claims["iss"]) != self.issuer:
+            return None
+        audience = claims.get("aud")
+        audiences = [audience] if isinstance(audience, str) else audience if isinstance(audience, list) else []
+        if self.resource not in {_trim(a) for a in audiences if isinstance(a, str)}:
+            return None
+        expires = claims.get("exp")
+        if not isinstance(expires, (int, float)) or isinstance(expires, bool) or expires <= now - CLOCK_LEEWAY:
+            return None
+        client = _client(claims)
+        if claims.get("sub") != self.owner or client not in self.clients:
+            return None
+        return AccessToken(token=token, client_id=client, scopes=_scopes(claims), expires_at=int(expires),
+                           resource=self.resource, subject=claims["sub"], claims={"iss": self.issuer})
 
 
 class RateLimiter:
@@ -508,17 +654,33 @@ def build_app(root, *, resource_url, issuer, verifier, servers=None, limiter=Non
     return app
 
 
+def build_verifier(args):
+    """Introspection when --introspection-url is given, otherwise signature checks."""
+    common = dict(issuer=args.issuer, resource_url=args.resource_url, owner_subject=args.owner_subject,
+                  allowed_clients=args.allowed_client)
+    if args.introspection_url:
+        if args.jwks_url:
+            raise ValueError("--jwks-url is for signature checks; leave it out with --introspection-url.")
+        if not args.introspection_credentials:
+            raise ValueError("--introspection-url needs --introspection-credentials.")
+        _check_url(args.introspection_url, "--introspection-url")
+        client_id, secret = load_credentials(args.introspection_credentials)
+        return IntrospectionVerifier(args.introspection_url, client_id, secret, **common)
+    if args.introspection_credentials:
+        raise ValueError("--introspection-credentials only goes with --introspection-url; signature checks "
+                         "need no secret.")
+    if args.jwks_url:
+        _check_url(args.jwks_url, "--jwks-url")
+    return JWTVerifier(jwks_url=args.jwks_url, **common)
+
+
 def serve(args):
     """Validate the configuration, then serve until interrupted."""
     import uvicorn
     host = require_loopback(args.host)
     _check_url(args.resource_url, "--resource-url", path=MCP_PATH)
     _check_url(args.issuer, "--issuer")
-    _check_url(args.introspection_url, "--introspection-url")
-    client_id, secret = load_credentials(args.introspection_credentials)
-    verifier = IntrospectionVerifier(args.introspection_url, client_id, secret, issuer=args.issuer,
-                                     resource_url=args.resource_url, owner_subject=args.owner_subject,
-                                     allowed_clients=args.allowed_client)
+    verifier = build_verifier(args)
     app = build_app(args.workspace, resource_url=args.resource_url, issuer=args.issuer, verifier=verifier)
     app.state.call_log.write({"event": "start", "mode": "serve-http"})
     gateway._emit({"event": "start", "workspace": gateway.workspace_id(args.workspace), "profile": "remote-http",

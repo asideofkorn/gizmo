@@ -438,9 +438,13 @@ def main():
     remote.add_argument("--port", type=int, default=8231)
     remote.add_argument("--resource-url", required=True, help="The public https://…/mcp URL clients use.")
     remote.add_argument("--issuer", required=True, help="The authorization server's issuer URL.")
-    remote.add_argument("--introspection-url", required=True, help="The authorization server's RFC 7662 endpoint.")
-    remote.add_argument("--introspection-credentials", type=Path, required=True,
-                        help="Owner-only (0600) JSON file with client_id and client_secret for introspection.")
+    remote.add_argument("--jwks-url", help="Signature mode (the default): the issuer's JWKS URL, if its "
+                        "metadata doesn't name one.")
+    remote.add_argument("--introspection-url", help="Introspection mode, for opaque access tokens: the "
+                        "authorization server's RFC 7662 endpoint.")
+    remote.add_argument("--introspection-credentials", type=Path,
+                        help="With --introspection-url: owner-only (0600) JSON file with client_id and "
+                        "client_secret.")
     remote.add_argument("--owner-subject", required=True, help="The only token subject (sub) accepted.")
     remote.add_argument("--allowed-client", action="append", required=True,
                         help="An OAuth client ID whose tokens are accepted (repeatable).")

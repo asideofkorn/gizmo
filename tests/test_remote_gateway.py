@@ -1,15 +1,24 @@
 """serve-http: OAuth-protected Streamable HTTP for hosted connectors, against a fake authorization server."""
 
+import argparse
+import base64
 import contextlib
 import functools
 import json
 import os
+from pathlib import Path
 import subprocess
 import sys
 import time
 import unittest
 
+import hashlib
+import hmac
+
 import httpx
+import jwt
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
 
 import gizmo_core
 from test_tool_annotations import capture_args, core_fixture
@@ -415,6 +424,212 @@ class VerifierTests(unittest.IsolatedAsyncioTestCase):
             await wrong_secret.verify_token("fixture-read-token")
 
 
+SIGNING_KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+OTHER_KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+KEYS_URL = "https://auth.example/keys"
+
+
+def public_jwk(key, kid, **extra):
+    return {**jwt.algorithms.RSAAlgorithm.to_jwk(key.public_key(), as_dict=True), "kid": kid, "use": "sig", **extra}
+
+
+class FakeKeyServer:
+    """In-process issuer metadata and JWKS, Okta-style: metadata at the issuer path, counts calls."""
+
+    def __init__(self):
+        self.calls = 0
+        self.down = False
+        self.keys = [public_jwk(SIGNING_KEY, "fixture-key", alg="RS256")]
+
+    def handle(self, request):
+        self.calls += 1
+        if self.down:
+            raise httpx.ConnectError("unreachable", request=request)
+        if str(request.url) == ISSUER + "/.well-known/oauth-authorization-server":
+            return httpx.Response(200, json={"issuer": ISSUER, "jwks_uri": KEYS_URL})
+        if str(request.url) == KEYS_URL:
+            return httpx.Response(200, json={"keys": self.keys})
+        return httpx.Response(404)
+
+    def verifier(self, clock=time.time, **changes):
+        return remote.JWTVerifier(issuer=ISSUER, resource_url=RESOURCE, owner_subject=OWNER, allowed_clients=[CLIENT],
+                                  http=httpx.AsyncClient(transport=httpx.MockTransport(self.handle)), clock=clock,
+                                  **changes)
+
+
+def okta_claims(**changes):
+    now = int(time.time())
+    return {"iss": ISSUER, "aud": RESOURCE, "sub": OWNER, "cid": CLIENT, "scp": ["gizmo.read", "gizmo.write"],
+            "exp": now + 3600, "iat": now, **changes}
+
+
+def signed(claims, key=SIGNING_KEY, kid="fixture-key", algorithm="RS256"):
+    return jwt.encode(claims, key, algorithm=algorithm, headers={"kid": kid})
+
+
+def _b64(data):
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+
+
+def hmac_with_public_key(claims):
+    """The classic confusion attack: HS256 keyed with the public key's bytes."""
+    public = SIGNING_KEY.public_key().public_bytes(serialization.Encoding.PEM,
+                                                   serialization.PublicFormat.SubjectPublicKeyInfo)
+    head = _b64(json.dumps({"alg": "HS256", "typ": "JWT", "kid": "fixture-key"}).encode())
+    body = _b64(json.dumps(claims).encode())
+    signature = hmac.new(public, f"{head}.{body}".encode(), hashlib.sha256).digest()
+    return f"{head}.{body}.{_b64(signature)}"
+
+
+def unsigned(claims):
+    head = _b64(json.dumps({"alg": "none", "typ": "JWT", "kid": "fixture-key"}).encode())
+    return f"{head}.{_b64(json.dumps(claims).encode())}."
+
+
+class JWTVerifierTests(unittest.IsolatedAsyncioTestCase):
+    async def test_okta_and_auth0_style_tokens_are_accepted(self):
+        keys = FakeKeyServer()
+        verifier = keys.verifier()
+        okta = await verifier.verify_token(signed(okta_claims()))
+        self.assertEqual((okta.client_id, okta.subject, sorted(okta.scopes)), (CLIENT, OWNER, ["gizmo.read", "gizmo.write"]))
+        auth0 = {k: v for k, v in okta_claims(azp=CLIENT, scope="openid gizmo.read").items() if k not in ("cid", "scp")}
+        token = await verifier.verify_token(signed({**auth0, "aud": [RESOURCE, "https://auth.example/userinfo"]}))
+        self.assertEqual((token.client_id, token.scopes), (CLIENT, ["gizmo.read"]))
+        rfc9068 = {k: v for k, v in okta_claims(client_id=CLIENT, scope="gizmo.write").items() if k not in ("cid", "scp")}
+        self.assertEqual((await verifier.verify_token(signed(rfc9068))).scopes, ["gizmo.write"])
+        self.assertEqual(keys.calls, 2)  # metadata and keys, once
+
+    async def test_wrong_claims_algorithms_and_signatures_are_rejected(self):
+        keys = FakeKeyServer()
+        verifier = keys.verifier()
+        now = int(time.time())
+        rejected = {
+            "issuer": signed(okta_claims(iss="https://other-auth.example")),
+            "audience": signed(okta_claims(aud="https://other.example/mcp")),
+            "subject": signed(okta_claims(sub="fixture-someone-else")),
+            "client": signed(okta_claims(cid="fixture-unknown-client")),
+            "no client": signed({k: v for k, v in okta_claims().items() if k != "cid"}),
+            "expired": signed(okta_claims(exp=now - 120)),
+            "no expiry": signed({k: v for k, v in okta_claims().items() if k != "exp"}),
+            "not yet valid": signed(okta_claims(nbf=now + 600)),
+            "alg none": unsigned(okta_claims()),
+            "HS256 with the public key": hmac_with_public_key(okta_claims()),
+            "other key, same kid": signed(okta_claims(), key=OTHER_KEY),
+            "no kid": jwt.encode(okta_claims(), SIGNING_KEY, algorithm="RS256"),
+            "opaque": "fixture-opaque-token",
+        }
+        good = signed(okta_claims())
+        head, body, signature = good.split(".")
+        rejected["tampered payload"] = ".".join([head, _b64(json.dumps(okta_claims(sub="x")).encode()), signature])
+        rejected["tampered signature"] = ".".join([head, body, signature[:-4] + ("AAAA" if signature[-4:] != "AAAA" else "BBBB")])
+        for name, token in rejected.items():
+            with self.subTest(name=name):
+                self.assertIsNone(await verifier.verify_token(token))
+        self.assertIsNotNone(await verifier.verify_token(good))
+
+    async def test_unknown_key_id_refetches_at_most_once_a_minute(self):
+        keys = FakeKeyServer()
+        now = [time.time()]
+        verifier = keys.verifier(clock=lambda: now[0])
+        self.assertIsNotNone(await verifier.verify_token(signed(okta_claims())))
+        self.assertEqual(keys.calls, 2)
+        rotated = signed(okta_claims(), key=OTHER_KEY, kid="fixture-rotated")
+        self.assertIsNone(await verifier.verify_token(rotated))
+        self.assertEqual(keys.calls, 2)  # fetched less than a minute ago: no refetch yet
+        now[0] += remote.KEY_REFRESH_SECONDS
+        self.assertIsNone(await verifier.verify_token(rotated))
+        self.assertIsNone(await verifier.verify_token(signed(okta_claims(), key=OTHER_KEY, kid="fixture-junk")))
+        self.assertEqual(keys.calls, 3)  # one refetch, not one per token
+        keys.keys.append(public_jwk(OTHER_KEY, "fixture-rotated", alg="RS256"))
+        now[0] += remote.KEY_REFRESH_SECONDS
+        self.assertIsNotNone(await verifier.verify_token(rotated))
+        self.assertEqual(keys.calls, 4)
+
+    async def test_declared_key_algorithm_is_enforced(self):
+        keys = FakeKeyServer()
+        verifier = keys.verifier()
+        self.assertIsNone(await verifier.verify_token(signed(okta_claims(), algorithm="PS256")))
+        keys.keys = [public_jwk(SIGNING_KEY, "fixture-key")]  # no alg: any listed asymmetric one fits the key
+        self.assertIsNotNone(await keys.verifier().verify_token(signed(okta_claims(), algorithm="PS256")))
+
+    async def test_key_fetch_failure_is_an_outage(self):
+        keys = FakeKeyServer()
+        keys.down = True
+        verifier = keys.verifier()
+        with self.assertRaises(remote.AuthorizationUnavailable):
+            await verifier.verify_token(signed(okta_claims()))
+        calls = keys.calls
+        with self.assertRaises(remote.AuthorizationUnavailable):
+            await verifier.verify_token(signed(okta_claims()))
+        self.assertEqual(keys.calls, calls)  # no second fetch within the minute
+        self.assertIs(remote.IntrospectionUnavailable, remote.AuthorizationUnavailable)
+
+    async def test_explicit_jwks_url_skips_discovery(self):
+        keys = FakeKeyServer()
+        verifier = keys.verifier(jwks_url=KEYS_URL)
+        self.assertIsNotNone(await verifier.verify_token(signed(okta_claims())))
+        self.assertEqual(keys.calls, 1)
+
+
+class SignatureModeTests(GatewayCase):
+    def use_signatures(self, **limits):
+        self.keys = FakeKeyServer()
+        self.app = remote.build_app(self.root, resource_url=RESOURCE, issuer=ISSUER, verifier=self.keys.verifier(),
+                                    servers=self.servers, **limits)
+
+    async def test_scopes_pick_the_profile(self):
+        self.use_signatures()
+        async with self.serving():
+            write = await self.tools(signed(okta_claims()))
+            read = await self.tools(signed(okta_claims(scp="gizmo.read")))
+            denied = await self.rpc("tools/list", token=signed(okta_claims(scp=["profile"])))
+            missing = await self.rpc("tools/list", token=signed(okta_claims(sub="fixture-someone-else")))
+        self.assertIn("capture_input", write)
+        self.assertNotIn("capture_input", read)
+        self.assertIn("discover", read)
+        self.assertEqual(denied.status_code, 403)
+        self.assertEqual(missing.status_code, 401)
+        self.assertIn(METADATA, missing.headers["www-authenticate"])
+
+    async def test_a_flood_of_made_up_tokens_never_calls_out_or_locks_out_the_owner(self):
+        self.use_signatures(introspections=remote.RateLimiter(limit=3))
+        async with self.serving():
+            self.assertEqual((await self.rpc("ping", token=signed(okta_claims()))).status_code, 200)
+            calls = self.keys.calls
+            statuses = {(await self.rpc("ping", token=f"fixture-bogus-{n}")).status_code for n in range(40)}
+            statuses |= {(await self.rpc("ping", token=signed(okta_claims(sub=f"fixture-{n}")))).status_code
+                         for n in range(10)}
+            self.assertEqual(statuses, {401})
+            self.assertEqual(self.keys.calls, calls)
+            fresh = signed(okta_claims(jti="fixture-fresh"))  # a first use, as after a refresh
+            self.assertEqual((await self.rpc("ping", token=fresh)).status_code, 200)
+
+    async def test_key_outage_gives_503(self):
+        self.use_signatures()
+        self.keys.down = True
+        async with self.serving():
+            response = await self.rpc("ping", token=signed(okta_claims()))
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.headers["retry-after"], str(remote.RETRY_SECONDS))
+
+
+class ModeSelectionTests(unittest.TestCase):
+    def args(self, **changes):
+        values = dict(issuer=ISSUER, resource_url=RESOURCE, owner_subject=OWNER, allowed_client=[CLIENT],
+                      jwks_url=None, introspection_url=None, introspection_credentials=None)
+        return argparse.Namespace(**{**values, **changes})
+
+    def test_signature_mode_is_the_default_and_takes_no_secret(self):
+        self.assertIsInstance(remote.build_verifier(self.args()), remote.JWTVerifier)
+        self.assertEqual(remote.build_verifier(self.args(jwks_url=KEYS_URL)).jwks_url, KEYS_URL)
+        for changes in ({"introspection_credentials": Path("/nonexistent/introspection.json")},
+                        {"introspection_url": INTROSPECT, "jwks_url": KEYS_URL},
+                        {"introspection_url": INTROSPECT},
+                        {"jwks_url": "http://auth.example/keys"}):
+            with self.subTest(changes=changes):
+                self.assertRaises(ValueError, remote.build_verifier, self.args(**changes))
+
+
 class StartupTests(unittest.TestCase):
     def setUp(self):
         self.root, _ = core_fixture(self)
@@ -456,6 +671,16 @@ class StartupTests(unittest.TestCase):
         result = self.run_cli()
         self.assertEqual(result.returncode, 1)
         self.assertIn("--introspection-credentials", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+
+    def test_refuses_credentials_without_introspection(self):
+        command = [sys.executable, "-c", "from gizmo_core import gateway; gateway()", "--workspace", str(self.root),
+                   "serve-http", "--resource-url", RESOURCE, "--issuer", ISSUER,
+                   "--introspection-credentials", str(self.credentials), "--owner-subject", OWNER,
+                   "--allowed-client", CLIENT]
+        result = subprocess.run(command, capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("only goes with --introspection-url", result.stderr)
         self.assertNotIn("Traceback", result.stderr)
 
     def test_refuses_profile_flags(self):
