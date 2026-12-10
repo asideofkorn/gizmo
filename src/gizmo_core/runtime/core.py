@@ -1005,7 +1005,8 @@ class Core:
                           historical: bool = False) -> dict[str, Any]:
         """Expand up to 200 exact source lines per call, at most 20,000 characters, with coverage and attribution.
         start_line and end_line are 1-based and inclusive, anywhere in the source; read longer spans in
-        successive calls. Pass the source revision returned by get_context. Withdrawn sources are never served.
+        successive calls. Pass the source's own revision, expansion.revision in its get_context match,
+        not the workspace revision a response reports at its top level. Withdrawn sources are never served.
         PostgreSQL permits explicitly historical reads; these are not current claim evidence.
         Original media must use get_image_original; reference-only coverage remains reference-only.
         """
@@ -1041,7 +1042,8 @@ class Core:
         else:
             receipt = self.store.receipt(row["operation_id"])
             if receipt["revision"] != revision:
-                raise ValueError("Source revision differs; retrieve the current source reference.")
+                raise ValueError("revision must be the source's own revision, not the workspace revision: pass "
+                                 "expansion.revision from this source's get_context match.")
             if state.source_bytes(row["path"], revision) != state.read_bytes(row["path"]):
                 raise ValueError("Source changed since the cited revision; retrieve a current source reference.")
             content = input_capture.input_body(state, row)
