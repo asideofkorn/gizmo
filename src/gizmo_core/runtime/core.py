@@ -50,7 +50,8 @@ _ID_SHAPED = re.compile(r"\S*[0-9a-f]{12,}\S*")
 
 
 READS = ("discover", "get_context", "list_tasks", "find_tasks", "resolve_entity", "identity_questions",
-         "get_capture_receipt", "find_input_captures", "get_image_original", "get_input_passage")
+         "get_capture_receipt", "find_input_captures", "get_image_original", "get_input_passage",
+         "get_capture_skill")
 WRITES = ("capture_entity", "correct_entity", "confirm_identity", "capture_file", "capture_task", "set_task_status", "update_task", "capture_input", "withdraw_input", "capture_observation",
           "record_decision", "record_feedback", "correct_record", "withdraw_record", "propose_operation",
           "report_outcome", "propose_improvement", "capture_image")
@@ -65,6 +66,35 @@ READ_MORE = "If the user asks for more, read the full input with get_context(que
 def _required(value: str, field: str) -> None:
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"Expected a nonempty {field}.")
+
+
+_CAPTURE_DATE = re.compile(r"\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(Z|[+-]\d{2}:\d{2})?)?")
+
+
+def _capture_date(value):
+    """Accept the precision the source shows: a YYYY-MM-DD date, or an RFC 3339 timestamp with its offset.
+    A time without an offset names no instant, so it is refused rather than guessed."""
+    if value is None:
+        return
+    match = _CAPTURE_DATE.fullmatch(value) if isinstance(value, str) else None
+    try:
+        if match:
+            date.fromisoformat(value[:10])
+            if len(value) > 10:
+                datetime.fromisoformat(value[:-1] + "+00:00" if value.endswith("Z") else value)
+    except ValueError:
+        match = None
+    if match and len(value) > 10 and not match.group(1):
+        raise ValueError("A capture time needs its timezone offset (2026-01-01T11:58:00-08:00 or "
+                         "2026-01-01T19:58:00Z). Send the date alone if the offset is unknown.")
+    if not match:
+        raise ValueError("Use a YYYY-MM-DD capture date, or an RFC 3339 timestamp with offset when the source "
+                         "shows the time, or null when unknown.")
+
+
+def _capture_day(value):
+    """The date part of a capture date or timestamp, for paths and readers that keep a date."""
+    return value[:10] if value else None
 
 
 def _domain(value):
@@ -199,6 +229,12 @@ class Core:
             return True
         return self.store._git("rev-parse", "--verify", "--quiet", EvolutionStore.ref,
                                check=False).returncode == 0
+
+    def get_capture_skill(self, expected_sha256: str | None = None) -> dict[str, Any]:
+        """Return Core's capture skill (SKILL.md text and SHA-256). Guidance only: it grants no permission.
+        Pass expected_sha256 to confirm a copy you already hold is current."""
+        import capture_skill
+        return capture_skill.get_skill(expected_sha256)
 
     def discover(self, task: str | None = None, domain: str | None = None) -> dict[str, Any]:
         """List workspace capabilities and return optional task- and domain-specific guidance."""
@@ -519,8 +555,9 @@ class Core:
         transcriptions have different coverage from whole source text or original-media bytes.
         Use version_of_source_id to link enriched or changed text from the same source URL.
 
-        captured is the date the original material was created or recorded (for a call,
-        the call date), not the import date; use null when unknown. Core records the import date as ingested.
+        captured is when the original material was created or recorded (for a call, the call date), not the
+        import date: a YYYY-MM-DD date, or an RFC 3339 timestamp with offset when the source shows the time.
+        Use null when unknown. Core records the import date as ingested.
 
         conversation optionally identifies the chat this came from (a link or ID) when the client exposes
         one. Core itself records saved_at (local time) and saved_by (the connected app).
@@ -535,8 +572,7 @@ class Core:
             _required(value, field)
         if input_type not in get_args(InputType) or coverage not in get_args(InputCoverage):
             raise ValueError("Unknown input type or capture coverage.")
-        if captured is not None and (not isinstance(captured, str) or date.fromisoformat(captured).isoformat() != captured):
-            raise ValueError("Use a YYYY-MM-DD capture date, or null when unknown.")
+        _capture_date(captured)
         if not isinstance(tags, list) or not tags:
             raise ValueError("Supply at least one tag.")
         for tag in tags:
@@ -570,7 +606,7 @@ class Core:
         # This digest identifies a single capture, including when multiple captures
         # of the same URL or title contain different evidence.
         source_id = "input-" + hashlib.sha256(operation_id.encode()).hexdigest()
-        path = f"inputs/{captured or 'undated'}-{source_id}.md"
+        path = f"inputs/{_capture_day(captured) or 'undated'}-{source_id}.md"
         body = content.encode("utf-8")
         fields = {"source_id": source_id, "path": path, "domain": "inputs", **metadata,
                   "content_sha256": hashlib.sha256(body).hexdigest()}
@@ -740,7 +776,8 @@ class Core:
         The source URL and revision identify provenance; Core never fetches the URL.
         Retrieve the original by its source ID. Keep interpretations in separately
         sourced observations. A version link must match an existing source URL.
-        Leave captured null when the original date is unknown; ingested records the import date.
+        captured is a YYYY-MM-DD date, or an RFC 3339 timestamp with offset when the original shows the time.
+        Leave it null when the original date is unknown; ingested records the import date.
         filename is the name to show (the chat's, else the file's own); original_filename and source_folder
         record the file's own name and folder when Core or the local relay read it. source_ref is an optional
         stable source ID. Earlier saves of the same bytes or source are reported, never refused.
@@ -793,12 +830,11 @@ class Core:
                     raise ValueError(f"Supply a single-line {name} of at most {limit} characters.")
                 metadata[name] = value
         capture_date = captured
-        if capture_date is not None and (not isinstance(capture_date, str) or date.fromisoformat(capture_date).isoformat() != capture_date):
-            raise ValueError("Use a YYYY-MM-DD capture date, or null when unknown.")
+        _capture_date(capture_date)
 
         source_id = "input-" + hashlib.sha256(operation_id.encode()).hexdigest()
         fields = {**metadata, "captured": capture_date, "source_id": source_id, "domain": "inputs",
-                  "path": f"inputs/{capture_date or 'undated'}-{source_id}.md",
+                  "path": f"inputs/{_capture_day(capture_date) or 'undated'}-{source_id}.md",
                   "content_sha256": hashlib.sha256(b"").hexdigest()}
         vault = image_capture.Originals(self.store)
 
@@ -842,7 +878,8 @@ class Core:
     def capture_file(self, operation_id: str, expected_revision: str, content: str | None = None,
                      path: str | None = None, filename: str | None = None, title: str | None = None,
                      author: str | None = None, captured: str | None = None, tags: list[str] | None = None,
-                     sensitivity: Sensitivity = "normal", source_ref: str | None = None) -> dict[str, Any]:
+                     sensitivity: Sensitivity = "normal", source_ref: str | None = None,
+                     source_url: str | None = None, media_note: str | None = None) -> dict[str, Any]:
         """Keep a whole file verbatim and let Core decide what to do with it (DR-017 build step 2).
 
         Send either content (the file's full text) or, on a local connection, path (an absolute path to a
@@ -856,10 +893,28 @@ class Core:
         (never the path), so files that share a name, such as transcript.md, stay distinguishable. source_ref is
         an optional stable source ID (opencarry:33FA8C, drive:<file ID>). Earlier saves of the same bytes or
         source are reported in same_content_as / same_source_ref_as, never refused.
+
+        source_url is the page a downloaded file came from, so find_input_captures finds the file by URL as it
+        finds a capture_input. media_note says what the file holds and how it was obtained, for example that a
+        transcript is automatic or that a page mixes the speaker's words with the publisher's.
         """
         if not self.writable:
             raise PermissionError("This workspace connection is read-only.")
         _required(operation_id, "operation ID")
+        if source_url is not None:
+            # Exact-match lookups need the URL as the page gives it: no spaces, no padding, a real port.
+            try:
+                parsed = urlsplit(source_url) if isinstance(source_url, str) else None
+                port_ok = parsed is not None and (parsed.port is None or parsed.port > 0)
+            except ValueError:
+                parsed, port_ok = None, False
+            if (parsed is None or not port_ok or parsed.scheme not in {"http", "https"} or not parsed.hostname
+                    or parsed.username is not None or len(source_url) > 2048
+                    or any(character.isspace() or not character.isprintable() for character in source_url)):
+                raise ValueError("Supply an absolute HTTP(S) source URL without embedded credentials or spaces, "
+                                 "at most 2048 characters.")
+        if media_note is not None:
+            _required(media_note, "media note")
         if (content is None) == (path is None):
             raise ValueError("Send either the file's content or its path, not both.")
         origin = None
@@ -872,8 +927,7 @@ class Core:
         if filename is not None:
             filename = Path(filename.replace("\\", "/")).name
             _required(filename, "file name")
-        if captured is not None and (not isinstance(captured, str) or date.fromisoformat(captured).isoformat() != captured):
-            raise ValueError("Use a YYYY-MM-DD capture date, or null when unknown.")
+        _capture_date(captured)
         tags = list(tags or ["file"])
         for tag in tags:
             _required(tag, "tag")
@@ -892,13 +946,17 @@ class Core:
         source_ref = _source_ref(source_ref)
         if source_ref is not None:
             metadata["source_ref"] = source_ref
+        if source_url is not None:
+            metadata["source-url"] = source_url
+        if media_note is not None:
+            metadata["media_note"] = media_note
         if items is not None:
             metadata["items"] = items
         if sensitivity != "normal":
             metadata["sensitivity"] = sensitivity
         source_id = "input-" + hashlib.sha256(operation_id.encode()).hexdigest()
         body = content.encode("utf-8")
-        fields = {"source_id": source_id, "path": f"inputs/{captured or 'undated'}-{source_id}.md", "domain": "inputs",
+        fields = {"source_id": source_id, "path": f"inputs/{_capture_day(captured) or 'undated'}-{source_id}.md", "domain": "inputs",
                   **metadata, "content_sha256": hashlib.sha256(body).hexdigest()}
         cards = file_import.vcards(content) if fmt == "vcard" else []
 

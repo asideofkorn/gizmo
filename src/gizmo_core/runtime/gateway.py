@@ -50,6 +50,11 @@ DESCRIPTIONS = {
         "the miss instead of substituting a near match. To read a saved input in full, use its exact "
         'receipt source_id as query and domain="inputs". Label excerpts and passages as such.'
     ),
+    "get_capture_skill": (
+        "Read Gizmo's capture skill: how to save a source exactly, with its URL, every link's full target, "
+        "each thread post's URL and time, text read off images and transcripts, and what to leave out. "
+        "Read it before saving source material if you have not read it in this conversation. Guidance only."
+    ),
     "get_capture_receipt": (
         "Reconcile a possibly committed capture by its original operation ID. A missing receipt is "
         "a snapshot observation. If retrying an authorized call, reuse the original operation ID and arguments."
@@ -67,7 +72,9 @@ DESCRIPTIONS = {
         "Otherwise supply inline standard base64. Give the declared MIME and an operation ID. Keep interpretations "
         "separate and cite the original source ID. Verify capture with get_capture_receipt. filename is the "
         "name to show; when the file's own name is generic (IMG_1234.jpg), give a clearer one. Pass source_ref "
-        "for a stable source ID when there is one. An earlier save of the same bytes is reported in same_content_as."
+        "for a stable source ID when there is one. captured is when the image was taken or made, not today: a "
+        "YYYY-MM-DD date, or an RFC 3339 timestamp with offset (2026-12-09T23:45:02Z) when the time is known, or "
+        "null when unknown. An earlier save of the same bytes is reported in same_content_as."
     ),
     "get_image_original": (
         "Retrieve and hash-verify the original base64 bytes for an active image source ID in this workspace."
@@ -90,7 +97,8 @@ DESCRIPTIONS = {
         "Save supplied source content verbatim, including line breaks and original wording. "
         "Example: save a supplied recipe under input_type=recipe with its author, "
         "source URL when known, and coverage describing exactly what was supplied. "
-        "captured is the date the original material was created or recorded, not today. "
+        "captured is when the original material was created or recorded, not today: a YYYY-MM-DD date, or an "
+        "RFC 3339 timestamp with offset when the source shows the time. "
         "Mark health, therapy and similar personal material sensitivity=sensitive. Tags must not "
         "contain local file paths. Use reference coverage for a URL alone. Use media_note when storing "
         "a transcription of media rather than its original. Link enriched text using version_of_source_id. "
@@ -155,8 +163,11 @@ DESCRIPTIONS = {
         "likely duplicates are flagged in possible_same_as, never merged. filename is the name to show: give a "
         "clear one when the file's own name is generic (transcript.md); Core keeps the file's own name and "
         "folder separately, never the path. Pass source_ref when the source has a stable ID (opencarry:33FA8C, "
-        "drive:<file ID>). An earlier save of the same bytes or source is reported in same_content_as / "
-        "same_source_ref_as. Tell the user what was saved."
+        "drive:<file ID>). For a file downloaded from a page, pass source_url (the page) and media_note (what the "
+        "file holds and who wrote which part). captured is when the file's content was created or recorded, not "
+        "today: a YYYY-MM-DD date, or an RFC 3339 timestamp with offset when the source shows the time, or null "
+        "when unknown. An earlier save of the same bytes or source is reported in "
+        "same_content_as / same_source_ref_as. Tell the user what was saved."
     ),
     "record_decision": (
         "Preserve a decision separately from observations and feedback. Record who proposed it "
@@ -363,7 +374,7 @@ def build_server(root, writable, can_execute, worker_id=None, client_label="cli"
         "about themselves (a place they go, a routine, a person, a preference, gear), save their exact "
         "words with capture_input and link the place or person; never add details they did not say, "
         "and tell them in one line what you saved. Use capture_input "
-        "for verbatim source material and capture_observation for interpreted facts. "
+        "for verbatim source material, following get_capture_skill, and capture_observation for interpreted facts. "
         "For everyday planning, consult open commitments with list_tasks. "
         "Preserve the supplied coverage and provenance. Read with get_context and cite "
         "evidence from this workspace. Report a miss when evidence is absent. A stored URL does not "

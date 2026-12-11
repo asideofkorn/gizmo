@@ -60,6 +60,14 @@ class OriginalImageTests(unittest.TestCase):
                 "captured": "2026-12-05", "author": "Fictional archive", "sensitivity": "sensitive",
                 **values}
 
+    def test_capture_date_keeps_an_offset_timestamp_with_a_date_only_path(self):
+        saved = self.core.capture_image(**self.args("fixture-stamp", captured="2026-12-05T09:30:00+01:00"))["result"]
+        self.assertEqual(saved["captured"], "2026-12-05T09:30:00+01:00")
+        path = self.core.get_context(saved["source_id"], "inputs")["matches"][0]["path"]
+        self.assertTrue(path.startswith("inputs/2026-12-05-"), path)
+        with self.assertRaisesRegex(ValueError, "timezone offset"):
+            self.core.capture_image(**self.args("fixture-naive", captured="2026-12-05T09:30:00"))
+
     def test_local_and_inline_read_back_originals_after_restart_and_backup(self):
         # A misleading suffix has no effect when the decoded signature matches
         # the declared type.

@@ -315,7 +315,8 @@ def _plan_create(snapshot, state, people, args):
     url = row.get("source-url")
     source.setdefault("kind", "import" if url else "authored")
     source.setdefault("original_text", _input_text(snapshot, row))
-    source.setdefault("captured_on", row["captured"])
+    # A recipe keeps the input's date; an undated input gives an unknown date, never an invented one.
+    source.setdefault("captured_on", row["captured"][:10] if row.get("captured") else None)
     if url:
         source.setdefault("url", url)
         source.setdefault("attribution", row.get("author"))
