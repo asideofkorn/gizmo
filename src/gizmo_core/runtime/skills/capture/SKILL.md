@@ -58,6 +58,26 @@ Start the content with one line naming the author, the platform's topic or
 label if shown, and the posting date. When a post links to an article the user
 also wants, save the article as its own input.
 
+### Long or downloaded documents
+
+- Look for the publisher's own full text first: a "Markdown", "plain text" or
+  "full transcript" link on the page, or one in a video's description. Prefer
+  it to a third-party copy, and an edited transcript to an automatic one.
+- When the text is longer than you can copy reliably, don't retype it. Ask the
+  user before downloading, naming the file, its source and its size. Download
+  it into its own new, empty folder and save it with `capture_file` using
+  `path`, so the bytes reach Gizmo unchanged and their SHA-256 is recorded.
+  Pass `source_url` (the page), `source_ref` for a platform ID
+  (`youtube:<video ID>`), `title`, `author`, `captured` and `media_note`.
+- `capture_file` is only offered on a local connection. On a hosted one, send
+  the full text with `capture_input`.
+- When a page mixes voices, such as a speaker's transcript under the
+  publisher's write-up and slide descriptions, name each in `author` or
+  `media_note`, so the write-up is never cited as the speaker's words.
+- An automatic transcript keeps its errors (a misheard name stays misheard).
+  Say in `media_note` that it is automatic; corrections go in a separate
+  observation.
+
 ### Images and media
 
 - `capture_input` keeps text only. When an image matters, save the original

@@ -161,8 +161,9 @@ DESCRIPTIONS = {
         "likely duplicates are flagged in possible_same_as, never merged. filename is the name to show: give a "
         "clear one when the file's own name is generic (transcript.md); Core keeps the file's own name and "
         "folder separately, never the path. Pass source_ref when the source has a stable ID (opencarry:33FA8C, "
-        "drive:<file ID>). An earlier save of the same bytes or source is reported in same_content_as / "
-        "same_source_ref_as. Tell the user what was saved."
+        "drive:<file ID>). For a file downloaded from a page, pass source_url (the page) and media_note (what the "
+        "file holds and who wrote which part). An earlier save of the same bytes or source is reported in "
+        "same_content_as / same_source_ref_as. Tell the user what was saved."
     ),
     "record_decision": (
         "Preserve a decision separately from observations and feedback. Record who proposed it "

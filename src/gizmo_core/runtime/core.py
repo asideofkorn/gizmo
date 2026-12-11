@@ -878,7 +878,8 @@ class Core:
     def capture_file(self, operation_id: str, expected_revision: str, content: str | None = None,
                      path: str | None = None, filename: str | None = None, title: str | None = None,
                      author: str | None = None, captured: str | None = None, tags: list[str] | None = None,
-                     sensitivity: Sensitivity = "normal", source_ref: str | None = None) -> dict[str, Any]:
+                     sensitivity: Sensitivity = "normal", source_ref: str | None = None,
+                     source_url: str | None = None, media_note: str | None = None) -> dict[str, Any]:
         """Keep a whole file verbatim and let Core decide what to do with it (DR-017 build step 2).
 
         Send either content (the file's full text) or, on a local connection, path (an absolute path to a
@@ -892,10 +893,23 @@ class Core:
         (never the path), so files that share a name, such as transcript.md, stay distinguishable. source_ref is
         an optional stable source ID (opencarry:33FA8C, drive:<file ID>). Earlier saves of the same bytes or
         source are reported in same_content_as / same_source_ref_as, never refused.
+
+        source_url is the page a downloaded file came from, so find_input_captures finds the file by URL as it
+        finds a capture_input. media_note says what the file holds and how it was obtained, for example that a
+        transcript is automatic or that a page mixes the speaker's words with the publisher's.
         """
         if not self.writable:
             raise PermissionError("This workspace connection is read-only.")
         _required(operation_id, "operation ID")
+        if source_url is not None:
+            parsed = urlsplit(source_url) if isinstance(source_url, str) else None
+            if (parsed is None or parsed.scheme not in {"http", "https"} or not parsed.hostname
+                    or parsed.username is not None or len(source_url) > 2048
+                    or any(ord(character) < 32 for character in source_url)):
+                raise ValueError("Supply an absolute HTTP(S) source URL without embedded credentials, "
+                                 "on one line and at most 2048 characters.")
+        if media_note is not None:
+            _required(media_note, "media note")
         if (content is None) == (path is None):
             raise ValueError("Send either the file's content or its path, not both.")
         origin = None
@@ -927,6 +941,10 @@ class Core:
         source_ref = _source_ref(source_ref)
         if source_ref is not None:
             metadata["source_ref"] = source_ref
+        if source_url is not None:
+            metadata["source-url"] = source_url
+        if media_note is not None:
+            metadata["media_note"] = media_note
         if items is not None:
             metadata["items"] = items
         if sensitivity != "normal":
