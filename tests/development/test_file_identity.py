@@ -94,6 +94,18 @@ class SourceTests(Base):
         with self.assertRaisesRegex(ValueError, "timezone offset"):
             self.save("op-naive", path=str(self.day2), captured="2026-01-01T17:20:42")
 
+    def test_an_image_keeps_a_utc_timestamp_in_either_spelling(self):
+        for op, stamp in (("op-img-z", "2026-01-02T03:04:05Z"), ("op-img-utc", "2026-01-02T03:04:05+00:00")):
+            with self.subTest(stamp=stamp):
+                saved = self.core.capture_image(operation_id=op, expected_revision=self.rev(), mime_type="image/png",
+                                                data_base64=base64.b64encode(PNG).decode(), captured=stamp)["result"]
+                self.assertEqual(saved["captured"], stamp)
+                path = self.core.get_context(saved["source_id"], "inputs")["matches"][0]["path"]
+                self.assertTrue(path.startswith("inputs/2026-01-02-"), path)
+        with self.assertRaisesRegex(ValueError, "timezone offset"):
+            self.core.capture_image(operation_id="op-img-naive", expected_revision=self.rev(), mime_type="image/png",
+                                    data_base64=base64.b64encode(PNG).decode(), captured="2026-01-02T03:04:05")
+
 
 class RelayTests(Base):
     def test_a_chats_name_is_kept_and_the_files_own_facts_travel_in_meta(self):
