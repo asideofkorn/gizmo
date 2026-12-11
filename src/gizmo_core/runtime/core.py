@@ -902,12 +902,17 @@ class Core:
             raise PermissionError("This workspace connection is read-only.")
         _required(operation_id, "operation ID")
         if source_url is not None:
-            parsed = urlsplit(source_url) if isinstance(source_url, str) else None
-            if (parsed is None or parsed.scheme not in {"http", "https"} or not parsed.hostname
+            # Exact-match lookups need the URL as the page gives it: no spaces, no padding, a real port.
+            try:
+                parsed = urlsplit(source_url) if isinstance(source_url, str) else None
+                port_ok = parsed is not None and (parsed.port is None or parsed.port > 0)
+            except ValueError:
+                parsed, port_ok = None, False
+            if (parsed is None or not port_ok or parsed.scheme not in {"http", "https"} or not parsed.hostname
                     or parsed.username is not None or len(source_url) > 2048
-                    or any(ord(character) < 32 for character in source_url)):
-                raise ValueError("Supply an absolute HTTP(S) source URL without embedded credentials, "
-                                 "on one line and at most 2048 characters.")
+                    or any(character.isspace() or not character.isprintable() for character in source_url)):
+                raise ValueError("Supply an absolute HTTP(S) source URL without embedded credentials or spaces, "
+                                 "at most 2048 characters.")
         if media_note is not None:
             _required(media_note, "media note")
         if (content is None) == (path is None):

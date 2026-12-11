@@ -145,6 +145,13 @@ class RecipeFromCaptureTests(Base):
         # Core asks for captured=null when the date is unknown; the recipe must not invent one.
         self.assertIsNone(self.recipe_from_capture_dated(None)["source"]["captured_on"])
 
+    def test_a_recipe_source_must_still_state_its_date_or_null(self):
+        import recipes
+        base = {"kind": "authored", "original_text": "Fictional notes"}
+        recipes.validate_source({**base, "captured_on": None})
+        with self.assertRaisesRegex(ValueError, "captured_on"):
+            recipes.validate_source(base)
+
     def test_timestamped_input_gives_the_recipe_its_date(self):
         recipe = self.recipe_from_capture_dated("2026-11-29T18:05:00-08:00")
         self.assertEqual(recipe["source"]["captured_on"], "2026-11-29")

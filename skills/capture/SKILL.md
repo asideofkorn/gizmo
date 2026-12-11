@@ -115,4 +115,8 @@ content in it.
   operation ID before retrying. Retry with the same ID and arguments.
 - Several inputs: save them one at a time, each with the revision the last
   save returned.
-- To fix a saved input, use `correct_record`. Don't save a near-duplicate.
+- To fix a saved input, save the corrected text with `capture_input` and
+  `version_of_source_id` set to the original's source ID, or withdraw it with
+  `withdraw_input` and save it again (the only route for a file). Don't save an
+  unlinked near-duplicate. `correct_record` changes observations and
+  decisions, not inputs.

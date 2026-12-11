@@ -76,13 +76,23 @@ class SourceTests(Base):
 
     def test_bad_source_urls_and_empty_notes_are_refused_before_writing(self):
         for url in ("ftp://files.example.invalid/a.md", "talks.example.invalid/a", "https://u:p@example.invalid/a",
-                    "https://example.invalid/a\nb", "https://example.invalid/" + "a" * 2048, "", 7):
+                    "https://example.invalid/a\nb", "https://example.invalid/" + "a" * 2048, "", 7,
+                    " https://example.invalid/a", "https://example.invalid/a ", "https://example.invalid/a b",
+                    "https://example.invalid/a\u2028b", "https://[::1/a", "https://example.invalid:port/a"):
             with self.subTest(url=url), self.assertRaisesRegex(ValueError, "HTTP\\(S\\) source URL"):
                 self.save("op-bad-url", path=str(self.day1), source_url=url)
         with self.assertRaisesRegex(ValueError, "media note"):
             self.save("op-bad-note", path=str(self.day1), media_note="  ")
         self.assertEqual(self.core.get_capture_receipt("op-bad-url")["status"], "not_found")
         self.assertEqual(self.core.get_capture_receipt("op-bad-note")["status"], "not_found")
+
+    def test_a_file_keeps_an_offset_timestamp_with_a_date_only_path(self):
+        saved = self.save("op-stamp", path=str(self.day1), captured="2026-01-01T17:20:42-08:00")
+        self.assertEqual(saved["captured"], "2026-01-01T17:20:42-08:00")
+        path = self.core.get_context(saved["source_id"], "inputs")["matches"][0]["path"]
+        self.assertTrue(path.startswith("inputs/2026-01-01-"), path)
+        with self.assertRaisesRegex(ValueError, "timezone offset"):
+            self.save("op-naive", path=str(self.day2), captured="2026-01-01T17:20:42")
 
 
 class RelayTests(Base):
