@@ -72,7 +72,9 @@ DESCRIPTIONS = {
         "Otherwise supply inline standard base64. Give the declared MIME and an operation ID. Keep interpretations "
         "separate and cite the original source ID. Verify capture with get_capture_receipt. filename is the "
         "name to show; when the file's own name is generic (IMG_1234.jpg), give a clearer one. Pass source_ref "
-        "for a stable source ID when there is one. An earlier save of the same bytes is reported in same_content_as."
+        "for a stable source ID when there is one. captured is when the image was taken or made, not today: a "
+        "YYYY-MM-DD date, or an RFC 3339 timestamp with offset (2026-12-09T23:45:02Z) when the time is known, or "
+        "null when unknown. An earlier save of the same bytes is reported in same_content_as."
     ),
     "get_image_original": (
         "Retrieve and hash-verify the original base64 bytes for an active image source ID in this workspace."
@@ -162,7 +164,9 @@ DESCRIPTIONS = {
         "clear one when the file's own name is generic (transcript.md); Core keeps the file's own name and "
         "folder separately, never the path. Pass source_ref when the source has a stable ID (opencarry:33FA8C, "
         "drive:<file ID>). For a file downloaded from a page, pass source_url (the page) and media_note (what the "
-        "file holds and who wrote which part). An earlier save of the same bytes or source is reported in "
+        "file holds and who wrote which part). captured is when the file's content was created or recorded, not "
+        "today: a YYYY-MM-DD date, or an RFC 3339 timestamp with offset when the source shows the time, or null "
+        "when unknown. An earlier save of the same bytes or source is reported in "
         "same_content_as / same_source_ref_as. Tell the user what was saved."
     ),
     "record_decision": (
