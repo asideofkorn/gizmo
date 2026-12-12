@@ -8,10 +8,12 @@ from pathlib import Path
 import subprocess
 import sys
 import time
-from typing import Any
+from types import UnionType
+from typing import Any, Union, get_args, get_origin
 
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
+from mcp.server.fastmcp.utilities.func_metadata import FuncMetadata
 
 import calllog
 import provenance
@@ -318,15 +320,47 @@ def _profile(writable, can_execute, worker_id, can_review=None):
             else "write" if writable else "read")
 
 
+def text_fields(arg_model):
+    """Argument names (and aliases) whose type accepts plain text, such as str or str | None."""
+    names = set()
+    for name, field in arg_model.model_fields.items():
+        annotation = field.annotation
+        if annotation is str or (get_origin(annotation) in (Union, UnionType) and str in get_args(annotation)):
+            names.update({name, field.alias} - {None})
+    return names
+
+
+class _TextKeepingMetadata(FuncMetadata):
+    """The SDK parses a string argument as JSON whenever its annotation is not exactly str, so an optional
+    text field (str | None) turned a JSON file sent as text into an object (then refused it) and the text
+    "null" into a missing value. Text arguments stay as sent; lists and objects sent as JSON text are
+    still parsed."""
+
+    def pre_parse_json(self, data):
+        parsed = super().pre_parse_json(data)
+        for name in text_fields(self.arg_model) & set(data):
+            if isinstance(data[name], str):
+                parsed[name] = data[name]
+        return parsed
+
+
+def _keep_text_arguments(server):
+    for tool in server._tool_manager._tools.values():
+        metadata = tool.fn_metadata
+        if not isinstance(metadata, _TextKeepingMetadata):
+            tool.fn_metadata = _TextKeepingMetadata.model_construct(
+                **{name: getattr(metadata, name) for name in FuncMetadata.model_fields})
+
+
 def _finish_server(server, root, version, profile):
     from backend import identity, is_postgres
-    if not is_postgres(root):
-        return request_metrics.install(server, root, version, profile, identify=lambda: _connection(server, None))
-    def get_backend_identity() -> dict[str, Any]:
-        """Identify the selected backend, workspace, role profile and exact runtime digest; no credentials."""
-        return {**identity(root, profile), "core_build": BUILD["label"]}
-    server.add_tool(get_backend_identity, name="get_backend_identity", structured_output=True,
-                    annotations=read_annotations())
+    if is_postgres(root):
+        def get_backend_identity() -> dict[str, Any]:
+            """Identify the selected backend, workspace, role profile and exact runtime digest; no credentials."""
+            return {**identity(root, profile), "core_build": BUILD["label"]}
+        server.add_tool(get_backend_identity, name="get_backend_identity", structured_output=True,
+                        annotations=read_annotations())
+    _keep_text_arguments(server)
     return request_metrics.install(server, root, version, profile, identify=lambda: _connection(server, None))
 
 
