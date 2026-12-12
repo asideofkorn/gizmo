@@ -12,6 +12,7 @@ from pydantic import Field
 
 from core_version import VERSION
 import entity_domain
+import document_capture
 import file_import
 import file_origins
 import image_capture
@@ -726,7 +727,7 @@ class Core:
         capture = input_capture.describe(row, content, requested)
         if capture["capture_kind"] == "original_media":
             try:
-                image_capture.Originals(self.store).read(row["source_id"], row["original_image"])
+                image_capture.Originals(self.store).read(row["source_id"], input_capture.original(row))
             except image_capture.OriginalUnavailable:
                 capture.update(status="original_unavailable", original_integrity="unavailable")
                 if requested is not None:
@@ -759,7 +760,8 @@ class Core:
             path, "This connection can't read files from disk. Send the file's text as content, or connect through the local relay, which reads the path for you.",
             "Core reads files only inside the user's own folders. Send the text as content.")
         if resolved.suffix.casefold() not in file_import.EXTENSIONS:
-            raise ValueError("Core reads text exports only: " + ", ".join(sorted(file_import.EXTENSIONS)) + ".")
+            raise ValueError("Core reads text exports (" + ", ".join(sorted(file_import.EXTENSIONS))
+                             + ") and PDFs. Save an image with capture_image.")
         if resolved.stat().st_size > file_import.MAX_FILE_BYTES:
             raise ValueError("The file is larger than 20 MB. Split it and capture each part.")
         try:
@@ -866,26 +868,34 @@ class Core:
         return receipt
 
     def get_image_original(self, source_id: str) -> dict[str, Any]:
-        """Read verified original bytes for an active image source in this workspace."""
+        """Read verified original bytes for an active image or document (PDF) source in this workspace."""
         _required(source_id, "source ID")
         revision, _, state, receipts = self.store._load()
         row = state.get("inputs", {}).get(source_id)
         if not row or row.get("capture_kind") != "original_media":
-            raise ValueError("Supply the source ID of an active original image in this workspace.")
+            raise ValueError("Supply the source ID of an active original image or PDF in this workspace.")
         input_capture.input_body(state, row)
-        original = row["original_image"]
+        original = input_capture.original(row)
         raw = image_capture.Originals(self.store).read(source_id, original)
         operation_id = row["operation_id"]
         receipt = self.store.receipt(operation_id)
-        return {"source_id": source_id, "revision": receipt["revision"], "original_image": original,
+        key = "original_image" if "original_image" in row else "original_file"
+        return {"source_id": source_id, "revision": receipt["revision"], key: original,
                 "original_integrity": "verified", "data_base64": base64.b64encode(raw).decode("ascii")}
 
     def capture_file(self, operation_id: str, expected_revision: str, content: str | None = None,
                      path: str | None = None, filename: str | None = None, title: str | None = None,
                      author: str | None = None, captured: str | None = None, tags: list[str] | None = None,
                      sensitivity: Sensitivity = "normal", source_ref: str | None = None,
-                     source_url: str | None = None, media_note: str | None = None) -> dict[str, Any]:
+                     source_url: str | None = None, media_note: str | None = None,
+                     data_base64: str | None = None) -> dict[str, Any]:
         """Keep a whole file verbatim and let Core decide what to do with it (DR-017 build step 2).
+
+        A PDF is kept as its original bytes (up to 20 MiB), in the same private store as images: send path
+        (a .pdf on a local connection) or data_base64. Core checks it is a whole PDF and never parses it, so
+        it can't search the PDF's words itself. Send the text you read from it as content to make it
+        searchable and quotable with get_input_passage; say in media_note how you got that text. Retrieve
+        the original with get_image_original.
 
         Send either content (the file's full text) or, on a local connection, path (an absolute path to a
         text export such as .vcf, .csv, .ics, .json, .txt or .md). Core keeps only the file name, never the
@@ -920,34 +930,64 @@ class Core:
                                  "at most 2048 characters.")
         if media_note is not None:
             _required(media_note, "media note")
-        if (content is None) == (path is None):
-            raise ValueError("Send either the file's content or its path, not both.")
-        origin = None
-        if path is not None:
-            _required(path, "path")
-            resolved, content = self._read_local(path)
-            filename = filename or resolved.name
-            origin = file_origins.origin(resolved, {*file_origins.roots(), *self.file_roots})
-        _required(content, "content")
+        origin = original = None
+        if data_base64 is not None or (isinstance(path, str) and document_capture.is_document(filename=path)):
+            if (path is None) == (data_base64 is None):
+                raise ValueError("Send a PDF as its path or as data_base64, not both.")
+            if path is not None:
+                _required(path, "path")
+                resolved = self._allowed_local_file(
+                    path, "This connection doesn't read local paths itself; send data_base64, or connect through "
+                    "the local relay, which reads the path for you.",
+                    "Core reads files only inside the user's own folders. Send the PDF as data_base64.")
+                try:
+                    raw = image_capture.read_file(resolved)
+                except (OSError, ValueError):
+                    raise ValueError("The PDF must be a regular file of at most 20 MiB.") from None
+                filename = filename or resolved.name
+                origin = file_origins.origin(resolved, {*file_origins.roots(), *self.file_roots})
+            else:
+                try:
+                    raw = image_capture.decode_inline(data_base64)
+                except ValueError:
+                    raise ValueError("Send the PDF as standard base64 (no data URI or line breaks), "
+                                     "at most 20 MiB decoded.") from None
+            original = document_capture.inspect(raw)
+            if content is not None and not isinstance(content, str):
+                raise ValueError("content is the PDF's text as a string.")
+            content = content or ""
+        else:
+            if (content is None) == (path is None):
+                raise ValueError("Send either the file's content or its path, not both.")
+            if path is not None:
+                _required(path, "path")
+                resolved, content = self._read_local(path)
+                filename = filename or resolved.name
+                origin = file_origins.origin(resolved, {*file_origins.roots(), *self.file_roots})
+            _required(content, "content")
         if filename is not None:
             filename = Path(filename.replace("\\", "/")).name
             _required(filename, "file name")
         _capture_date(captured)
-        tags = list(tags or ["file"])
+        tags = list(tags or (["file", "pdf"] if original else ["file"]))
         for tag in tags:
             _required(tag, "tag")
             if _LOCAL_PATH.search(tag):
                 raise ValueError("Tags must not contain a local path. Describe the source instead.")
         if sensitivity not in get_args(Sensitivity):
             raise ValueError("Expected normal or sensitive.")
-        fmt, items = file_import.detect(content, filename)
+        fmt, items = ("pdf", None) if original else file_import.detect(content, filename)
         metadata = {"title": title or filename or f"{fmt} file", "role": "raw-input", "type": "file",
                     "coverage": "full", "author": author or "not stated", "captured": captured, "tags": tags,
                     "status": "captured", "format": fmt}
+        if original:
+            metadata.update(capture_kind="original_media", original_file=original,
+                            pdf_text=("supplied with the file" if content else "not saved"))
         if filename:
             metadata["filename"] = filename
         body_sha256 = hashlib.sha256(content.encode("utf-8")).hexdigest()
-        metadata.update(origin or provenance.file_origin(body_sha256) or {})
+        fingerprint = original["sha256"] if original else body_sha256
+        metadata.update(origin or provenance.file_origin(fingerprint) or {})
         source_ref = _source_ref(source_ref)
         if source_ref is not None:
             metadata["source_ref"] = source_ref
@@ -965,10 +1005,23 @@ class Core:
                   **metadata, "content_sha256": hashlib.sha256(body).hexdigest()}
         cards = file_import.vcards(content) if fmt == "vcard" else []
 
+        vault = image_capture.Originals(self.store) if original else None
+
         def apply(state, revision):
-            same = _same_as(state, source_id, fields["content_sha256"], source_ref)
+            same = _same_as(state, source_id, fingerprint, source_ref)
+            if vault:
+                # Publish the bytes first: no reader can address them until the record commits.
+                vault.put(source_id, raw, original)
             row = _put_input(state, operation_id, metadata, body, fields)
             result = {**{k: v for k, v in row.items() if k != "path"}, **same}
+            if original:
+                result["next_step"] = (
+                    f"Core kept the PDF's original bytes as {source_id}; get_image_original returns them. "
+                    + ("Its text, as you sent it, is searchable with get_context." if content else
+                       "Core doesn't read PDF text, so only its title, file name and tags are searchable. If you "
+                       f"can read it, save its text with capture_input (coverage transcribed) citing {source_id} "
+                       "in media_note."))
+                return result
             if not cards:
                 result["next_step"] = (
                     f"Core kept the file as {source_id} and searches it with get_context. It doesn't turn "
@@ -989,7 +1042,16 @@ class Core:
                 "duplicates are flagged in possible_same_as and were not merged. Tell the user how many contacts "
                 "were saved and how many look like duplicates.")
             return result
-        return self._write(operation_id, {"tool": "capture_file", **fields}, expected_revision, apply, additive=True)
+        if vault is None:
+            return self._write(operation_id, {"tool": "capture_file", **fields}, expected_revision, apply,
+                               additive=True)
+        with vault.write_lock():
+            receipt = self._write(operation_id, {"tool": "capture_file", **fields}, expected_revision, apply,
+                                  additive=True)
+            if receipt["result"].get("status") == "captured":
+                vault.read(source_id, original)
+                receipt["result"]["original_integrity"] = "verified"
+        return receipt
 
     @request_metrics.measured("input_retrieval", "input_scans")
     def _raw_inputs(self, state, query, with_truncation=False, input_type=None, limit=SEARCH_LIMIT):
@@ -1056,7 +1118,7 @@ class Core:
                     result["excerpt"] = content[:400]
                 else:
                     result["read_more"] = READ_MORE
-            if result["capture_kind"] != "original_media":
+            if result["capture_kind"] != "original_media" or content:
                 result["expansion"] = {"tool": "get_input_passage", "source_id": row["source_id"],
                     "revision": receipt["revision"], "total_lines": len(content.splitlines()),
                     "max_lines": 200, "max_characters": 20000}
@@ -1072,7 +1134,8 @@ class Core:
         truncated.next_start_line to continue from. Pass the source's own revision, expansion.revision in its get_context match,
         not the workspace revision a response reports at its top level. Withdrawn sources are never served.
         PostgreSQL permits explicitly historical reads; these are not current claim evidence.
-        Original media must use get_image_original; reference-only coverage remains reference-only.
+        An image's bytes come from get_image_original; a PDF's text expands here when it was saved with the
+        PDF. Reference-only coverage remains reference-only.
         """
         if type(start_line) is not int or type(end_line) is not int:
             raise ValueError("start_line and end_line must be integers.")
@@ -1112,8 +1175,8 @@ class Core:
                 raise ValueError("Source changed since the cited revision; retrieve a current source reference.")
             content = input_capture.input_body(state, row)
         metadata = input_capture.describe({**row, "revision": revision}, content)
-        if metadata["capture_kind"] == "original_media":
-            raise ValueError("Use get_image_original for original media; text passage expansion is unavailable.")
+        if metadata["capture_kind"] == "original_media" and not content:
+            raise ValueError("Use get_image_original for original media; this one keeps no text to expand.")
         lines = content.splitlines()
         if end_line > len(lines):
             raise ValueError("Source line range is outside the retained body.")
