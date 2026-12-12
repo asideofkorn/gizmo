@@ -28,4 +28,5 @@ gizmo-context = "gizmo_core:context"
 where = ["src"]
 
 [tool.setuptools.package-data]
-"gizmo_core.runtime" = ["BUILD.json", "VERSION", "postgres_schema.sql", "skills/gizmo-worker/SKILL.md"]
+"gizmo_core.runtime" = ["BUILD.json", "VERSION", "postgres_schema.sql", "skills/gizmo-worker/SKILL.md",
+                       "skills/capture/SKILL.md"]

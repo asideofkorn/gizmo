@@ -14,7 +14,7 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
 GATEWAY = str((Path(gizmo_core.RUNTIME) / "gateway.py").resolve())
-READS = {"discover", "get_context", "list_tasks", "find_tasks", "resolve_entity", "identity_questions", "get_capture_receipt", "find_input_captures", "get_image_original", "get_input_passage", *evolution.READ_TOOLS}
+READS = {"discover", "get_context", "list_tasks", "find_tasks", "resolve_entity", "identity_questions", "get_capture_receipt", "find_input_captures", "get_image_original", "get_input_passage", "get_capture_skill", *evolution.READ_TOOLS}
 TOOLS = READS | {"capture_entity", "correct_entity", "confirm_identity", "capture_file", "capture_image", "capture_task", "set_task_status", "update_task", "capture_input", "withdraw_input",
                  "withdraw_record", "correct_record", "capture_observation", "record_decision", "record_feedback",
                  "propose_operation", "execute_operation", "report_outcome",

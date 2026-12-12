@@ -1,0 +1,122 @@
+---
+name: capture
+description: Save source material (articles, social posts and threads, transcripts, notes, text read off images) into a Gizmo workspace exactly as published, with its source and links, before anyone interprets it. Use when the user asks to save, capture, log or keep something for later, or shares a link to keep.
+---
+
+# Capture source material
+
+A captured input is the evidence later work cites. Keep it exact, keep its
+source, and keep your own reading of it out of it.
+
+## Before you write
+
+1. Call `discover` with the user's request and follow its steps.
+2. Find the canonical URL: the page's own address, not a share link, a redirect
+   wrapper or a URL with tracking parameters. Check it with
+   `find_input_captures(source_url=...)`. If it is already saved with the
+   coverage the user wants, say so and don't save it again.
+3. Get the content. A URL alone is a reference, not the content. If a page
+   needs a sign-in, use one the user has, or say what you could not reach. A
+   signed-out social page often shows only part of a thread or profile.
+
+## What goes in `content`
+
+- The source's own words, exactly: wording, punctuation (curly quotes stay
+  curly), line breaks, numbered lists, typos. Don't fix, shorten or paraphrase.
+- Leave out page interface: like, reply and view counts, buttons, "Permalink"
+  anchors, share bars, comment sections, "N minute read". Say what you left out
+  in `media_note`.
+- Keep the source's structure. Mark headings and list items in Markdown where
+  the page shows them as such.
+- Nothing of yours: no "why captured", summary, rating, or links to other
+  inputs. Put those in `capture_observation` or `record_decision`, citing the
+  input's source ID.
+
+### Links
+
+Keep link text as the page shows it, even when shortened
+(`example.com/blog…`). Under the paragraph or post it appears in, list the full
+target, resolving redirect wrappers:
+
+```
+Link targets in this post:
+- example.com/blog… → https://example.com/blog/the-full-path/
+```
+
+### Social threads
+
+Save the opening post and the author's own follow-up posts, in order. Other
+people's replies only when the user asks. Put each post's own URL and time
+above its text, so any single post can be found again:
+
+```
+[2/6] https://social.example/@fictional.author/post/AAAA2 | 2026-01-01T17:20:42Z
+<the post's text, exactly>
+```
+
+Start the content with one line naming the author, the platform's topic or
+label if shown, and the posting date. When a post links to an article the user
+also wants, save the article as its own input.
+
+### Long or downloaded documents
+
+- Look for the publisher's own full text first: a "Markdown", "plain text" or
+  "full transcript" link on the page, or one in a video's description. Prefer
+  it to a third-party copy, and an edited transcript to an automatic one.
+- When the text is longer than you can copy reliably, don't retype it. Ask the
+  user before downloading, naming the file, its source and its size. Download
+  it into its own new, empty folder and save it with `capture_file` using
+  `path`, so the bytes reach Gizmo unchanged and their SHA-256 is recorded.
+  Pass `source_url` (the page), `source_ref` for a platform ID
+  (`youtube:<video ID>`), `title`, `author`, `captured` and `media_note`.
+- `capture_file` is only offered on a local connection. On a hosted one, send
+  the full text with `capture_input`.
+- When a page mixes voices, such as a speaker's transcript under the
+  publisher's write-up and slide descriptions, name each in `author` or
+  `media_note`, so the write-up is never cited as the speaker's words.
+- An automatic transcript keeps its errors (a misheard name stays misheard).
+  Say in `media_note` that it is automatic; corrections go in a separate
+  observation.
+
+### Images and media
+
+- `capture_input` keeps text only. When an image matters, save the original
+  with `capture_image`. In an article, record each figure where it appears with
+  its alt text in quotes, its image URL and its caption.
+- Text you read off images (book covers, slides, screenshots): use coverage
+  `transcribed` and say in `media_note` which images and in what order.
+- Audio or video: save the transcript with coverage `transcribed`, the
+  recording's URL as `source_url`, and say in `media_note` how the transcript was
+  made (automatic or human, speakers labelled or not). A later, better version
+  of the same source links to the first with `version_of_source_id`.
+
+## Metadata
+
+| Field | What to give |
+|---|---|
+| `title` | Descriptive; include the original title in quotes when there is one. |
+| `input_type` | `external-article` for articles and posts, `call-transcript`, `research`, `observation`, `feature-request`, `support-ticket`, `recipe` or `file`. |
+| `author` | As published. For a platform handle, name the platform: `fictional.author (Threads)`. |
+| `captured` | When the original was published or recorded, not today. Keep the precision the source shows: `YYYY-MM-DD` for a date, or an RFC 3339 timestamp with the source's own offset (`2026-01-01T17:20:42-08:00`) when it shows the time. Never a time without an offset, never a time the source doesn't show. `null` when unknown. |
+| `coverage` | `full`, `excerpt`, `summary`, `user_description`, `reference` or `transcribed`: what you actually retained, not what the user asked for. |
+| `source_url` | The canonical URL from step 2. |
+| `tags` | Two to five lowercase, hyphenated, reusable topic tags. No local paths. |
+| `media_note` | What was left out and how the text was obtained. |
+| `source_ref` | A stable ID when the source has one (`drive:<file ID>`), never a local path. |
+
+Use the workspace's current revision as `expected_revision` and a new opaque
+operation ID such as `op-2026-01-01-7f3a91c2`. Never put names, topics or
+content in it.
+
+## After you write
+
+- Report each input's title, source ID and what was left out.
+- If the reply was lost or unclear, call `get_capture_receipt` with the same
+  operation ID before retrying. Retry with the same ID and arguments.
+- Several inputs: save them one at a time, each with the revision the last
+  save returned.
+- To fix a saved input, save the corrected text with `capture_input` and
+  `version_of_source_id` set to the original's source ID, or withdraw it with
+  `withdraw_input` and save it again (the only route for a file). Don't save an
+  unlinked near-duplicate. `correct_record` changes observations and
+  decisions, not inputs.

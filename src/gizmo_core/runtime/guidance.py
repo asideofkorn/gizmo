@@ -7,6 +7,13 @@ HINTS = {
     "inventory": {"inventory", "item", "container", "shelf", "movement", "storage"},
     "recipes": {"recipe", "recipes", "cooking", "cook", "ingredient", "ingredients", "oil", "salt", "salted"},
 }
+# Words that ask to record or change something rather than read it.
+WRITE_WORDS = {"add", "record", "log", "track", "note", "put", "moved", "bought", "got", "lent", "loaned",
+               "returned", "donated", "sold", "discarded", "threw", "new"}
+INVENTORY_CHANGES = {"move", "correct", "correction", "dispose", "lend", "return", "plan"}
+FALLBACK = ("If no registered operation fits what the user asked to record, do not refuse or drop it: keep their "
+            "words with capture_input and record a pending observation (inventory capture, or capture_observation "
+            "linked to the entities), then tell the user what was saved and what is still open.")
 
 
 def planning_query(text):
@@ -70,12 +77,16 @@ def task_guidance(task, domain, domains, capabilities, operations):
                              "then capture the commitment with its source ID and revision. Keep inventory unchanged.")
         elif not query and (raw or (save and selected == ["inputs"])):
             references.append("skills/capture/SKILL.md")
-            tools.extend(("find_input_captures", "capture_input", "get_capture_receipt"))
+            tools.extend(("get_capture_skill", "find_input_captures", "capture_input", "get_capture_receipt"))
+            steps.append("Read get_capture_skill once in this conversation before the first save.")
             steps.append("Preserve the supplied input verbatim and its source before interpreting or routing it.")
             steps.append("Distinguish a URL reference from retained source text, an excerpt or a summary. "
                          "For a URL, check existing coverage before writing. If requested content is unavailable, "
                          "report what was actually retained. After an ambiguous write, check the original "
                          "operation ID before considering an exact retry.")
+            steps.append("Copy the source's own words exactly. Leave out page interface text and counts, keep each "
+                         "post's URL and time and the full target of each link, and say in media_note what was left "
+                         "out. Keep your commentary out of the input; record it separately.")
         elif selected == ["recipes"]:
             steps.append("Keep source wording, URL and attribution separate from cooking history. "
                          'For writes, use subject=recipe_id and sources=["recipe_id@revision_id"].')
@@ -99,10 +110,16 @@ def task_guidance(task, domain, domains, capabilities, operations):
                 steps.append("Attribute this to one cooking occurrence and keep the canonical recipe unchanged.")
         elif selected == ["inventory"]:
             steps.append("Resolve the item and its effective location. Clarify ambiguous candidates.")
-            if not query and words & {"move", "correct", "correction"} and "inventory" in operations:
+            if not query and not negated and words & (INVENTORY_CHANGES | WRITE_WORDS | {"save", "store"}) \
+                    and "inventory" in operations:
                 tools += ["propose_operation", "execute_operation"]
+                steps.append("Choose the inventory operation that fits; when you are unsure which item it is or "
+                             "whether it is new, use capture (a pending observation) and reconcile it later.")
                 steps.append("Preview the registered operation and verify the revision. Execution requires "
                              "explicit confirmation and an authorized connection.")
+    if status in ("matched", "unknown") and not query and not negated and (save or words & WRITE_WORDS) \
+            and "capture_input" in capabilities:
+        steps.append(FALLBACK)
     allowed = [tool for tool in tools if tool in capabilities]
     if "capture_input" not in capabilities:
         steps.append("This connection is read-only.")

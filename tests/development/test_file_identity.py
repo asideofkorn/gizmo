@@ -61,6 +61,52 @@ class Base(unittest.TestCase):
         self.addCleanup(provenance.FILES.reset, token)
 
 
+class SourceTests(Base):
+    def test_a_downloaded_file_keeps_its_page_and_note_and_is_found_by_url(self):
+        page = "https://talks.example.invalid/fictional-talk"
+        saved = self.save("op-page", path=str(self.day1), source_url=page, source_ref="video:FICT01",
+                          media_note="Automatic transcript; the publisher's summary precedes it.")
+        self.assertEqual((saved["source-url"], saved["media_note"]),
+                         (page, "Automatic transcript; the publisher's summary precedes it."))
+        found = self.core.find_input_captures(source_url=page)["matches"]
+        self.assertEqual([row["source_id"] for row in found], [saved["source_id"]])
+        plain = self.save("op-plain", path=str(self.day2))
+        self.assertNotIn("source-url", plain)
+        self.assertNotIn("media_note", plain)
+
+    def test_bad_source_urls_and_empty_notes_are_refused_before_writing(self):
+        for url in ("ftp://files.example.invalid/a.md", "talks.example.invalid/a", "https://u:p@example.invalid/a",
+                    "https://example.invalid/a\nb", "https://example.invalid/" + "a" * 2048, "", 7,
+                    " https://example.invalid/a", "https://example.invalid/a ", "https://example.invalid/a b",
+                    "https://example.invalid/a\u2028b", "https://[::1/a", "https://example.invalid:port/a"):
+            with self.subTest(url=url), self.assertRaisesRegex(ValueError, "HTTP\\(S\\) source URL"):
+                self.save("op-bad-url", path=str(self.day1), source_url=url)
+        with self.assertRaisesRegex(ValueError, "media note"):
+            self.save("op-bad-note", path=str(self.day1), media_note="  ")
+        self.assertEqual(self.core.get_capture_receipt("op-bad-url")["status"], "not_found")
+        self.assertEqual(self.core.get_capture_receipt("op-bad-note")["status"], "not_found")
+
+    def test_a_file_keeps_an_offset_timestamp_with_a_date_only_path(self):
+        saved = self.save("op-stamp", path=str(self.day1), captured="2026-01-01T17:20:42-08:00")
+        self.assertEqual(saved["captured"], "2026-01-01T17:20:42-08:00")
+        path = self.core.get_context(saved["source_id"], "inputs")["matches"][0]["path"]
+        self.assertTrue(path.startswith("inputs/2026-01-01-"), path)
+        with self.assertRaisesRegex(ValueError, "timezone offset"):
+            self.save("op-naive", path=str(self.day2), captured="2026-01-01T17:20:42")
+
+    def test_an_image_keeps_a_utc_timestamp_in_either_spelling(self):
+        for op, stamp in (("op-img-z", "2026-01-02T03:04:05Z"), ("op-img-utc", "2026-01-02T03:04:05+00:00")):
+            with self.subTest(stamp=stamp):
+                saved = self.core.capture_image(operation_id=op, expected_revision=self.rev(), mime_type="image/png",
+                                                data_base64=base64.b64encode(PNG).decode(), captured=stamp)["result"]
+                self.assertEqual(saved["captured"], stamp)
+                path = self.core.get_context(saved["source_id"], "inputs")["matches"][0]["path"]
+                self.assertTrue(path.startswith("inputs/2026-01-02-"), path)
+        with self.assertRaisesRegex(ValueError, "timezone offset"):
+            self.core.capture_image(operation_id="op-img-naive", expected_revision=self.rev(), mime_type="image/png",
+                                    data_base64=base64.b64encode(PNG).decode(), captured="2026-01-02T03:04:05")
+
+
 class RelayTests(Base):
     def test_a_chats_name_is_kept_and_the_files_own_facts_travel_in_meta(self):
         meta = {}

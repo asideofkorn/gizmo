@@ -47,6 +47,23 @@ class PassageRangeTests(unittest.TestCase):
     def test_non_integer_lines_are_named(self):
         self.assertIn("integers", self.refusal("1", 10))
 
+    def test_workspace_revision_refusal_names_the_source_revision_to_pass(self):
+        self.core.capture_input(operation_id="op-later", title="Fictional note", input_type="observation",
+                                content="A later fictional note.", coverage="full", author="Test",
+                                captured="2026-12-08", tags=["fiction"], expected_revision=self.revision)
+        workspace = self.core.discover()["revision"]
+        self.assertNotEqual(workspace, self.revision)
+        with self.assertRaises(ValueError) as caught:
+            self.core.get_input_passage(self.source, workspace, 1, 10)
+        message = str(caught.exception)
+        self.assertIn("not the workspace revision", message)
+        self.assertIn("expansion.revision", message)
+        self.assertNotIn(workspace, message)
+        found = self.core.get_context(query="Fictional log", domain="inputs")
+        expansion = next(m["expansion"] for m in found["matches"] if m["source_id"] == self.source)
+        passage = self.core.get_input_passage(self.source, expansion["revision"], 1, 10)
+        self.assertIn("Fictional row 10.", passage["content"])
+
 
 if __name__ == "__main__":
     unittest.main()

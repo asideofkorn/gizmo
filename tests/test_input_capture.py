@@ -90,6 +90,27 @@ class CaptureTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(Conflict):  # edits to existing records still need the current revision
             self.core.withdraw_input("op-new", committed["result"]["source_id"], "fixture", request["expected_revision"])
 
+    def test_capture_date_keeps_the_source_precision_and_refuses_a_time_without_offset(self):
+        content = lambda n: f"Opening. Main lesson {n}."
+        args = lambda op, captured, n: {**arguments(op, self.seed, content(n), "full"), "captured": captured}
+        # A time without an offset names no instant: refused, with a message asking for it.
+        for n, captured in enumerate(("2026-01-01T11:58:00", "2026-01-01T11:58:00.5")):
+            with self.subTest(captured=captured), self.assertRaisesRegex(ValueError, "timezone offset"):
+                self.core.capture_input(**args("op-naive", captured, n))
+        for n, captured in enumerate(("2026-01-01 11:58:00-08:00", "2026-01-01T11:58-08:00", "2026-13-01",
+                                      "2026-02-30T10:00:00Z", "2026-01-01T25:00:00Z", "20260101", 20260101,
+                                      "2026-01-01T11:58:00+0800")):
+            with self.subTest(captured=captured), self.assertRaisesRegex(ValueError, "YYYY-MM-DD.*RFC 3339"):
+                self.core.capture_input(**args("op-bad", captured, n))
+        self.assertEqual(self.core.get_capture_receipt("op-naive")["status"], "not_found")
+        self.assertEqual(self.core.get_capture_receipt("op-bad")["status"], "not_found")
+        for n, captured in enumerate(("2026-01-01", "2026-01-01T17:20:42-08:00", "2026-01-02T01:20:42Z",
+                                      "2026-01-01T17:20:42.250+05:30")):
+            with self.subTest(captured=captured):
+                saved = self.core.capture_input(**args(f"op-ok-{n}", captured, n))["result"]
+                self.assertEqual(saved["captured"], captured)  # kept as sent
+                self.assertTrue(saved["path"].startswith(f"inputs/{captured[:10]}-"), saved["path"])
+
     def test_reference_excerpt_summary_and_version_completeness(self):
         capture = self.core.capture_input
         with self.assertRaisesRegex(ValueError, "URL alone"):

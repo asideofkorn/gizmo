@@ -11,22 +11,12 @@ sys.path.insert(0, str(_HERE if (_HERE / "inventory.py").is_file() else _HERE.pa
 import inventory as rules
 
 BASE = "personal/inventory/"
-OPERATION_FORMS = {
-    "move": {
-        "required": ["item_id", "provenance", "confirmed_at", "destination", "event_id"],
-        "optional": ["moved_at"],
-        "example": {"item_id": "cup", "event_id": "move-cup", "destination": {"kind": "storage", "id": "shelf-b"},
-                    "provenance": ["User confirmed transfer"], "confirmed_at": "2026-11-29T12:00:00Z"},
-    },
-    "correct": {
-        "required": ["item_id", "provenance", "confirmed_at", "correction_id"],
-        "optional": ["destination", "name", "movement_id"],
-        "example": {"item_id": "cup", "correction_id": "correct-cup", "movement_id": "move-cup",
-                    "destination": {"kind": "unknown"}, "provenance": ["User invalidated reported move"],
-                    "confirmed_at": "2026-11-29T13:00:00Z"},
-    },
-}
+# Every operation the rules implement, in the form the rules enforce (see rules.OPERATIONS).
+OPERATION_FORMS = rules.OPERATIONS
 ACTIONS = tuple(OPERATION_FORMS)
+LEDGERS = ("movements", "corrections")
+# Arguments that name an existing record, and the table it must be in.
+REFERENCES = {"item_id": "items", "observation_id": "observations", "task_id": "tasks", "loan_id": "loans"}
 
 
 def _snapshot(state):
@@ -99,31 +89,74 @@ def search(state, revision, query):
             "movements": [m for m in rules.current_movements(tables) if m["item_id"] in chain],
             "corrections": [c for c in tables.get("corrections", []) if c["item_id"] in chain],
         })
+    # Pending observations are reports not yet tied to an item; return them so a captured report can be found.
+    words = set(rules.normalize(query).split())
+    for row in tables.get("observations", []):
+        if (row["status"] == "pending" and words
+                and words <= set(rules.normalize(row["raw"]).split())):
+            results.append({
+                "source_id": row["id"], "revision": revision, "domain": "inventory",
+                "kind": "pending_observation", "raw": row["raw"], "captured_at": row["captured_at"],
+                "candidate_item_ids": row.get("candidate_item_ids", []),
+                "next_step": "Resolve with propose_operation(action=\"reconcile\") or \"dismiss\" once the user confirms.",
+            })
     return results
+
+
+def _changes(before, after):
+    old = {row["id"]: row for row in before}
+    added = [row["id"] for row in after if row["id"] not in old]
+    updated = [row["id"] for row in after if row["id"] in old and row != old[row["id"]]]
+    return {k: v for k, v in (("added", added), ("updated", updated)) if v}
 
 
 def _plan(state, action, args):
     if action not in ACTIONS:
-        raise ValueError("Unsupported inventory action")
-    required = set(OPERATION_FORMS[action]["required"])
-    optional = set(OPERATION_FORMS[action]["optional"])
-    if required - args.keys() or args.keys() - required - optional:
-        raise ValueError("Unexpected or missing inventory arguments")
+        raise ValueError("Unsupported inventory action. Inventory operations: " + ", ".join(ACTIONS))
+    if not isinstance(args, dict):
+        raise ValueError("Inventory arguments must be an object")
     tables, docs, ledgers, people, places = _snapshot(state)
-    item_id = args["item_id"]
-    if not isinstance(item_id, str) or not any(item["id"] == item_id for item in tables["items"]):
-        raise ValueError("Unknown inventory item. Look up the item in this workspace and use its source ID as item_id.")
-    result = rules.transition(tables, people, places, action, **args)
-    item = rules.keyed(result["items"])[args["item_id"]]
-    preview = {"action": action, "source_id": item["id"], "location": item["location"],
-               "record_id": args["event_id" if action == "move" else "correction_id"]}
-    changed = {BASE + "items.json": (json.dumps({**docs["items"], "records": result["items"]},
-                                                indent=2, ensure_ascii=False) + "\n").encode()}
-    ledger = "movements" if action == "move" else "corrections"
-    old = ledgers.get(ledger, b"")
-    separator = b"\n" if old and not old.endswith(b"\n") else b""
-    line = json.dumps(result[ledger][-1], ensure_ascii=False) + "\n"
-    changed[BASE + ledger + ".jsonl"] = old + separator + line.encode()
+    for field, table in REFERENCES.items():
+        key = args.get(field)
+        if field in args and not (isinstance(key, str) and any(row["id"] == key for row in tables.get(table, []))):
+            kind = {"items": "item", "observations": "observation", "tasks": "task", "loans": "loan"}[table]
+            raise ValueError(f"Unknown inventory {kind}. Look up the {kind} in this workspace and use its "
+                             f"source ID as {field}.")
+    try:
+        result = rules.transition(tables, people, places, action, **args)
+    except (KeyError, TypeError) as exc:
+        raise ValueError(f"Invalid inventory {action}: a record is missing or has a malformed field ({exc}). "
+                         "See the operation's form and example in discover(domain=\"inventory\").") from None
+    changes, changed = {}, {}
+    for name in (*rules.TABLES, "observations"):
+        before, after = tables.get(name, []), result.get(name, [])
+        if after == before:
+            continue
+        changes[name] = _changes(before, after)
+        doc = docs.get(name, {"schema_version": 1})
+        changed[BASE + name + ".json"] = (json.dumps({**doc, "records": after}, indent=2, ensure_ascii=False)
+                                          + "\n").encode()
+    for name in LEDGERS:
+        before, after = tables.get(name, []), result.get(name, [])
+        if after == before:
+            continue
+        if after[:len(before)] != before:
+            raise ValueError(f"Inventory {name} are append-only")
+        changes[name] = {"added": [row["id"] for row in after[len(before):]]}
+        old = ledgers.get(name, b"")
+        separator = b"\n" if old and not old.endswith(b"\n") else b""
+        lines = "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in after[len(before):])
+        changed[BASE + name + ".jsonl"] = old + separator + lines.encode()
+    items = rules.keyed(result["items"])
+    touched = [key for change in changes.get("items", {}).values() for key in change]
+    preview = {"action": action, "changes": changes,
+               "items": [{"source_id": key, "name": items[key]["name"], "location": items[key]["location"],
+                          "lifecycle": items[key]["lifecycle"]} for key in touched]}
+    if len(touched) == 1:
+        preview.update(source_id=touched[0], location=items[touched[0]]["location"])
+    records = [key for name, change in changes.items() if name != "items" for key in change.get("added", [])]
+    if len(records) == 1:
+        preview["record_id"] = records[0]
     return preview, changed
 
 

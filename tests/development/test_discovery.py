@@ -39,7 +39,7 @@ class DiscoveryTests(unittest.TestCase):
                 guidance = self.write.discover(task=task)["guidance"]
                 self.assertEqual(guidance["status"], "matched")
                 self.assertEqual(guidance["domains"], ["recipes"])
-                expected = (["get_context", "find_input_captures", tool, "get_capture_receipt"]
+                expected = (["get_context", "get_capture_skill", "find_input_captures", tool, "get_capture_receipt"]
                             if tool == "capture_input" else ["get_context", tool])
                 self.assertEqual(guidance["suggested_tools"], expected)
                 self.assertIn("personal/recipes/AGENTS.md", guidance["references"])
@@ -64,6 +64,8 @@ class DiscoveryTests(unittest.TestCase):
                 self.assertIn(expected, g["suggested_tools"])
                 if expected == "capture_input":
                     self.assertIn("skills/capture/SKILL.md", g["references"])
+                    self.assertTrue(any(step.startswith("Copy the source's own words exactly") for step in g["steps"]))
+                    self.assertIn("get_capture_skill", g["suggested_tools"])
         self.assertEqual(self.write.discover("Find the recipe from this URL")["guidance"]["suggested_tools"],
                          ["get_context"])
         raw = self.write.discover("Capture an observation verbatim for later review", "inputs")
