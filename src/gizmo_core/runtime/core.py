@@ -553,7 +553,8 @@ class Core:
 
         This tool stores text. Use reference coverage for a URL alone. Excerpts, summaries and
         transcriptions have different coverage from whole source text or original-media bytes.
-        Use version_of_source_id to link enriched or changed text from the same source URL.
+        Use version_of_source_id to link enriched or corrected text to an earlier input; give the same
+        source_url as that input (none if it has none).
 
         captured is when the original material was created or recorded (for a call, the call date), not the
         import date: a YYYY-MM-DD date, or an RFC 3339 timestamp with offset when the source shows the time.
@@ -619,8 +620,12 @@ class Core:
                 raise ValueError("A URL alone has reference coverage. Supply retained source text for this coverage.")
             if version_of_source_id is not None:
                 previous = state.get("inputs", {}).get(version_of_source_id)
-                if previous is None or source_url is None or previous.get("source-url") != source_url:
-                    raise ValueError("An enrichment or new version must link to an existing input with the same source URL.")
+                if previous is None:
+                    raise ValueError("version_of_source_id names no current input. Link to the source ID of a "
+                                     "saved, unwithdrawn input.")
+                if previous.get("source-url") != source_url:
+                    raise ValueError("A new version must give the same source_url as the earlier input, or none "
+                                     "when the earlier input has none.")
                 old_kind = input_capture.kind(previous, input_capture.input_body(state, previous))
                 if previous["content_sha256"] == fields["content_sha256"] and old_kind == actual:
                     raise ValueError("This version retains the same input. Report the existing capture.")
