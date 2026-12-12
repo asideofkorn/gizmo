@@ -44,7 +44,7 @@ import gizmo_review  # noqa: E402
 
 ROOT = Path(os.environ.get("GIZMO_LOCAL_ROOT", "~/.gizmo/local-postgres")).expanduser()
 REPOSITORY, OWNER, LABEL = gizmo_review.REPOSITORY, gizmo_review.OWNER, gizmo_review.LABEL
-JUDGE = {"model": "claude-fable-5-2", "effort": "medium", "max_turns": 30, "timeout_seconds": 900,
+JUDGE = {"model": "claude-fable-5-2", "effort": "medium", "max_turns": 60, "timeout_seconds": 1800,
          "claude": str(Path("~/.local/bin/claude").expanduser())}
 DAILY_CAP = 10
 DSN_ENV = "GIZMO_POSTGRES_DSN"

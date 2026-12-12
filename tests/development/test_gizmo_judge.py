@@ -213,8 +213,8 @@ class Session(unittest.TestCase):
         judge = gj.Judge(root=Path("/nonexistent/root"))
         command = judge.command(Path("/tmp/jd/work"), Path("/tmp/jd/mcp.json"))
         value = lambda flag: command[command.index(flag) + 1]
-        self.assertEqual((value("--model"), value("--effort"), value("--max-turns")), (MODEL, "medium", "30"))
-        self.assertEqual(gj.JUDGE["timeout_seconds"], 900)
+        self.assertEqual((value("--model"), value("--effort"), value("--max-turns")), (MODEL, "medium", "60"))
+        self.assertEqual(gj.JUDGE["timeout_seconds"], 1800)
         self.assertNotIn("--fallback-model", command)
         self.assertEqual(value("--tools"), "Read,Grep,Glob")
         allowed = value("--allowedTools").split(",")

@@ -46,7 +46,7 @@ import privacy_check  # noqa: E402
 ROOT = Path(os.environ.get("GIZMO_LOCAL_ROOT", "~/.gizmo/local-postgres")).expanduser()
 REPOSITORY, OWNER, LABEL, HELD = gizmo_review.REPOSITORY, gizmo_review.OWNER, gizmo_review.LABEL, gizmo_review.HELD
 PYTHON = gizmo_review.PYTHON
-FIXER = {"model": "claude-opus-5-5", "effort": "medium", "max_turns": 60, "timeout_seconds": 1800,
+FIXER = {"model": "claude-opus-5-5", "effort": "medium", "max_turns": 120, "timeout_seconds": 3600,
          "claude": str(Path("~/.local/bin/claude").expanduser())}
 DAILY_CAP = 3
 WINDOW_DAYS = 14

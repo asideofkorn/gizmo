@@ -44,10 +44,10 @@ LABEL = "agent-ready"
 REQUIRED_CHECKS = ("test", "postgres")
 STATUS_CONTEXT = "review/adversarial"
 KILL_SWITCH = ROOT / "automerge.disabled"
-REVIEWER = {"model": "claude-fable-5-2", "effort": "medium", "max_turns": 30, "timeout_seconds": 900,
+REVIEWER = {"model": "claude-fable-5-2", "effort": "medium", "max_turns": 80, "timeout_seconds": 2700,
             "claude": str(Path("~/.local/bin/claude").expanduser())}
 # Same pin, more room: a feature diff spans several files and needs its own tests read and run.
-REVIEWER_FEATURE = {**REVIEWER, "max_turns": 60, "timeout_seconds": 1800}
+REVIEWER_FEATURE = {**REVIEWER, "max_turns": 150, "timeout_seconds": 5400}
 FEATURE_PREFIX = "feature/"
 # Reviewed like any agent-ready PR, but only the owner merges it.
 HOLD_LABEL = "hold-for-owner"

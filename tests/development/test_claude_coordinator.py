@@ -136,6 +136,26 @@ class CoordinatorTests(unittest.TestCase):
         self.assertTrue([p for p in runs.iterdir() if p.is_dir() and p.name.startswith('coord-')],
                         'a changed snapshot starts a real run instead of skipping')
 
+    def test_timebox_must_fit_its_dispatches_and_bash_outlasts_the_longest_worker(self):
+        margin = coordinator.DISPATCH_MARGIN_SECONDS
+        config = coordinator.load_config(self.config())
+        self.assertEqual(config['bash_timeout_ms'], (600 + margin) * 1000)
+        coordinator.load_config(self.config(timebox_seconds=2 * (600 + margin)))
+        with self.assertRaises(SystemExit):
+            coordinator.load_config(self.config(timebox_seconds=2 * (600 + margin) - 1))
+
+    def test_session_gets_a_bash_limit_longer_than_claude_codes_ten_minutes(self):
+        for role in ('proposer', 'reviewer'):
+            worker = json.loads(Path(self.workers[role]).read_text()); worker['timebox_seconds'] = 1200
+            Path(self.workers[role]).write_text(json.dumps(worker))
+        claude = self.root / 'fake-claude'
+        claude.write_text('#!/bin/sh\nenv | grep ^BASH_ | sort > bash-env.txt\n')
+        claude.chmod(0o700)
+        self.run_coordinator(gizmo_core=self.fake_gizmo('pg:3'), claude=str(claude), timebox_seconds=3600)
+        [seen] = list((self.root / 'runs').glob('coord-*/bash-env.txt'))
+        limit = str((1200 + coordinator.DISPATCH_MARGIN_SECONDS) * 1000)
+        self.assertEqual(seen.read_text().split(), [f'BASH_DEFAULT_TIMEOUT_MS={limit}', f'BASH_MAX_TIMEOUT_MS={limit}'])
+
     def test_skips_while_another_run_holds_the_lock(self):
         runs = self.root / 'runs'; runs.mkdir()
         holder = open(runs / '.coordinator.lock', 'w'); fcntl.flock(holder, fcntl.LOCK_EX)
