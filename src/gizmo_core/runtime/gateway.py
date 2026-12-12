@@ -19,6 +19,7 @@ import request_metrics
 import read_session
 import reconcile
 import evolution
+import inventory_domain
 from core import Core, READS
 from core_version import BUILD, DESCRIPTION, VERSION
 from store import _REF
@@ -179,8 +180,9 @@ DESCRIPTIONS = {
     ),
     "record_feedback": "Attach feedback or a correction to the specified subject and sources.",
     "propose_operation": (
-        "Validate and preview a registered operation (see discover's registered_operations): inventory move or "
-        "correct; recipes create_recipe (a captured recipe becomes a catalog recipe), revise_recipe (a new "
+        "Validate and preview a registered operation (see discover's registered_operations): inventory "
+        + ", ".join(inventory_domain.ACTIONS) + " (capture records a pending observation when you are unsure "
+        "which item it is, or whether it is new); recipes create_recipe (a captured recipe becomes a catalog recipe), revise_recipe (a new "
         "revision of a catalog recipe; earlier ones are kept), record_feedback (someone's rating or comment on a "
         "recipe) or archive_recipe. "
         "Show the preview to the user; execute only after they confirm."
@@ -379,6 +381,8 @@ def build_server(root, writable, can_execute, worker_id=None, client_label="cli"
         "and tell them in one line what you saved. Use capture_input "
         "for verbatim source material, following get_capture_skill, and capture_observation for interpreted facts. "
         "For everyday planning, consult open commitments with list_tasks. "
+        "Never drop something the user asked to record because no operation fits it exactly: record it as a "
+        "pending observation (inventory capture, or capture_observation elsewhere) and say what is still open. "
         "Preserve the supplied coverage and provenance. Read with get_context and cite "
         "evidence from this workspace. Report a miss when evidence is absent. A stored URL does not "
         "satisfy a page-content request. Check prior coverage with find_input_captures. If capture "

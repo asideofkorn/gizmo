@@ -7,6 +7,13 @@ HINTS = {
     "inventory": {"inventory", "item", "container", "shelf", "movement", "storage"},
     "recipes": {"recipe", "recipes", "cooking", "cook", "ingredient", "ingredients", "oil", "salt", "salted"},
 }
+# Words that ask to record or change something rather than read it.
+WRITE_WORDS = {"add", "record", "log", "track", "note", "put", "moved", "bought", "got", "lent", "loaned",
+               "returned", "donated", "sold", "discarded", "threw", "new"}
+INVENTORY_CHANGES = {"move", "correct", "correction", "dispose", "lend", "return", "plan"}
+FALLBACK = ("If no registered operation fits what the user asked to record, do not refuse or drop it: keep their "
+            "words with capture_input and record a pending observation (inventory capture, or capture_observation "
+            "linked to the entities), then tell the user what was saved and what is still open.")
 
 
 def planning_query(text):
@@ -103,10 +110,16 @@ def task_guidance(task, domain, domains, capabilities, operations):
                 steps.append("Attribute this to one cooking occurrence and keep the canonical recipe unchanged.")
         elif selected == ["inventory"]:
             steps.append("Resolve the item and its effective location. Clarify ambiguous candidates.")
-            if not query and words & {"move", "correct", "correction"} and "inventory" in operations:
+            if not query and not negated and words & (INVENTORY_CHANGES | WRITE_WORDS | {"save", "store"}) \
+                    and "inventory" in operations:
                 tools += ["propose_operation", "execute_operation"]
+                steps.append("Choose the inventory operation that fits; when you are unsure which item it is or "
+                             "whether it is new, use capture (a pending observation) and reconcile it later.")
                 steps.append("Preview the registered operation and verify the revision. Execution requires "
                              "explicit confirmation and an authorized connection.")
+    if status in ("matched", "unknown") and not query and not negated and (save or words & WRITE_WORDS) \
+            and "capture_input" in capabilities:
+        steps.append(FALLBACK)
     allowed = [tool for tool in tools if tool in capabilities]
     if "capture_input" not in capabilities:
         steps.append("This connection is read-only.")
