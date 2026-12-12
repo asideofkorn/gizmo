@@ -1450,7 +1450,8 @@ class Core:
                         verification=verification)
         changes = {k: v for k, v in supplied.items() if v is not None}
         if not changes:
-            raise ValueError("Supply at least one field to correct.")
+            raise ValueError("Supply at least one field to correct, as its own argument with the new value: "
+                             f"{', '.join(supplied)}. Other arguments are ignored.")
 
         def apply(state, rev):
             events = state.get("events", {})
