@@ -315,8 +315,11 @@ class CorrectionTests(Workspace):
         self.assertEqual(latest["source_id"], "c1")
         with self.assertRaisesRegex(ValueError, "latest"):
             self.core.correct_record("c2", "d1", "Again", self.rev(), text="Other")
-        with self.assertRaisesRegex(ValueError, "Supply at least one"):
+        with self.assertRaisesRegex(ValueError, "Supply at least one") as refused:
             self.core.correct_record("c3", "c1", "Nothing", self.rev())
+        for field in ("subject", "text", "sources", "status", "rationale", "alternatives", "proposed_by",
+                      "decided_by", "verification"):
+            self.assertIn(field, str(refused.exception), "the refusal names the fields that can be corrected")
         self.assertEqual(first["result"]["text"], "Paint on Sunday")
 
     def test_task_update_clears_invented_fields_and_records_history(self):
