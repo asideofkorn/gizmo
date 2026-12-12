@@ -1289,9 +1289,18 @@ class Core:
                     pass
             if "@" in source and domain == "recipes":
                 continue  # validated against the subject below
+            if source.startswith("cl-") and source in self._claim_ids():
+                continue
             raise ValueError(f"Unresolved source reference {source!r}. Cite a workspace ID (input, record, "
-                             "task, inventory or recipe reference), a URL, or mark an outside reference as "
+                             "task, claim, inventory or recipe reference), a URL, or mark an outside reference as "
                              "external:<id>. To cite what the user said, save it with capture_input first.")
+
+    def _claim_ids(self):
+        # Claims live in the separate evolution scope and are never deleted, so a read there is stable.
+        if not self._has_evolution():
+            return set()
+        from backend import open_store
+        return set(open_store(self.store.root, "evolution", role="reader").read()[1].get("claims", {}))
 
     def capture_observation(self, operation_id: str, domain: str, subject: str, text: str,
                             sources: list[str], expected_revision: str, entities: list[str] | None = None,
