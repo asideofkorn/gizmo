@@ -54,6 +54,18 @@ class TextArgumentTests(unittest.TestCase):
             "filename": "notes.md", "tags": '["file", "fictional"]'})["result"]
         self.assertEqual(result["content_sha256"], hashlib.sha256(b"plain notes\n").hexdigest())
 
+    def test_one_alternative_sent_as_text_becomes_a_list(self):
+        base = {"domain": "general", "subject": "shed", "text": "Paint on Saturday",
+                "sources": ["external:fictional-1"], "decided_by": "Speaker B"}
+        for operation_id, alternatives, expected in (
+                ("op-alt-text", "Paint on Sunday", ["Paint on Sunday"]),
+                ("op-alt-json", '["Paint on Sunday", "Wait"]', ["Paint on Sunday", "Wait"])):
+            with self.subTest(alternatives=alternatives):
+                result = self.call("record_decision", {**base, "operation_id": operation_id,
+                                                       "expected_revision": self.revision(),
+                                                       "alternatives": alternatives})["result"]
+                self.assertEqual(result["alternatives"], expected)
+
     def test_every_tool_keeps_optional_text_as_text(self):
         tools = {tool.name: tool for tool in self.server._tool_manager.list_tools()}
         self.assertIn("content", gateway.text_fields(tools["capture_file"].fn_metadata.arg_model))
