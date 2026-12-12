@@ -8,7 +8,7 @@ import re
 from typing import Annotated, Any, get_args, Literal
 from urllib.parse import urlsplit
 
-from pydantic import Field
+from pydantic import BeforeValidator, Field
 
 from core_version import VERSION
 import entity_domain
@@ -66,6 +66,11 @@ READ_MORE = "If the user asks for more, read the full input with get_context(que
 def _required(value: str, field: str) -> None:
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"Expected a nonempty {field}.")
+
+
+# Apps often send a decision's single alternative as plain text instead of a one-item list; keep it as
+# that one alternative. A list sent as JSON text is still parsed into its items before this runs.
+Alternatives = Annotated[list[str] | None, BeforeValidator(lambda value: [value] if isinstance(value, str) else value)]
 
 
 _CAPTURE_DATE = re.compile(r"\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(Z|[+-]\d{2}:\d{2})?)?")
@@ -1413,7 +1418,7 @@ class Core:
                         sources: list[str], expected_revision: str,
                         status: Literal["proposed", "stated", "confirmed"] = "stated",
                         rationale: str | None = None,
-                        alternatives: list[str] | None = None,
+                        alternatives: Alternatives = None,
                         proposed_by: str | None = None,
                         decided_by: str | None = None) -> dict[str, Any]:
         """Record who proposed a decision and who made it. A suggestion nobody accepted in the
