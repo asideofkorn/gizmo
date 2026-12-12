@@ -47,6 +47,37 @@ class PassageRangeTests(unittest.TestCase):
     def test_non_integer_lines_are_named(self):
         self.assertIn("integers", self.refusal("1", 10))
 
+    def capture_wide(self, content):
+        saved = self.core.capture_input(operation_id="op-wide", title="Fictional wide log", input_type="observation",
+                                        content=content, coverage="full", author="Test", captured="2026-12-08",
+                                        tags=["fiction"], expected_revision=self.core.discover()["revision"])
+        return saved["result"]["source_id"], saved["revision"]
+
+    def test_a_range_over_the_character_budget_returns_the_whole_lines_that_fit(self):
+        # Callers see line counts but not line lengths, so a range within 200 lines is served up to the budget.
+        source, revision = self.capture_wide("\n".join(f"{i:03d} " + "w" * 995 for i in range(1, 61)))
+        passage = self.core.get_input_passage(source, revision, 11, 60)
+        self.assertLessEqual(len(passage["content"]), 20000)
+        self.assertTrue(passage["content"].startswith("011 "))
+        self.assertTrue(passage["content"].endswith("w"))
+        self.assertEqual(passage["locator"], "lines 11-30")
+        self.assertTrue(passage["more_after"])
+        self.assertEqual(passage["truncated"], {"requested_end_line": 60, "next_start_line": 31,
+                                                "reason": "character_budget", "max_characters": 20000})
+        rest = self.core.get_input_passage(source, revision, passage["truncated"]["next_start_line"], 60)
+        self.assertTrue(rest["content"].startswith("031 "))
+
+    def test_a_range_within_budget_is_not_marked_truncated(self):
+        self.assertNotIn("truncated", self.core.get_input_passage(self.source, self.revision, 1, 10))
+
+    def test_a_single_line_over_the_budget_is_refused_without_echoing_it(self):
+        source, revision = self.capture_wide("short\n" + "z" * 20001 + "\nshort")
+        with self.assertRaises(ValueError) as caught:
+            self.core.get_input_passage(source, revision, 2, 3)
+        message = str(caught.exception)
+        self.assertIn("start_line alone exceeds 20,000 characters", message)
+        self.assertNotIn("zzz", message)
+
     def test_workspace_revision_refusal_names_the_source_revision_to_pass(self):
         self.core.capture_input(operation_id="op-later", title="Fictional note", input_type="observation",
                                 content="A later fictional note.", coverage="full", author="Test",

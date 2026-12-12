@@ -1130,7 +1130,8 @@ class Core:
                           historical: bool = False) -> dict[str, Any]:
         """Expand up to 200 exact source lines per call, at most 20,000 characters, with coverage and attribution.
         start_line and end_line are 1-based and inclusive, anywhere in the source; read longer spans in
-        successive calls. Pass the source's own revision, expansion.revision in its get_context match,
+        successive calls. A range over 20,000 characters returns the whole lines that fit, with
+        truncated.next_start_line to continue from. Pass the source's own revision, expansion.revision in its get_context match,
         not the workspace revision a response reports at its top level. Withdrawn sources are never served.
         PostgreSQL permits explicitly historical reads; these are not current claim evidence.
         An image's bytes come from get_image_original; a PDF's text expands here when it was saved with the
@@ -1179,12 +1180,24 @@ class Core:
         lines = content.splitlines()
         if end_line > len(lines):
             raise ValueError("Source line range is outside the retained body.")
+        if len(lines[start_line - 1]) > 20000:
+            raise ValueError("The line at start_line alone exceeds 20,000 characters, so this passage tool cannot "
+                             "serve it; read the input by its source_id with get_context(domain=\"inputs\").")
+        # Callers see line counts, not line lengths: serve the whole lines that fit the budget and say where to resume.
+        requested_end, size = end_line, -1
+        for number in range(start_line, requested_end + 1):
+            size += len(lines[number - 1]) + 1
+            if size > 20000:
+                end_line = number - 1
+                break
         selected = "\n".join(lines[start_line - 1:end_line])
-        if len(selected) > 20000:
-            raise ValueError("Passage exceeds 20,000 characters; request a narrower range.")
-        return {**metadata, "status": "historical" if historical else "available", "workspace_revision": workspace_revision,
-                "content": selected, "locator": f"lines {start_line}-{end_line}",
-                "more_before": start_line > 1, "more_after": end_line < len(lines), "total_lines": len(lines)}
+        passage = {**metadata, "status": "historical" if historical else "available", "workspace_revision": workspace_revision,
+                   "content": selected, "locator": f"lines {start_line}-{end_line}",
+                   "more_before": start_line > 1, "more_after": end_line < len(lines), "total_lines": len(lines)}
+        if end_line < requested_end:
+            passage["truncated"] = {"requested_end_line": requested_end, "next_start_line": end_line + 1,
+                                    "reason": "character_budget", "max_characters": 20000}
+        return passage
 
     def withdraw_input(self, operation_id: str, source_id: str, reason: str,
                        expected_revision: str, include_dependents: bool = False) -> dict[str, Any]:
