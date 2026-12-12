@@ -63,6 +63,13 @@ class TaskTests(unittest.TestCase):
         self.core.set_task_status("again", row["task_id"], "open", done["revision"])
         self.assertEqual(len(fresh.list_tasks()["matches"]), 1)
 
+    def test_duplicate_capture_names_the_existing_task(self):
+        row, = self.core.list_tasks()["matches"]
+        with self.assertRaises(ValueError) as caught:
+            self.core.capture_task("duplicate", "shop-return", self.rev, "Return", self.rev)
+        self.assertIn(row["task_id"], str(caught.exception))
+        self.assertIn("open", str(caught.exception))
+
     def test_unreadable_task_source_preserves_unrelated_domain_matches(self):
         self.obs.write_text('{"schema_version":2,"records":[]}')
         self.git("add", ".")
