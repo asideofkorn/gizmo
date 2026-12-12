@@ -352,8 +352,137 @@ def validate(state, people, places):
             require(text_list(row['provenance']) and row['provenance'], f'Missing provenance for {key}')
 
 
+_ITEM_EXAMPLE = dict(id='heater-box', name='Heater box', aliases=[], category='packaging',
+                     description='Box for the electric panel heater', container=True, lifecycle='active',
+                     ownership={'kind': 'unknown'}, location={'kind': 'place', 'id': 'home'},
+                     last_confirmed='2026-12-11')
+# The operations transition accepts, with their arguments. transition rejects missing and unexpected
+# arguments against these forms, so the forms an agent is shown cannot drift from what the rules do.
+OPERATIONS = {
+    'capture': {
+        'required': ['observation', 'provenance'],
+        'optional': [],
+        'notes': ("Record what the user reported about an item as a pending observation, without deciding yet "
+                  "whether it is a new item or an existing one. Use this whenever no other operation fits or you "
+                  "are unsure which item it is. observation: id, kind ('observation', or 'acquisition' with "
+                  "acquired: true for something newly bought or received), raw (the user's own words), "
+                  "captured_at (timestamp with timezone), and optionally candidate_item_ids. Resolve it later "
+                  "with reconcile or dismiss."),
+        'example': {'observation': {'id': 'obs-heater-box', 'kind': 'observation',
+                                    'raw': 'The heater box is at home and needs to go back to storage',
+                                    'captured_at': '2026-12-11T15:00:00-08:00', 'candidate_item_ids': []},
+                    'provenance': ['User said it in chat']},
+    },
+    'reconcile': {
+        'required': ['observation_id', 'confirmed_at', 'provenance'],
+        'optional': ['item_id', 'item', 'confirmed_new', 'confirmed_distinct'],
+        'notes': ("Resolve a pending observation: give item_id to link it to an existing item, or item (with "
+                  "confirmed_new, as for add) to create the item it describes. Exactly one of item_id or item."),
+        'example': {'observation_id': 'obs-heater-box', 'item_id': 'heater-box',
+                    'confirmed_at': '2026-12-11T15:05:00-08:00', 'provenance': ['User confirmed which item']},
+    },
+    'dismiss': {
+        'required': ['observation_id', 'confirmed_at', 'provenance'],
+        'optional': [],
+        'notes': "Close a pending observation that turned out not to need an inventory change.",
+        'example': {'observation_id': 'obs-heater-box', 'confirmed_at': '2026-12-11T15:05:00-08:00',
+                    'provenance': ['User said to drop it']},
+    },
+    'add': {
+        'required': ['item', 'confirmed_new', 'provenance'],
+        'optional': ['confirmed_distinct'],
+        'notes': ("Add an item the user clearly described as new. item: id (lowercase letters, digits and "
+                  "hyphens), name, aliases, category, description, container (can hold other items), lifecycle "
+                  "'active', ownership ({'kind': 'unknown'} unless the user said), location (a known location "
+                  "or container, or {'kind': 'unknown'}) and last_confirmed (a date or null). Optional: "
+                  "consumable, quantities, gift_from. Set confirmed_new only after the user confirms it is new. "
+                  "If the preview reports similar items, set confirmed_distinct only after the user says it is a "
+                  "different one. When unsure, use capture instead."),
+        'example': {'item': _ITEM_EXAMPLE, 'confirmed_new': True, 'provenance': ['User described a new item']},
+    },
+    'move': {
+        'required': ['item_id', 'provenance', 'confirmed_at', 'destination', 'event_id'],
+        'optional': ['moved_at'],
+        'notes': "Record that an item moved. destination is a known location or container.",
+        'example': {'item_id': 'cup', 'event_id': 'move-cup', 'destination': {'kind': 'storage', 'id': 'shelf-b'},
+                    'provenance': ['User confirmed transfer'], 'confirmed_at': '2026-11-29T12:00:00Z'},
+    },
+    'correct': {
+        'required': ['item_id', 'provenance', 'confirmed_at', 'correction_id'],
+        'optional': ['destination', 'name', 'movement_id'],
+        'notes': ("Fix an item's current placement or name, or invalidate a recorded movement (movement_id). "
+                  "The original record is kept."),
+        'example': {'item_id': 'cup', 'correction_id': 'correct-cup', 'movement_id': 'move-cup',
+                    'destination': {'kind': 'unknown'}, 'provenance': ['User invalidated reported move'],
+                    'confirmed_at': '2026-11-29T13:00:00Z'},
+    },
+    'dispose': {
+        'required': ['item_id', 'lifecycle', 'confirmed_at', 'provenance'],
+        'optional': [],
+        'notes': "Retire an item: lifecycle is discarded, donated, sold or retired. Its history is kept.",
+        'example': {'item_id': 'cup', 'lifecycle': 'donated', 'confirmed_at': '2026-11-29T13:00:00Z',
+                    'provenance': ['User said they donated it']},
+    },
+    'plan': {
+        'required': ['task', 'provenance'],
+        'optional': [],
+        'notes': ("Plan an item's pending transfer or check. task: id, item_id, destination, and optionally "
+                  "direction (pickup, drop-off, relocate, locate, process, or return with loan_id) and "
+                  "created_at. Inventory tasks do not appear in list_tasks; for a personal reminder, also use "
+                  "capture_task."),
+        'example': {'task': {'id': 'task-heater-box-storage', 'item_id': 'heater-box', 'direction': 'relocate',
+                             'destination': {'kind': 'storage', 'id': 'storage-unit'}},
+                    'provenance': ['User asked to return the box to storage']},
+    },
+    'complete': {
+        'required': ['task_id', 'confirmed_at', 'provenance'],
+        'optional': ['destination', 'event_id', 'moved_at', 'returned_on'],
+        'notes': ("Complete an inventory task. A transfer also moves the item and needs event_id; destination "
+                  "overrides the planned one."),
+        'example': {'task_id': 'task-heater-box-storage', 'event_id': 'move-heater-box',
+                    'confirmed_at': '2026-12-12T10:00:00-08:00', 'provenance': ['User said it is in storage']},
+    },
+    'cancel': {
+        'required': ['task_id', 'confirmed_at', 'provenance'],
+        'optional': [],
+        'notes': "Cancel an inventory task that is no longer needed.",
+        'example': {'task_id': 'task-heater-box-storage', 'confirmed_at': '2026-12-12T10:00:00-08:00',
+                    'provenance': ['User changed plans']},
+    },
+    'lend': {
+        'required': ['loan', 'provenance'],
+        'optional': ['destination', 'event_id', 'confirmed_at'],
+        'notes': ("Record a loan. loan: id, item_id, borrower_ids (verified person IDs; may be empty when "
+                  "unresolved_borrowers names them), and optionally unresolved_borrowers, lender_ids, started_on "
+                  "and due_on. With destination, the item moves too, which needs event_id and confirmed_at."),
+        'example': {'loan': {'id': 'loan-cup', 'item_id': 'cup', 'borrower_ids': [],
+                             'unresolved_borrowers': ['a neighbour'], 'started_on': '2026-11-29'},
+                    'provenance': ['User lent it']},
+    },
+    'return': {
+        'required': ['loan_id', 'destination', 'event_id', 'confirmed_at', 'provenance'],
+        'optional': ['returned_on', 'moved_at'],
+        'notes': "Close a loan and move the item to where it came back to.",
+        'example': {'loan_id': 'loan-cup', 'destination': {'kind': 'storage', 'id': 'shelf-a'},
+                    'event_id': 'move-cup-back', 'confirmed_at': '2026-12-01T09:00:00Z',
+                    'provenance': ['User got it back']},
+    },
+}
+
+
+def check_form(operation, data):
+    """Reject an operation or arguments that its form does not list."""
+    require(operation in OPERATIONS, f'Unknown operation {operation}. Operations: {", ".join(OPERATIONS)}')
+    form = OPERATIONS[operation]
+    missing = sorted(set(form['required']) - data.keys())
+    unexpected = sorted(data.keys() - set(form['required']) - set(form['optional']))
+    require(not missing and not unexpected,
+            f'{operation}: missing {missing or "nothing"}, unexpected {unexpected or "nothing"}')
+
+
 def transition(state, people, places, operation, **data):
     """Plan a single confirmed mutation. Persist the result as one Git commit."""
+    check_form(operation, data)
     validate(state, people, places)
     result = deepcopy(state)
     items, loans, tasks = (keyed(result[key]) for key in ('items', 'loans', 'tasks'))
@@ -363,8 +492,11 @@ def transition(state, people, places, operation, **data):
 
     def move(item_id, destination, task_id=None, *, record=True):
         destination = deepcopy(destination)
+        require(item_id in items, f'Unknown item {item_id}')
         item = items[item_id]
         require(item['lifecycle'] == 'active', f'Inactive item {item_id}')
+        require(isinstance(at, str), 'Moving an item needs confirmed_at')
+        require(not record or 'event_id' in data, 'Moving an item needs event_id for its movement record')
         if record:
             event = dict(id=data['event_id'], item_id=item_id, previous=item['location'],
                          destination=destination, confirmed_at=at, provenance=source)
@@ -388,6 +520,8 @@ def transition(state, people, places, operation, **data):
 
     def add_item(provenance, candidates=()):
         item = deepcopy(data['item'])
+        require(isinstance(item, dict) and isinstance(item.get('name'), str) and text_list(item.get('aliases')),
+                'item needs a name and a list of aliases')
         matches = set(candidates)
         for name in (item['name'], *item['aliases']):
             matches.update(resolve(items, name, include_archived=True))
@@ -402,10 +536,13 @@ def transition(state, people, places, operation, **data):
         add_item(source)
     elif operation == 'capture':
         observation = deepcopy(data['observation'])
+        require(isinstance(observation, dict), 'observation must be a record')
         observation.update(status='pending', provenance=source)
         result.setdefault('observations', []).append(observation)
     elif operation in {'reconcile', 'dismiss'}:
-        observation = keyed(result.get('observations', []))[data['observation_id']]
+        observations = keyed(result.get('observations', []))
+        require(data['observation_id'] in observations, f"Unknown observation {data['observation_id']}")
+        observation = observations[data['observation_id']]
         require(observation['status'] == 'pending', 'Observation is already closed')
         observation['provenance'] = [*observation['provenance'], *source]
         observation['resolved_at'] = at
@@ -422,6 +559,7 @@ def transition(state, people, places, operation, **data):
         task.update(status='pending', provenance=source)
         result['tasks'].append(task)
     elif operation in {'complete', 'cancel'}:
+        require(data['task_id'] in tasks, f"Unknown task {data['task_id']}")
         task = tasks[data['task_id']]
         require(task['status'] == 'pending', 'Task is already closed')
         if operation == 'complete':
@@ -445,6 +583,7 @@ def transition(state, people, places, operation, **data):
             move(loan['item_id'], data['destination'])
     elif operation == 'return':
         loan_id = data['loan_id']
+        require(loan_id in loans, f'Unknown loan {loan_id}')
         loan = loans[loan_id]
         task = next((task for task in tasks.values() if task.get('loan_id') == loan_id
                      and task['status'] == 'pending'), None)
@@ -457,6 +596,7 @@ def transition(state, people, places, operation, **data):
         move(data['item_id'], data['destination'])
     elif operation == 'correct':
         item_id = data['item_id']
+        require(item_id in items, f'Unknown item {item_id}')
         item = items[item_id]
         correction = dict(id=data['correction_id'], item_id=item_id, previous={},
                           confirmed_at=at, provenance=source)
@@ -486,6 +626,7 @@ def transition(state, people, places, operation, **data):
         result.setdefault('corrections', []).append(correction)
     elif operation == 'dispose':
         item_id = data['item_id']
+        require(item_id in items, f'Unknown item {item_id}')
         require(data['lifecycle'] in LIFECYCLES - {'active'}, 'Invalid disposal lifecycle')
         # Disposal alone confirms lifecycle, without asserting a physical transfer.
         move(item_id, {'kind': 'unknown'}, record=False)

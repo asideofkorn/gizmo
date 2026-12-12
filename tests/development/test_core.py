@@ -78,7 +78,9 @@ class CoreTests(unittest.TestCase):
                 subprocess.run(["git", "-C", root, *args], check=True, capture_output=True)
             read = Core(root).discover()
             write = Core(root, writable=True).discover()
-            self.assertEqual(write["registered_operations"]["inventory"], ["correct", "move"])
+            import inventory
+            self.assertEqual(write["registered_operations"]["inventory"], sorted(inventory.OPERATIONS))
+            self.assertIn("capture", write["registered_operations"]["inventory"])
             write = Core(root, writable=True).discover(domain="inventory")
             self.assertEqual(read["domains"], ["inventory", "tasks"])
             self.assertEqual(read["registered_operations"], {})
