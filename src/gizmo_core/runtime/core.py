@@ -1489,14 +1489,15 @@ class Core:
 
     def propose_operation(self, operation_id: str, action: str, arguments: dict[str, Any],
                           expected_revision: str) -> dict[str, Any]:
-        """Validate and preview an operation (inventory move or correct; recipes create_recipe,
-        revise_recipe, record_feedback or archive_recipe).
-        Use the receipt revision for execution."""
+        """Validate and preview a registered inventory or recipes operation (see discover's
+        registered_operations). Use the receipt revision for execution."""
         domains = {**{a: "inventory" for a in inventory_domain.ACTIONS}, **{a: "recipes" for a in recipe_domain.ACTIONS}}
         if action not in domains:
-            raise ValueError(f"Unsupported operation {action!r}. Registered operations: inventory move and correct; "
-                             "recipes create_recipe, revise_recipe, record_feedback and archive_recipe. "
-                             "To remove a captured input, use withdraw_input.")
+            raise ValueError(f"Unsupported operation {action!r}. Registered operations: inventory "
+                             f"{', '.join(inventory_domain.ACTIONS)}; recipes {', '.join(recipe_domain.ACTIONS)}. "
+                             "If none fits, record what the user said rather than dropping it: inventory capture "
+                             "(a pending observation), or capture_observation. To remove a captured input, use "
+                             "withdraw_input.")
         module = inventory_domain if domains[action] == "inventory" else recipe_domain
         def apply(state, rev):
             preview = module.preview(state, rev, action, arguments)
