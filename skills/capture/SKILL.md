@@ -83,6 +83,11 @@ also wants, save the article as its own input.
 - `capture_input` keeps text only. When an image matters, save the original
   with `capture_image`. In an article, record each figure where it appears with
   its alt text in quotes, its image URL and its caption.
+- A PDF: save the file itself with `capture_file` (its `path`, or `data_base64`).
+  Core keeps the original bytes but doesn't read its words, so when you can read
+  the PDF, send its text as `content` in the same call and say in `media_note`
+  how you got it (for example, read from the PDF, scanned pages not included).
+  Copy the text as it is; don't summarize it there.
 - Text you read off images (book covers, slides, screenshots): use coverage
   `transcribed` and say in `media_note` which images and in what order.
 - Audio or video: save the transcript with coverage `transcribed`, the

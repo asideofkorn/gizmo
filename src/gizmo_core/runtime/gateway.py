@@ -77,7 +77,7 @@ DESCRIPTIONS = {
         "null when unknown. An earlier save of the same bytes is reported in same_content_as."
     ),
     "get_image_original": (
-        "Retrieve and hash-verify the original base64 bytes for an active image source ID in this workspace."
+        "Retrieve and hash-verify the original base64 bytes for an active image or PDF source ID in this workspace."
     ),
     "list_tasks": "List open or completed commitments in this workspace. Use open tasks for planning.",
     "find_tasks": "Find candidate tasks, their source IDs, revisions and status history. Clarify ambiguous matches.",
@@ -157,8 +157,11 @@ DESCRIPTIONS = {
     ),
     "capture_file": (
         "Save a whole file the user gives you, such as a contacts export (.vcf), a spreadsheet (.csv), a "
-        "calendar (.ics) or notes, in one call. Don't paste a large file or split it into many calls: on this "
-        "computer pass its absolute path as path, otherwise send its text as content. Core keeps it verbatim "
+        "calendar (.ics), notes or a PDF, in one call. Don't paste a large file or split it into many calls: on "
+        "this computer pass its absolute path as path, otherwise send its text as content (a PDF's bytes as "
+        "data_base64). Core keeps it verbatim; a PDF is kept as its original bytes, up to 20 MiB, and Core "
+        "doesn't read its words, so also send the PDF's text as content when you can read it, to make it "
+        "searchable. Core "
         "and decides what to do: each contact card becomes an entity handle with its emails and phones, and "
         "likely duplicates are flagged in possible_same_as, never merged. filename is the name to show: give a "
         "clear one when the file's own name is generic (transcript.md); Core keeps the file's own name and "
