@@ -70,6 +70,14 @@ def load_config(path):
     if len(caps) != 1:
         raise SystemExit('Worker configs must share one daily_dispatch_cap.')
     config['daily_dispatch_cap'] = caps.pop()
+    # The coordinator runs each dispatch as one Bash call, so its timebox must fit a full run of dispatches,
+    # and its Bash limit must outlast the longest worker; Claude Code's own cap is 10 minutes.
+    longest = max(c['timebox_seconds'] for c in workers.values())
+    needed = config['max_dispatches_per_run'] * (longest + DISPATCH_MARGIN_SECONDS)
+    if config['timebox_seconds'] < needed:
+        raise SystemExit(f'timebox_seconds must be at least {needed}: {config["max_dispatches_per_run"]} dispatches '
+                         f'of up to {longest} s each, plus {DISPATCH_MARGIN_SECONDS} s apiece.')
+    config['bash_timeout_ms'] = (longest + DISPATCH_MARGIN_SECONDS) * 1000
     return config
 
 
@@ -113,6 +121,7 @@ def log(runs, record):
 
 
 IDLE_FILE = 'idle-state.json'
+DISPATCH_MARGIN_SECONDS = 120  # the dispatcher's own start-up and receipt checks around a worker's timebox
 FORCE_FULL_RUN_SECONDS = 12 * 3600  # still look for new material at least twice a day
 
 
@@ -180,7 +189,9 @@ def run(args):
               'started_at': now, 'dispatches_today_before': used, 'status': 'running'}
     (folder / 'run.json').write_text(json.dumps(record, indent=2) + '\n')
     env = dispatch.session_env(config, os.environ, {'GIZMO_CLAUDE_DISPATCH_ENABLED': '1', 'GIZMO_COORDINATOR_RUN_ID': run_id,
-                                                    'GIZMO_COORDINATOR_RUN_LIMIT': str(config['max_dispatches_per_run'])})
+                                                    'GIZMO_COORDINATOR_RUN_LIMIT': str(config['max_dispatches_per_run']),
+                                                    'BASH_DEFAULT_TIMEOUT_MS': str(config['bash_timeout_ms']),
+                                                    'BASH_MAX_TIMEOUT_MS': str(config['bash_timeout_ms'])})
     begin = time.monotonic()
     # Own process group, so a timeout also stops any dispatcher and worker it started.
     proc = subprocess.Popen(command, cwd=folder, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
