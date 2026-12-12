@@ -11,7 +11,7 @@ requires-python = ">=3.12"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 classifiers = ["Private :: Do Not Upload"]
-dependencies = ["mcp==1.29.0", "Pillow>=13,<14"]
+dependencies = ["mcp==1.29.0", "Pillow>=13,<14", "pyjwt[crypto]>=2.8,<3"]
 
 [project.optional-dependencies]
 postgres = ["psycopg[binary]>=3.2,<4"]

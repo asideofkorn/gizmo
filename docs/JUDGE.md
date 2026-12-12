@@ -21,7 +21,7 @@ to one domain would make it a hard boundary; that is not built.
 ## Pins and budget
 
 Model `claude-fable-5-2`, effort `medium`, no fallback model, no paid API fallback. At most 10 judge
-sessions per local day, each limited to 30 turns and 15 minutes. These are the reviewer's limits. A
+sessions per local day, each limited to 60 turns and 30 minutes. A
 session whose reported model differs from the pin counts as failed and records no prediction.
 
 ## Principles come from decisions the owner already made
