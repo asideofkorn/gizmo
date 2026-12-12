@@ -1307,6 +1307,12 @@ class Core:
                     pass
             if "@" in source and domain == "recipes":
                 continue  # validated against the subject below
+            handle = entity_domain.canonical(state, source)
+            if handle:
+                cited = [s for s in entity_domain.active(state).get(handle, {}).get("sources", []) if s in ids]
+                raise ValueError(f"{source!r} is an entity handle, not a source. Cite the input or record the "
+                                 f"statement comes from" + (f", such as {', '.join(cited)}" if cited else "") +
+                                 ". Where the tool takes entities, list the handle there.")
             raise ValueError(f"Unresolved source reference {source!r}. Cite a workspace ID (input, record, "
                              "task, inventory or recipe reference), a URL, or mark an outside reference as "
                              "external:<id>. To cite what the user said, save it with capture_input first.")
