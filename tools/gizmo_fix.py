@@ -48,7 +48,7 @@ REPOSITORY, OWNER, LABEL, HELD = gizmo_review.REPOSITORY, gizmo_review.OWNER, gi
 PYTHON = gizmo_review.PYTHON
 FIXER = {"model": "claude-opus-5-5", "effort": "medium", "max_turns": 120, "timeout_seconds": 3600,
          "claude": str(Path("~/.local/bin/claude").expanduser())}
-DAILY_CAP = 3
+DAILY_CAP = 8
 WINDOW_DAYS = 14
 BRANCH_PREFIX = "fix/problem-"
 PRIVATE_TERMS = Path("~/.gizmo/private-terms.txt").expanduser()

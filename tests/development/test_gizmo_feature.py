@@ -288,7 +288,7 @@ class Session(unittest.TestCase):
 
     def test_budget_is_separate_from_the_fixer(self):
         import gizmo_fix
-        self.assertEqual((gft.DAILY_CAP, gizmo_fix.DAILY_CAP), (1, 3))
+        self.assertEqual((gft.DAILY_CAP, gizmo_fix.DAILY_CAP), (1, 8))
         self.assertNotEqual(gft.Builder.name, gizmo_fix.Fixer.name)
 
 
