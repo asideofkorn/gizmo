@@ -19,7 +19,7 @@ from image_capture import ImageMime
 import input_capture
 import provenance
 import request_metrics
-from input_capture import CaptureKind
+from input_capture import RequestedCapture
 import inventory_domain
 from guidance import planning_query, task_guidance
 import recipe_domain
@@ -641,7 +641,7 @@ class Core:
             receipt["result"] = input_capture.describe(receipt["result"], content)
         return receipt
 
-    def get_capture_receipt(self, operation_id: str, requested_capture: CaptureKind | None = None) -> dict[str, Any]:
+    def get_capture_receipt(self, operation_id: str, requested_capture: RequestedCapture = None) -> dict[str, Any]:
         """Check whether the original operation ID has a durable, readable capture in this workspace.
 
         A missing receipt is a snapshot observation, not proof that a pending call failed.
@@ -665,7 +665,7 @@ class Core:
         return {"revision": revision, "operation_id": operation_id,
                 "status": receipt["result"]["status"], "receipt": receipt}
 
-    def find_input_captures(self, source_url: str | None = None, requested_capture: CaptureKind | None = None,
+    def find_input_captures(self, source_url: str | None = None, requested_capture: RequestedCapture = None,
                             content_sha256: list[str] | None = None, source_ref: str | None = None,
                             paths: list[str] | None = None) -> dict[str, Any]:
         """Find prior captures by exact source URL, by SHA-256 of the bytes, or by source_ref.
