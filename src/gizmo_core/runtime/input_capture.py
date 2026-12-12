@@ -1,10 +1,24 @@
 """Describe what a stored input actually retains, including legacy captures."""
 import hashlib
 import re
-from typing import Literal
+from typing import Annotated, Literal
+
+from pydantic import BeforeValidator
 
 
 CaptureKind = Literal["reference", "excerpt", "summary", "user_description", "retained_text", "original_media", "transcribed"]
+
+
+def _capture_kind(value):
+    # capture_input saves full text as coverage "full", and apps often ask for that same word (or
+    # "retained text") when checking coverage; read it as the kind Gizmo reports. Others still must match.
+    if not isinstance(value, str):
+        return value
+    word = re.sub(r"[\s-]+", "_", value.strip().lower())
+    return "retained_text" if word == "full" else word
+
+
+RequestedCapture = Annotated[CaptureKind | None, BeforeValidator(_capture_kind)]
 _WEB_LINK = re.compile(r"https?://[^\s<>]+", re.IGNORECASE)
 _MARKDOWN_LINK = re.compile(r"\[[^\]\n]*\]\((https?://[^\s<>]+)\)", re.IGNORECASE)
 _LINK_TOKEN = re.compile(r"\[[^\]\n]*\]\(https?://[^\s<>]+\)|<https?://[^\s<>]+>|https?://[^\s<>]+",
