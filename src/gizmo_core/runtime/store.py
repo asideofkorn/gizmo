@@ -65,6 +65,7 @@ class Snapshot(dict):
         self._store = store
         self._revision = revision
         self._changes = {}
+        self._listing = None
         self.receipt_edits = {}
 
     def source_revision(self, path):
@@ -81,8 +82,11 @@ class Snapshot(dict):
     def paths(self, prefix=""):
         if prefix:
             _path(prefix.rstrip("/"))
-        names = self._store._git("ls-tree", "-r", "--name-only", "-z", self._revision).stdout
-        visible = {name.decode() for name in names.split(b"\0") if name}
+        # The commit's tree never changes, so list it once per snapshot rather than once per lookup.
+        if self._listing is None:
+            names = self._store._git("ls-tree", "-r", "--name-only", "-z", self._revision).stdout
+            self._listing = frozenset(name.decode() for name in names.split(b"\0") if name)
+        visible = set(self._listing)
         visible.update(self._changes)
         visible.difference_update(name for name, raw in self._changes.items() if raw is None)
         return sorted(name for name in visible if name.startswith(prefix)
