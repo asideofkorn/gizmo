@@ -556,7 +556,9 @@ class Core:
                       conversation: str | None = None, source_ref: str | None = None) -> dict[str, Any]:
         """Preserve the supplied raw text, its attribution, and the extent of capture.
 
-        This tool stores text. Use reference coverage for a URL alone. Excerpts, summaries and
+        This tool stores text. Use reference coverage for a URL alone: content is just that URL, and
+        source_url, when given, is the same URL (Core fills it in when omitted). For a note about a link,
+        use user_description coverage. Excerpts, summaries and
         transcriptions have different coverage from whole source text or original-media bytes.
         Use version_of_source_id to link enriched or corrected text to an earlier input; give the same
         source_url as that input (none if it has none).
@@ -587,6 +589,16 @@ class Core:
                 raise ValueError("Tags must not contain a local path. Describe the source instead.")
         if sensitivity not in get_args(Sensitivity):
             raise ValueError("Expected normal or sensitive.")
+        if coverage == "reference":
+            link = input_capture.link_only(content)
+            if link is None:
+                raise ValueError("Reference coverage takes content that is a single URL and nothing else. "
+                                 "For a note about a link, use user_description coverage.")
+            if source_url is None:
+                source_url = link
+            elif link != source_url:
+                raise ValueError("The URL in content differs from source_url. For reference coverage, give the "
+                                 "same URL in both, or omit source_url.")
         metadata = {"title": title, "role": "raw-input", "type": input_type, "coverage": coverage,
                     "author": author, "captured": captured, "tags": tags, "status": "captured"}
         if sensitivity != "normal":
@@ -619,8 +631,6 @@ class Core:
         actual = input_capture.kind(fields, content)
 
         def apply(state, revision):
-            if coverage == "reference" and (source_url is None or input_capture.link_only(content) != source_url):
-                raise ValueError("Reference coverage requires a URL-only body matching source_url.")
             if coverage in {"full", "excerpt", "summary", "transcribed"} and actual == "reference":
                 raise ValueError("A URL alone has reference coverage. Supply retained source text for this coverage.")
             if version_of_source_id is not None:
