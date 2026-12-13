@@ -114,6 +114,18 @@ class LinkTests(Base):
             self.core.capture_observation("op-o-y", "people", "Maya", "x", [self.note], self.rev(),
                                           entities=[maya], relations=[{"from": maya, "to": maya}])
 
+    def test_a_name_in_place_of_a_handle_is_explained(self):
+        maya = self.entity("op-e-maya", "Maya", kind="person")["entity_id"]
+        with self.assertRaisesRegex(ValueError, f"'Maya' is a name, not an entity handle.*{maya}"):
+            self.core.capture_observation("op-o-n", "people", "Maya", "x", [self.note], self.rev(),
+                                          entities=[maya], relations=[{"from": "Maya", "type": "friend of", "to": maya}])
+        with self.assertRaisesRegex(ValueError, "'neighbour' is not an entity handle.*ent-.*capture_entity"):
+            self.core.capture_observation("op-o-m", "people", "Maya", "x", [self.note], self.rev(),
+                                          entities=[maya], relations=[{"from": maya, "type": "friend of", "to": "neighbour"}])
+        with self.assertRaisesRegex(ValueError, "Unknown entity ent-0000000000000000"):
+            self.core.capture_observation("op-o-k", "people", "Maya", "x", [self.note], self.rev(),
+                                          entities=["ent-0000000000000000"])
+
     def test_tools_are_exposed_with_guidance(self):
         self.assertIn("if you can", gateway.DESCRIPTIONS["resolve_entity"].lower())
         self.assertNotIn("refused", gateway.DESCRIPTIONS["capture_entity"].lower())
