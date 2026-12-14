@@ -126,8 +126,9 @@ def capture(core, state, revision, op, source_id, source_revision, title, contex
     existing = rows(state, revision).get(_id(source_id, locator))
     if existing is not None:
         raise ValueError("This source already has a task" + (" at this locator" if locator else "")
-                         + f": {existing['task_id']} ({existing['status']}). Read its history with find_tasks, "
-                         "or supply a locator for a different commitment.")
+                         + f": {existing['task_id']} ({existing['status']}). Read its history with find_tasks "
+                         "and correct it with update_task, or supply "
+                         + ("a different locator" if locator else "a locator") + " for a different commitment.")
     inputs = state.get("inputs", {})
     if source_id in inputs:
         source, = core._raw_inputs(state, source_id)
