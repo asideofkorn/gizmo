@@ -14,6 +14,8 @@ storage compatibility and rollback so the notes remain useful across jumps.
 
 ## Unreleased
 
+- **`correct_record` says what an unknown ID is.** Given a task ID, an entity handle or an input's source ID, it gave a generic "supply the ID of a saved record" refusal that did not say which tool corrects that kind of ID. It now points to `update_task`, `correct_entity` or a new input version via `version_of_source_id`, and otherwise says which IDs it takes and that `get_context` finds them. The refusal itself is unchanged. Stored records are unchanged.
+
 - **A duplicate `capture_task` refusal fits the call it refuses.** When a source and locator already had a task, the refusal told the caller to "supply a locator", which it already had, and did not say how to change the existing task. It now asks for a different locator when one was given, and points to `update_task` to correct the existing task. The refusal itself is unchanged. Stored records are unchanged.
 
 - **A name given where an entity handle belongs says so.** `entities` and relation `from`/`to` take entity handles (`ent-…`); a name or a word such as a role got "Unknown entity … Use resolve_entity or capture_entity first.", which did not say that a handle ID was expected. The refusal now says the value is not an entity handle, gives the handle when an entity has exactly that name, and otherwise points to `resolve_entity` or `capture_entity`. Unknown `ent-…` IDs keep the old message. Stored records are unchanged.
