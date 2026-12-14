@@ -160,6 +160,10 @@ class PostgresSnapshot(Snapshot):
             _path(p)
         self._partial_files.update(self._fetch_files(' AND path = ANY(%s)', (wanted,)))
 
+    def exists(self, path):
+        # A prefix listing of the path itself fetches only its own rows.
+        return path in self.paths(path)
+
     def paths(self, prefix=''):
         if prefix:
             _path(prefix.rstrip('/'))

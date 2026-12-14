@@ -14,6 +14,8 @@ storage compatibility and rollback so the notes remain useful across jumps.
 
 ## Unreleased
 
+- **Captures check their input path without listing the workspace.** Before saving an input, `capture_image`, `capture_file` and `capture_input` listed every file in the Git workspace to check that their one new path was free, so each capture got slower as the workspace grew. They now check that single path. A test bounds an image capture to no tree listing and a fixed number of Git calls. Stored records are unchanged.
+
 - **`correct_record` says what an unknown ID is.** Given a task ID, an entity handle or an input's source ID, it gave a generic "supply the ID of a saved record" refusal that did not say which tool corrects that kind of ID. It now points to `update_task`, `correct_entity` or a new input version via `version_of_source_id`, and otherwise says which IDs it takes and that `get_context` finds them. The refusal itself is unchanged. Stored records are unchanged.
 
 - **A duplicate `capture_task` refusal fits the call it refuses.** When a source and locator already had a task, the refusal told the caller to "supply a locator", which it already had, and did not say how to change the existing task. It now asks for a different locator when one was given, and points to `update_task` to correct the existing task. The refusal itself is unchanged. Stored records are unchanged.
