@@ -137,8 +137,14 @@ class CommitmentTests(Workspace):
         second = self.core.capture_task("plumber", source, rev, "Call the plumber", self.rev(), locator="[00:30]")
         self.assertNotEqual(first["result"]["task_id"], second["result"]["task_id"])
         self.assertEqual(second["result"]["locator"], "[00:30]")
-        with self.assertRaisesRegex(ValueError, "already has a task"):
+        with self.assertRaisesRegex(ValueError, "already has a task") as refused:
             self.core.capture_task("dup", source, rev, "Paint", self.rev(), locator="[00:20]")
+        # The caller already gave a locator: point to a different one, or to update_task to correct it.
+        message = str(refused.exception)
+        self.assertIn(first["result"]["task_id"], message)
+        self.assertIn("different locator", message)
+        self.assertIn("update_task", message)
+        self.assertNotIn("supply a locator", message)
         self.assertEqual(len(self.core.list_tasks()["matches"]), 2)
 
     def test_priority_and_due_date_require_the_sources_words(self):

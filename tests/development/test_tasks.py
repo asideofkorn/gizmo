@@ -39,7 +39,7 @@ class TaskTests(unittest.TestCase):
         self.assertEqual([r["source_id"] for r in self.core.list_tasks()["matches"]], ["shop-return"])
         row, = self.core.get_context("brackets", "tasks")["matches"]
         self.assertEqual(row["source_revision"], self.rev)
-        with self.assertRaisesRegex(ValueError, "already has a task"):
+        with self.assertRaisesRegex(ValueError, "already has a task.*update_task"):
             self.core.capture_task("duplicate", "shop-return", self.rev, "Return", self.rev)
         self.assertIsNone(row["due_date"])
         self.assertIsNone(row["priority"])
