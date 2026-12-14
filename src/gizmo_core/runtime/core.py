@@ -153,7 +153,7 @@ def _passages(content, terms, limit=PASSAGES_PER_SOURCE):
 
 def _put_input(state, operation_id, metadata, body, fields):
     path, source_id = fields["path"], fields["source_id"]
-    if path in state.paths(path):
+    if state.exists(path):
         raise ValueError("A committed input already occupies this path.")
     # The import date and save provenance are recorded at publication so retries keep their fingerprint.
     stored = {**metadata, "ingested": _today(), **provenance.stamp()}

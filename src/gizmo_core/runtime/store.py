@@ -92,6 +92,15 @@ class Snapshot(dict):
         return sorted(name for name in visible if name.startswith(prefix)
                       and not name.startswith(".gizmo-core/") and name != ".gizmo-workspace")
 
+    def exists(self, path):
+        """Whether one path is present, without listing the whole tree when it isn't listed yet."""
+        _path(path)
+        if path in self._changes:
+            return self._changes[path] is not None
+        if self._listing is not None:
+            return path in self._listing
+        return self._store._git("cat-file", "-e", f"{self._revision}:{path}", check=False).returncode == 0
+
     def read_bytes(self, path):
         _path(path)
         if path in self._changes:
