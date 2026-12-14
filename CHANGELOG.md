@@ -14,6 +14,8 @@ storage compatibility and rollback so the notes remain useful across jumps.
 
 ## Unreleased
 
+- **Records that cite inputs or records check their sources without reading inventory.** `capture_observation`, `record_decision` and other sourced saves listed every file in the Git workspace and read every inventory table and the AGENTS.md file to check their sources, even when each one was an input, a record, a URL or an `external:` reference, so each save got slower as the workspace grew. Task and inventory IDs are now collected only when a source is not one of those. A test bounds an observation that cites an input to no tree listing, one blob read and a fixed number of Git calls. Which sources resolve, and their refusals, are unchanged. Stored records are unchanged.
+
 - **Captures check their input path without listing the workspace.** Before saving an input, `capture_image`, `capture_file` and `capture_input` listed every file in the Git workspace to check that their one new path was free, so each capture got slower as the workspace grew. They now check that single path. A test bounds an image capture to no tree listing and a fixed number of Git calls. Stored records are unchanged.
 
 - **`correct_record` says what an unknown ID is.** Given a task ID, an entity handle or an input's source ID, it gave a generic "supply the ID of a saved record" refusal that did not say which tool corrects that kind of ID. It now points to `update_task`, `correct_entity` or a new input version via `version_of_source_id`, and otherwise says which IDs it takes and that `get_context` finds them. The refusal itself is unchanged. Stored records are unchanged.

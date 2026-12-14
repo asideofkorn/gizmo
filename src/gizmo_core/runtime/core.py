@@ -1292,21 +1292,27 @@ class Core:
         """Every source must resolve: a workspace ID, a recipe reference, a URL or external:<id>."""
         ids = set(state.get("inputs", {})) | set(state.get("events", {}))
         withdrawn = state.get("withdrawn_inputs", {})
-        try:
-            tasks = task_domain.rows(state, rev)
-            ids |= set(tasks) | {row["source_id"] for row in tasks.values()}
-        except ValueError:
-            pass
-        if self._inventory_active(state):
+
+        def found(source):
+            return source in ids or re.match(r"https?://\S+$", source) or re.match(r"external:\S", source)
+        # Task and inventory IDs cost a tree listing and table reads, so collect them only when a
+        # source is not already an input, record, URL or external reference.
+        if not all(found(source) for source in sources):
             try:
-                tables = inventory_domain._snapshot(state)[0]
-                ids |= {r["id"] for name in ("items", "locations", "observations") for r in tables.get(name, [])}
+                tasks = task_domain.rows(state, rev)
+                ids |= set(tasks) | {row["source_id"] for row in tasks.values()}
             except ValueError:
                 pass
+            if self._inventory_active(state):
+                try:
+                    tables = inventory_domain._snapshot(state)[0]
+                    ids |= {r["id"] for name in ("items", "locations", "observations") for r in tables.get(name, [])}
+                except ValueError:
+                    pass
         for source in sources:
             if source in withdrawn or source in state.get("withdrawn_records", {}):
                 raise ValueError(f"Source {source} was withdrawn; it cannot support a new record.")
-            if source in ids or re.match(r"https?://\S+$", source) or re.match(r"external:\S", source):
+            if found(source):
                 continue
             if "@" in source and domain != "recipes":
                 recipe, _, revision_id = source.partition("@")
