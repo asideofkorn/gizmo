@@ -328,6 +328,15 @@ class CorrectionTests(Workspace):
             self.assertIn(field, str(refused.exception), "the refusal names the fields that can be corrected")
         self.assertEqual(first["result"]["text"], "Paint on Sunday")
 
+    def test_correcting_an_id_that_is_not_a_record_names_the_right_tool(self):
+        task = self.core.capture_task("t1", self.source, self.source_rev, "Paint", self.rev())
+        entity = self.core.capture_entity("e1", "Maple Lane", [self.source], self.rev(), kind="place")
+        handle = entity["result"]["entity_id"]
+        for record_id, tool in ((task["result"]["task_id"], "update_task"), (handle, "correct_entity"),
+                                (self.source, "version_of_source_id"), ("no-such-record", "get_context")):
+            with self.assertRaisesRegex(ValueError, tool):
+                self.core.correct_record("c9", record_id, "Fix", self.rev(), text="Other")
+
     def test_task_update_clears_invented_fields_and_records_history(self):
         task = self.core.capture_task("t1", self.source, self.source_rev, "Paint", self.rev(), locator="[00:20]",
                                       priority="high", priority_evidence="it is high priority")

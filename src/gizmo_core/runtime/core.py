@@ -1480,7 +1480,7 @@ class Core:
                 raise ValueError("This record was withdrawn.")
             old = events.get(record_id)
             if old is None:
-                raise ValueError("Supply the ID of a saved record in this workspace.")
+                raise ValueError(self._not_a_record(state, rev, record_id))
             if old.get("superseded_by"):
                 raise ValueError(f"Record {record_id} was superseded by {old['superseded_by']}; correct the latest version.")
             new = {k: v for k, v in old.items() if k not in ("base_revision", "superseded_by", "supersedes",
@@ -1512,6 +1512,21 @@ class Core:
 
         return self._write(operation_id, {"tool": "correct_record", "record_id": record_id, "reason": reason,
                                           **changes}, expected_revision, apply)
+
+    def _not_a_record(self, state, rev, record_id):
+        """Say what an ID given to correct_record is when it is not a saved record, and which tool corrects it."""
+        if record_id in task_domain.rows(state, rev):
+            return "That is a task ID, which correct_record does not change. Use update_task to correct a task."
+        if entity_domain.canonical(state, record_id):
+            return ("That is a place, person or other entity handle. Use correct_entity to rename it, remove a "
+                    "wrong name or retire it, or confirm_identity to merge it into the right handle.")
+        if record_id in state.get("inputs", {}):
+            return ("That is an input's source ID. Inputs are not corrected in place: capture the corrected text "
+                    "with capture_input and version_of_source_id set to this ID, or withdraw it with withdraw_input.")
+        if record_id in state.get("withdrawn_inputs", {}):
+            return "That input was withdrawn."
+        return ("Supply the ID of a saved record in this workspace: the source_id of an observation, decision, "
+                "feedback, outcome or proposal, as returned when it was saved or by get_context.")
 
     def report_outcome(self, operation_id: str, domain: str, subject: str, text: str,
                        sources: list[str], expected_revision: str,
