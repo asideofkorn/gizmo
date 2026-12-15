@@ -53,9 +53,8 @@ def _row(source_id, revision, path, title, context, priority, due_date, history,
 def rows(state, revision):
     withdrawn = state.get("withdrawn_records", {})
     tasks = {k: v for k, v in state.get("personal_tasks", {}).items() if k not in withdrawn}
-    observations = _observations(state)
-    source_rev = state.source_revision(OBSERVATIONS) if observations else None
-    for source_id, obs in observations.items():
+    source_rev = None
+    for source_id, obs in _observations(state).items():
         raw = obs.get("raw", "")
         # Legacy pending observations also include reconciliation notes. Only the
         # explicit separate-task marker designates an existing personal commitment.
@@ -63,6 +62,8 @@ def rows(state, revision):
                 or not raw.casefold().startswith("pending separate task:") or _id(source_id) in tasks
                 or _id(source_id) in withdrawn):
             continue
+        # Pinning walks the workspace history, so do it only once a task needs it.
+        source_rev = source_rev or state.source_revision(OBSERVATIONS)
         tasks[_id(source_id)] = _row(source_id, source_rev, OBSERVATIONS, raw, None,
                                     obs.get("priority"), obs.get("due_date"),
                                     [_history("open", source_rev, None, obs.get("captured_at"))])

@@ -71,7 +71,9 @@ class Snapshot(dict):
     def source_revision(self, path):
         """Pin a committed file to the revision that last changed it in this snapshot."""
         path = _path(path)
-        return self._store._git("log", "-1", "--format=%H", self._revision, "--", path).stdout.decode().strip()
+        # Walking history is costly and its answer is fixed for a commit, so a request asks once.
+        return read_session.memo('source_revision', (str(self._store.root), self._revision, path), lambda:
+            self._store._git("log", "-1", "--format=%H", self._revision, "--", path).stdout.decode().strip())
 
     def source_bytes(self, path, revision):
         """Read an earlier version of a file on this workspace snapshot's lineage."""

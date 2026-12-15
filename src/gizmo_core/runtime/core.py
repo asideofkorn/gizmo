@@ -483,8 +483,8 @@ class Core:
         if query in state.get("withdrawn_records", {}) or query in state.get("entities", {}):
             return True
         try:
-            return query in task_domain.rows(state, revision) or any(
-                row["source_id"] == query for row in task_domain.rows(state, revision).values())
+            tasks = task_domain.rows(state, revision)
+            return query in tasks or any(row["source_id"] == query for row in tasks.values())
         except ValueError:
             return False
 
