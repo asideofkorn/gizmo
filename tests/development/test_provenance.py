@@ -63,6 +63,18 @@ class ProvenanceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "one short link or ID"):
             self.capture(conversation="line one\nline two")
 
+    def test_reference_takes_its_source_url_from_a_url_only_body(self):
+        link = "https://fixture.example.invalid/fictional-jog-route"
+        saved = self.capture(op="op-prov-ref", content=link, coverage="reference")["result"]
+        self.assertEqual(saved["source-url"], link)
+        self.assertEqual(saved["capture_kind"], "reference")
+        self.assertEqual(len(self.core.find_input_captures(link)["matches"]), 1)
+        with self.assertRaisesRegex(ValueError, "differs from source_url"):
+            self.capture(op="op-prov-ref-2", content=link, coverage="reference",
+                         source_url="https://fixture.example.invalid/other")
+        with self.assertRaisesRegex(ValueError, "user_description"):
+            self.capture(op="op-prov-ref-3", content=f"Fictional route to the gym: {link}", coverage="reference")
+
     def test_observations_and_corrections_are_stamped(self):
         source = self.capture()["result"]["source_id"]
         token = provenance.CLIENT.set("fictional-app 1.2")

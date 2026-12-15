@@ -149,5 +149,17 @@ class RetireTests(Base):
                                       expected_revision=self.rev())
 
 
+class EntityAsSourceTests(Base):
+    def test_an_entity_cited_as_a_source_points_to_its_own_sources(self):
+        with self.assertRaisesRegex(ValueError, f"{self.wrong}.* entity handle.*{self.note}"):
+            self.core.record_decision(operation_id="op-d", domain="places", subject="Locker",
+                                      text="Use the locker next to the grocer.", sources=[self.wrong],
+                                      decided_by="User", expected_revision=self.rev())
+        with self.assertRaisesRegex(ValueError, "entities"):
+            self.core.capture_observation(operation_id="op-o", domain="places", subject="Locker",
+                                          text="The locker is by the grocer.", sources=[self.note, self.grocer],
+                                          expected_revision=self.rev())
+
+
 if __name__ == "__main__":
     unittest.main()

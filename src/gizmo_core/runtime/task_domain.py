@@ -123,12 +123,18 @@ def capture(core, state, revision, op, source_id, source_revision, title, contex
     if source_id in state.get("withdrawn_inputs", {}):
         raise ValueError("This input was withdrawn; it cannot support a new task.")
     tasks = state.setdefault("personal_tasks", {})
-    existing = rows(state, revision).get(_id(source_id, locator))
+    inputs = state.get("inputs", {})
+    task_id = _id(source_id, locator)
+    if source_id in inputs:
+        # Only saved tasks can share an input's task ID, so skip listing the tree and reading inventory.
+        existing = tasks.get(task_id) if task_id not in state.get("withdrawn_records", {}) else None
+    else:
+        existing = rows(state, revision).get(task_id)
     if existing is not None:
         raise ValueError("This source already has a task" + (" at this locator" if locator else "")
-                         + f": {existing['task_id']} ({existing['status']}). Read its history with find_tasks, "
-                         "or supply a locator for a different commitment.")
-    inputs = state.get("inputs", {})
+                         + f": {existing['task_id']} ({existing['status']}). Read its history with find_tasks "
+                         "and correct it with update_task, or supply "
+                         + ("a different locator" if locator else "a locator") + " for a different commitment.")
     if source_id in inputs:
         source, = core._raw_inputs(state, source_id)
         if source["revision"] != source_revision:
