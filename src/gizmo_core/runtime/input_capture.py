@@ -26,6 +26,11 @@ def _reference_line(line):
     return links > 0 and not remainder.strip(" \t,;|")
 
 
+def original(row):
+    """The receipt (MIME type, SHA-256, size) of the original bytes an input keeps: an image or a document."""
+    return row.get("original_image") or row.get("original_file")
+
+
 def kind(row, content):
     if row.get("capture_kind") == "original_media":
         return "original_media"
