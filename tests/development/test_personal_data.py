@@ -137,8 +137,14 @@ class CommitmentTests(Workspace):
         second = self.core.capture_task("plumber", source, rev, "Call the plumber", self.rev(), locator="[00:30]")
         self.assertNotEqual(first["result"]["task_id"], second["result"]["task_id"])
         self.assertEqual(second["result"]["locator"], "[00:30]")
-        with self.assertRaisesRegex(ValueError, "already has a task"):
+        with self.assertRaisesRegex(ValueError, "already has a task") as refused:
             self.core.capture_task("dup", source, rev, "Paint", self.rev(), locator="[00:20]")
+        # The caller already gave a locator: point to a different one, or to update_task to correct it.
+        message = str(refused.exception)
+        self.assertIn(first["result"]["task_id"], message)
+        self.assertIn("different locator", message)
+        self.assertIn("update_task", message)
+        self.assertNotIn("supply a locator", message)
         self.assertEqual(len(self.core.list_tasks()["matches"]), 2)
 
     def test_priority_and_due_date_require_the_sources_words(self):
@@ -315,9 +321,21 @@ class CorrectionTests(Workspace):
         self.assertEqual(latest["source_id"], "c1")
         with self.assertRaisesRegex(ValueError, "latest"):
             self.core.correct_record("c2", "d1", "Again", self.rev(), text="Other")
-        with self.assertRaisesRegex(ValueError, "Supply at least one"):
+        with self.assertRaisesRegex(ValueError, "Supply at least one") as refused:
             self.core.correct_record("c3", "c1", "Nothing", self.rev())
+        for field in ("subject", "text", "sources", "status", "rationale", "alternatives", "proposed_by",
+                      "decided_by", "verification"):
+            self.assertIn(field, str(refused.exception), "the refusal names the fields that can be corrected")
         self.assertEqual(first["result"]["text"], "Paint on Sunday")
+
+    def test_correcting_an_id_that_is_not_a_record_names_the_right_tool(self):
+        task = self.core.capture_task("t1", self.source, self.source_rev, "Paint", self.rev())
+        entity = self.core.capture_entity("e1", "Maple Lane", [self.source], self.rev(), kind="place")
+        handle = entity["result"]["entity_id"]
+        for record_id, tool in ((task["result"]["task_id"], "update_task"), (handle, "correct_entity"),
+                                (self.source, "version_of_source_id"), ("no-such-record", "get_context")):
+            with self.assertRaisesRegex(ValueError, tool):
+                self.core.correct_record("c9", record_id, "Fix", self.rev(), text="Other")
 
     def test_task_update_clears_invented_fields_and_records_history(self):
         task = self.core.capture_task("t1", self.source, self.source_rev, "Paint", self.rev(), locator="[00:20]",

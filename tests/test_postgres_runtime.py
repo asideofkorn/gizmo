@@ -381,6 +381,22 @@ class PostgresEndToEndTests(unittest.TestCase):
             "Prefer small teams.\nThe deadline is unknown.", "full", "Fictional author", None,
             ["fixture"], self.core.store.read()[0])
 
+    def test_citing_a_claim_names_its_input_until_the_input_is_withdrawn(self):
+        saved = self.capture(); source = saved['result']['source_id']
+        evolution = Evolution(self.root, writable=True)
+        claim = evolution.capture_claim('claim', 'work', 'team', 'size', 'small',
+            [{'source_id': source, 'revision': saved['revision'], 'locator': 'line 1'}],
+            evolution.discover_evolution(include_details=False)['revision'])['result']['claim_id']
+        def observe(cited):
+            return self.core.capture_observation('obs', 'work', 'team', 'Small teams are preferred.', [cited],
+                                                 self.core.store.read()[0])
+        with self.assertRaisesRegex(ValueError, f'is a claim ID, not a source.*such as {source}'):
+            observe(claim)
+        self.core.withdraw_input('withdraw', source, 'fixture: user asked', self.core.store.read()[0])
+        with self.assertRaisesRegex(ValueError, 'is a claim ID, not a source.*query_domain') as caught:
+            observe(claim)
+        self.assertNotIn(source, str(caught.exception))
+
     def test_historical_passage_preserves_old_payload_but_current_withdrawal_wins(self):
         saved = self.capture(); source = saved['result']['source_id']
         revision, state = self.core.store.read()

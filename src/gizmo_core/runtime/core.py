@@ -8,7 +8,7 @@ import re
 from typing import Annotated, Any, get_args, Literal
 from urllib.parse import urlsplit
 
-from pydantic import Field
+from pydantic import BeforeValidator, Field
 
 from core_version import VERSION
 import entity_domain
@@ -66,6 +66,11 @@ READ_MORE = "If the user asks for more, read the full input with get_context(que
 def _required(value: str, field: str) -> None:
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"Expected a nonempty {field}.")
+
+
+# Apps often send a decision's single alternative as plain text instead of a one-item list; keep it as
+# that one alternative. A list sent as JSON text is still parsed into its items before this runs.
+Alternatives = Annotated[list[str] | None, BeforeValidator(lambda value: [value] if isinstance(value, str) else value)]
 
 
 _CAPTURE_DATE = re.compile(r"\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(Z|[+-]\d{2}:\d{2})?)?")
@@ -148,7 +153,7 @@ def _passages(content, terms, limit=PASSAGES_PER_SOURCE):
 
 def _put_input(state, operation_id, metadata, body, fields):
     path, source_id = fields["path"], fields["source_id"]
-    if path in state.paths(path):
+    if state.exists(path):
         raise ValueError("A committed input already occupies this path.")
     # The import date and save provenance are recorded at publication so retries keep their fingerprint.
     stored = {**metadata, "ingested": _today(), **provenance.stamp()}
@@ -551,7 +556,9 @@ class Core:
                       conversation: str | None = None, source_ref: str | None = None) -> dict[str, Any]:
         """Preserve the supplied raw text, its attribution, and the extent of capture.
 
-        This tool stores text. Use reference coverage for a URL alone. Excerpts, summaries and
+        This tool stores text. Use reference coverage for a URL alone: content is just that URL, and
+        source_url, when given, is the same URL (Core fills it in when omitted). For a note about a link,
+        use user_description coverage. Excerpts, summaries and
         transcriptions have different coverage from whole source text or original-media bytes.
         Use version_of_source_id to link enriched or corrected text to an earlier input; give the same
         source_url as that input (none if it has none).
@@ -582,6 +589,16 @@ class Core:
                 raise ValueError("Tags must not contain a local path. Describe the source instead.")
         if sensitivity not in get_args(Sensitivity):
             raise ValueError("Expected normal or sensitive.")
+        if coverage == "reference":
+            link = input_capture.link_only(content)
+            if link is None:
+                raise ValueError("Reference coverage takes content that is a single URL and nothing else. "
+                                 "For a note about a link, use user_description coverage.")
+            if source_url is None:
+                source_url = link
+            elif link != source_url:
+                raise ValueError("The URL in content differs from source_url. For reference coverage, give the "
+                                 "same URL in both, or omit source_url.")
         metadata = {"title": title, "role": "raw-input", "type": input_type, "coverage": coverage,
                     "author": author, "captured": captured, "tags": tags, "status": "captured"}
         if sensitivity != "normal":
@@ -614,8 +631,6 @@ class Core:
         actual = input_capture.kind(fields, content)
 
         def apply(state, revision):
-            if coverage == "reference" and (source_url is None or input_capture.link_only(content) != source_url):
-                raise ValueError("Reference coverage requires a URL-only body matching source_url.")
             if coverage in {"full", "excerpt", "summary", "transcribed"} and actual == "reference":
                 raise ValueError("A URL alone has reference coverage. Supply retained source text for this coverage.")
             if version_of_source_id is not None:
@@ -1068,7 +1083,8 @@ class Core:
                           historical: bool = False) -> dict[str, Any]:
         """Expand up to 200 exact source lines per call, at most 20,000 characters, with coverage and attribution.
         start_line and end_line are 1-based and inclusive, anywhere in the source; read longer spans in
-        successive calls. Pass the source's own revision, expansion.revision in its get_context match,
+        successive calls. A range over 20,000 characters returns the whole lines that fit, with
+        truncated.next_start_line to continue from. Pass the source's own revision, expansion.revision in its get_context match,
         not the workspace revision a response reports at its top level. Withdrawn sources are never served.
         PostgreSQL permits explicitly historical reads; these are not current claim evidence.
         Original media must use get_image_original; reference-only coverage remains reference-only.
@@ -1116,12 +1132,24 @@ class Core:
         lines = content.splitlines()
         if end_line > len(lines):
             raise ValueError("Source line range is outside the retained body.")
+        if len(lines[start_line - 1]) > 20000:
+            raise ValueError("The line at start_line alone exceeds 20,000 characters, so this passage tool cannot "
+                             "serve it; read the input by its source_id with get_context(domain=\"inputs\").")
+        # Callers see line counts, not line lengths: serve the whole lines that fit the budget and say where to resume.
+        requested_end, size = end_line, -1
+        for number in range(start_line, requested_end + 1):
+            size += len(lines[number - 1]) + 1
+            if size > 20000:
+                end_line = number - 1
+                break
         selected = "\n".join(lines[start_line - 1:end_line])
-        if len(selected) > 20000:
-            raise ValueError("Passage exceeds 20,000 characters; request a narrower range.")
-        return {**metadata, "status": "historical" if historical else "available", "workspace_revision": workspace_revision,
-                "content": selected, "locator": f"lines {start_line}-{end_line}",
-                "more_before": start_line > 1, "more_after": end_line < len(lines), "total_lines": len(lines)}
+        passage = {**metadata, "status": "historical" if historical else "available", "workspace_revision": workspace_revision,
+                   "content": selected, "locator": f"lines {start_line}-{end_line}",
+                   "more_before": start_line > 1, "more_after": end_line < len(lines), "total_lines": len(lines)}
+        if end_line < requested_end:
+            passage["truncated"] = {"requested_end_line": requested_end, "next_start_line": end_line + 1,
+                                    "reason": "character_budget", "max_characters": 20000}
+        return passage
 
     def withdraw_input(self, operation_id: str, source_id: str, reason: str,
                        expected_revision: str, include_dependents: bool = False) -> dict[str, Any]:
@@ -1264,21 +1292,27 @@ class Core:
         """Every source must resolve: a workspace ID, a recipe reference, a URL or external:<id>."""
         ids = set(state.get("inputs", {})) | set(state.get("events", {}))
         withdrawn = state.get("withdrawn_inputs", {})
-        try:
-            tasks = task_domain.rows(state, rev)
-            ids |= set(tasks) | {row["source_id"] for row in tasks.values()}
-        except ValueError:
-            pass
-        if self._inventory_active(state):
+
+        def found(source):
+            return source in ids or re.match(r"https?://\S+$", source) or re.match(r"external:\S", source)
+        # Task and inventory IDs cost a tree listing and table reads, so collect them only when a
+        # source is not already an input, record, URL or external reference.
+        if not all(found(source) for source in sources):
             try:
-                tables = inventory_domain._snapshot(state)[0]
-                ids |= {r["id"] for name in ("items", "locations", "observations") for r in tables.get(name, [])}
+                tasks = task_domain.rows(state, rev)
+                ids |= set(tasks) | {row["source_id"] for row in tasks.values()}
             except ValueError:
                 pass
+            if self._inventory_active(state):
+                try:
+                    tables = inventory_domain._snapshot(state)[0]
+                    ids |= {r["id"] for name in ("items", "locations", "observations") for r in tables.get(name, [])}
+                except ValueError:
+                    pass
         for source in sources:
             if source in withdrawn or source in state.get("withdrawn_records", {}):
                 raise ValueError(f"Source {source} was withdrawn; it cannot support a new record.")
-            if source in ids or re.match(r"https?://\S+$", source) or re.match(r"external:\S", source):
+            if found(source):
                 continue
             if "@" in source and domain != "recipes":
                 recipe, _, revision_id = source.partition("@")
@@ -1289,18 +1323,30 @@ class Core:
                     pass
             if "@" in source and domain == "recipes":
                 continue  # validated against the subject below
-            if source.startswith("cl-") and source in self._claim_ids():
-                continue
+            handle = entity_domain.canonical(state, source)
+            if handle:
+                cited = [s for s in entity_domain.active(state).get(handle, {}).get("sources", []) if s in ids]
+                raise ValueError(f"{source!r} is an entity handle, not a source. Cite the input or record the "
+                                 f"statement comes from" + (f", such as {', '.join(cited)}" if cited else "") +
+                                 ". Where the tool takes entities, list the handle there.")
+            if re.fullmatch(r"cl-[0-9a-f]{24}", source):
+                cited = [s for s in self._claim_sources(source) if s in ids]
+                raise ValueError(f"{source!r} is a claim ID, not a source. Cite the input or record the claim rests "
+                                 "on" + (f", such as {', '.join(cited)}." if cited else
+                                         "; query_domain lists its evidence. To cite what the user said, save it "
+                                         "with capture_input first."))
             raise ValueError(f"Unresolved source reference {source!r}. Cite a workspace ID (input, record, "
-                             "task, claim, inventory or recipe reference), a URL, or mark an outside reference as "
+                             "task, inventory or recipe reference), a URL, or mark an outside reference as "
                              "external:<id>. To cite what the user said, save it with capture_input first.")
 
-    def _claim_ids(self):
-        # Claims live in the separate evolution scope and are never deleted, so a read there is stable.
+    def _claim_sources(self, claim_id):
+        """Source IDs behind a claim's latest version. A record cites these, never the claim: withdrawal and
+        the operator purge follow direct source IDs, so a claim ID would keep withdrawn content alive."""
         if not self._has_evolution():
-            return set()
+            return []
         from backend import open_store
-        return set(open_store(self.store.root, "evolution", role="reader").read()[1].get("claims", {}))
+        claim = open_store(self.store.root, "evolution", role="reader").read()[1].get("claims", {}).get(claim_id)
+        return list(dict.fromkeys(s["source_id"] for s in claim["versions"][-1].get("sources", []))) if claim else []
 
     def capture_observation(self, operation_id: str, domain: str, subject: str, text: str,
                             sources: list[str], expected_revision: str, entities: list[str] | None = None,
@@ -1409,7 +1455,7 @@ class Core:
                         sources: list[str], expected_revision: str,
                         status: Literal["proposed", "stated", "confirmed"] = "stated",
                         rationale: str | None = None,
-                        alternatives: list[str] | None = None,
+                        alternatives: Alternatives = None,
                         proposed_by: str | None = None,
                         decided_by: str | None = None) -> dict[str, Any]:
         """Record who proposed a decision and who made it. A suggestion nobody accepted in the
@@ -1446,7 +1492,8 @@ class Core:
                         verification=verification)
         changes = {k: v for k, v in supplied.items() if v is not None}
         if not changes:
-            raise ValueError("Supply at least one field to correct.")
+            raise ValueError("Supply at least one field to correct, as its own argument with the new value: "
+                             f"{', '.join(supplied)}. Other arguments are ignored.")
 
         def apply(state, rev):
             events = state.get("events", {})
@@ -1454,7 +1501,7 @@ class Core:
                 raise ValueError("This record was withdrawn.")
             old = events.get(record_id)
             if old is None:
-                raise ValueError("Supply the ID of a saved record in this workspace.")
+                raise ValueError(self._not_a_record(state, rev, record_id))
             if old.get("superseded_by"):
                 raise ValueError(f"Record {record_id} was superseded by {old['superseded_by']}; correct the latest version.")
             new = {k: v for k, v in old.items() if k not in ("base_revision", "superseded_by", "supersedes",
@@ -1486,6 +1533,21 @@ class Core:
 
         return self._write(operation_id, {"tool": "correct_record", "record_id": record_id, "reason": reason,
                                           **changes}, expected_revision, apply)
+
+    def _not_a_record(self, state, rev, record_id):
+        """Say what an ID given to correct_record is when it is not a saved record, and which tool corrects it."""
+        if record_id in task_domain.rows(state, rev):
+            return "That is a task ID, which correct_record does not change. Use update_task to correct a task."
+        if entity_domain.canonical(state, record_id):
+            return ("That is a place, person or other entity handle. Use correct_entity to rename it, remove a "
+                    "wrong name or retire it, or confirm_identity to merge it into the right handle.")
+        if record_id in state.get("inputs", {}):
+            return ("That is an input's source ID. Inputs are not corrected in place: capture the corrected text "
+                    "with capture_input and version_of_source_id set to this ID, or withdraw it with withdraw_input.")
+        if record_id in state.get("withdrawn_inputs", {}):
+            return "That input was withdrawn."
+        return ("Supply the ID of a saved record in this workspace: the source_id of an observation, decision, "
+                "feedback, outcome or proposal, as returned when it was saved or by get_context.")
 
     def report_outcome(self, operation_id: str, domain: str, subject: str, text: str,
                        sources: list[str], expected_revision: str,

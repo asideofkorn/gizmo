@@ -583,12 +583,24 @@ def _evidence(state, row):
     return shown
 
 
+def _refuse_unknown(state, known, value, where=""):
+    _refuse_retired(state, canonical(state, value))
+    if isinstance(value, str) and not value.startswith("ent-"):
+        # A name or a word such as a role was given where a handle belongs.
+        named = [c["entity_id"] for c in candidates(state, names=[value], known=known) if "exact" in c["reasons"]]
+        if named:
+            raise ValueError(f"{value!r} is a name, not an entity handle. Pass the handle instead: "
+                             f"{', '.join(named)}{' (use resolve_entity to pick one)' if len(named) > 1 else ''}.")
+        raise ValueError(f"{value!r} is not an entity handle{where}. Entities and relations take handle IDs "
+                         "(ent-…): find one with resolve_entity, or create one with capture_entity first.")
+    raise ValueError(f"Unknown entity {value}{where}. Use resolve_entity or capture_entity first.")
+
+
 def validate_links(state, entities, relations):
     known = active(state)
     for entity_id in entities or []:
         if canonical(state, entity_id) not in known:
-            _refuse_retired(state, canonical(state, entity_id))
-            raise ValueError(f"Unknown entity {entity_id}. Use resolve_entity or capture_entity first.")
+            _refuse_unknown(state, known, entity_id)
     for relation in relations or []:
         if (not isinstance(relation, dict) or not all(isinstance(relation.get(f), str) and relation[f].strip()
                                                       for f in ("from", "type", "to"))):
@@ -596,8 +608,7 @@ def validate_links(state, entities, relations):
                              '{"from": "<entity ID>", "type": "daughter of", "to": "<entity ID>"}.')
         for end in (relation["from"], relation["to"]):
             if canonical(state, end) not in known:
-                _refuse_retired(state, canonical(state, end))
-                raise ValueError(f"Unknown entity {end} in relation. Use resolve_entity or capture_entity first.")
+                _refuse_unknown(state, known, end, " in relation")
 
 
 def _facts(state, ids):
