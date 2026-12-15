@@ -16,9 +16,9 @@ EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
 
 
 def fingerprint(row):
-    """SHA-256 of what a saved input holds: an image's original bytes, otherwise its text."""
+    """SHA-256 of what a saved input holds: an image's or document's original bytes, otherwise its text."""
     if row.get("capture_kind") == "original_media":
-        return (row.get("original_image") or {}).get("sha256")
+        return (row.get("original_image") or row.get("original_file") or {}).get("sha256")
     return row.get("content_sha256")
 
 

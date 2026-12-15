@@ -65,7 +65,7 @@ def backup(store,destination):
         image_manifest={}
         for row in images:
             source_id=row['source_id']
-            original=row['original_image']
+            original=row.get('original_image') or row['original_file']
             raw=vault.read(source_id,original)
             target=originals/source_id
             target.write_bytes(raw)
