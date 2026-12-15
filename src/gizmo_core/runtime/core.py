@@ -970,7 +970,8 @@ class Core:
             original = document_capture.inspect(raw)
             if content is not None and not isinstance(content, str):
                 raise ValueError("content is the PDF's text as a string.")
-            content = content or ""
+            # Blank text holds nothing to search, so it counts as no text.
+            content = content if content and content.strip() else ""
         else:
             if (content is None) == (path is None):
                 raise ValueError("Send either the file's content or its path, not both.")

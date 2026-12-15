@@ -10,6 +10,7 @@ from test_tool_annotations import make_core_workspace
 core_module = gizmo_core.load("core")
 image_capture = gizmo_core.load("image_capture")
 gizmo_relay = gizmo_core.load("gizmo_relay")
+gateway = gizmo_core.load("gateway")
 
 PDF = b"%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF\n"
 TEXT = "Chapter 4\nFictional reading on jobs to be done.\nCustomers hire products to make progress."
@@ -65,6 +66,19 @@ class PdfCaptureTests(unittest.TestCase):
         self.assertIn(saved["source_id"], [m["source_id"] for m in found])
         again = self.core.capture_file("op-pdf-3", self.rev(), data_base64=inline(PDF))["result"]
         self.assertEqual(again["same_content_as"], [saved["source_id"]])
+
+    def test_blank_text_is_reported_as_not_saved(self):
+        for index, blank in enumerate(("", " \n\t ")):
+            with self.subTest(repr(blank)):
+                saved = self.core.capture_file(f"op-blank-{index}", self.rev(), data_base64=inline(PDF),
+                                               content=blank)["result"]
+                self.assertEqual(saved["pdf_text"], "not saved")
+                self.assertIn("doesn't read PDF text", saved["next_step"])
+
+    def test_tool_description_reads_as_whole_sentences(self):
+        description = gateway.DESCRIPTIONS["capture_file"]
+        self.assertNotIn("Core and", description)
+        self.assertIn("Core decides what to do with a file: each contact card", description)
 
     def test_refuses_what_is_not_a_whole_pdf(self):
         cases = (({"data_base64": inline(b"just some text")}, "PDF header"),
