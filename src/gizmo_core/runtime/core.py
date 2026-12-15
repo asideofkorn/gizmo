@@ -1393,9 +1393,24 @@ class Core:
                 raise ValueError(f"{source!r} is an entity handle, not a source. Cite the input or record the "
                                  f"statement comes from" + (f", such as {', '.join(cited)}" if cited else "") +
                                  ". Where the tool takes entities, list the handle there.")
+            if re.fullmatch(r"cl-[0-9a-f]{24}", source):
+                cited = [s for s in self._claim_sources(source) if s in ids]
+                raise ValueError(f"{source!r} is a claim ID, not a source. Cite the input or record the claim rests "
+                                 "on" + (f", such as {', '.join(cited)}." if cited else
+                                         "; query_domain lists its evidence. To cite what the user said, save it "
+                                         "with capture_input first."))
             raise ValueError(f"Unresolved source reference {source!r}. Cite a workspace ID (input, record, "
                              "task, inventory or recipe reference), a URL, or mark an outside reference as "
                              "external:<id>. To cite what the user said, save it with capture_input first.")
+
+    def _claim_sources(self, claim_id):
+        """Source IDs behind a claim's latest version. A record cites these, never the claim: withdrawal and
+        the operator purge follow direct source IDs, so a claim ID would keep withdrawn content alive."""
+        if not self._has_evolution():
+            return []
+        from backend import open_store
+        claim = open_store(self.store.root, "evolution", role="reader").read()[1].get("claims", {}).get(claim_id)
+        return list(dict.fromkeys(s["source_id"] for s in claim["versions"][-1].get("sources", []))) if claim else []
 
     def capture_observation(self, operation_id: str, domain: str, subject: str, text: str,
                             sources: list[str], expected_revision: str, entities: list[str] | None = None,
