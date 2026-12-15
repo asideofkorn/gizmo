@@ -142,7 +142,8 @@ def group(state, entity_id):
 def candidates(state, names=(), keys=(), exclude=(), pool=None, known=None):
     """Every plausible match with its reasons. pool limits the comparison to these IDs (an index lookup)."""
     wanted_keys = {normalize_key(k) for k in keys}
-    query_names = [n for n in names if _norm(n)]
+    # Normalize each query name once, and each handle name once below, rather than per comparison.
+    query_names = [(norm, set(norm.split())) for norm in map(_norm, names) if norm]
     found = []
     known = active(state) if known is None else known
     rows = known.items() if pool is None else ((i, known[i]) for i in pool if i in known)
@@ -152,10 +153,10 @@ def candidates(state, names=(), keys=(), exclude=(), pool=None, known=None):
         reasons = set()
         if wanted_keys & set(row.get("keys", [])):
             reasons.add("key")
-        for name in query_names:
-            q_norm, q_tokens = _norm(name), _tokens(name)
-            for other in [row["label"], *row.get("aliases", [])]:
-                o_norm, o_tokens = _norm(other), _tokens(other)
+        for other in [row["label"], *row.get("aliases", [])] if query_names else ():
+            o_norm = _norm(other)
+            o_tokens = set(o_norm.split())
+            for q_norm, q_tokens in query_names:
                 if q_norm == o_norm:
                     reasons.add("exact")
                 elif q_tokens and o_tokens and (q_tokens <= o_tokens or o_tokens <= q_tokens):
