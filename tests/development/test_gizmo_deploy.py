@@ -29,6 +29,7 @@ class FakeDeployer(gizmo_deploy.Deployer):
         self.notes = []
         self.history = ""
         self.changes = ["src/gizmo_core/runtime/core.py"]
+        self.relays = {}             # release -> relay source for builds
 
     def changed_paths(self, old, new):
         return list(self.changes)
@@ -55,6 +56,8 @@ class FakeDeployer(gizmo_deploy.Deployer):
         runtime.mkdir(parents=True, exist_ok=True)
         (runtime / "BUILD.json").write_text(json.dumps({"version": "0.9.0", "source_commit": commit[:7]}))
         (runtime / gizmo_deploy.SCHEMA_FILE).write_text(self.schema.get(release, SCHEMA))
+        if release in self.relays:
+            (runtime / "gizmo_relay.py").write_text(self.relays[release])
 
     def smoke(self, release, expected_label):
         return list(self.smoke_failures)
@@ -224,6 +227,55 @@ class DeployTests(unittest.TestCase):
         self.assertTrue({"gizmo-aaaaaaa", "gizmo-0000000"} <= left)
         self.assertEqual(len(list(backups.glob("predeploy-*"))), 10)
         self.assertTrue((backups / "nightly-20261201-000000").exists())
+
+    def install_relay(self, new):
+        """A live release and an installed relay that match, and a new release with its own relay."""
+        self.d.relays = {"gizmo-0000000": "# old relay\n", "gizmo-aaaaaaa": new}
+        self.d.build("0" * 40, "gizmo-0000000")
+        relay = self.root / "runtime" / "bin" / "gizmo-relay.py"
+        relay.parent.mkdir(parents=True)
+        relay.write_text("# old relay\n")
+        return relay
+
+    def test_deploy_updates_the_installed_relay_and_rollback_restores_it(self):
+        relay = self.install_relay("# new relay\n")
+        self.assertEqual(gizmo_deploy.deploy(self.d)["relay"], "updated")
+        self.assertEqual(relay.read_text(), "# new relay\n")
+        self.assertEqual(relay.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(relay.with_suffix(".py.prev").read_text(), "# old relay\n")
+        self.assertFalse(relay.with_suffix(".py.new").exists())
+        self.assertEqual(self.d.refresh_relay("gizmo-aaaaaaa"), "unchanged")
+        self.problem(5, "Something new broke", category="internal")
+        self.d.now = T0 + timedelta(minutes=10)
+        row = gizmo_deploy.check(self.d)
+        self.assertEqual((row["event"], row["relay"]), ("rolled_back", "updated"))
+        self.assertEqual(relay.read_text(), "# old relay\n")
+
+    def test_a_relay_that_does_not_start_is_not_installed(self):
+        for broken in ("def broken(:\n", "import no_such_module_here\n"):
+            with self.subTest(broken):
+                self.setUp()
+                relay = self.install_relay(broken)
+                row = gizmo_deploy.deploy(self.d)
+                self.assertEqual((row["event"], row["relay"]), ("deployed", "failed"))
+                self.assertEqual(relay.read_text(), "# old relay\n")
+                self.assertEqual(len(self.d.notes), 1)
+
+    def test_the_relay_is_untouched_by_a_failed_health_check_and_never_newly_installed(self):
+        relay = self.install_relay("# new relay\n")
+        self.d.serve = "0.9.0+broken"
+        row = gizmo_deploy.deploy(self.d)
+        self.assertEqual((row["event"], row["relay"]), ("rolled_back", "unchanged"))
+        self.assertEqual(relay.read_text(), "# old relay\n")
+        relay.unlink()
+        self.assertEqual(self.d.refresh_relay("gizmo-aaaaaaa"), "not_installed")
+        self.assertFalse(relay.exists())
+
+    def test_the_shipped_relay_passes_the_start_check(self):
+        relay = self.install_relay((Path(gizmo_deploy.__file__).parents[1] / "src" / "gizmo_core" / "runtime"
+                                    / "gizmo_relay.py").read_text())
+        self.assertEqual(gizmo_deploy.deploy(self.d)["relay"], "updated")
+        self.assertIn("--socket", relay.read_text())
 
     def test_a_second_deploy_waits_for_the_first(self):
         with self.d.locked():

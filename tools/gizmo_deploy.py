@@ -11,9 +11,10 @@
 A deploy builds the commit from a clean clone of the repository into runtime/releases/gizmo-<sha>, stamps
 BUILD.json with the commit, smoke-tests it read-only against the live workspace, takes and verifies a
 backup, switches runtime/releases/current, restarts the shared server and checks through its socket that
-the new build answers. If that check fails it switches back at once. For WATCH_MINUTES afterwards, `check`
+the new build answers. If that check fails it switches back at once. Once the build answers, the installed
+app relay (runtime/bin/gizmo-relay.py) is updated to the release's copy. For WATCH_MINUTES afterwards, `check`
 compares failed calls with the two weeks before: a new kind of internal error, or NEW_PROBLEM_LIMIT
-failed calls of new kinds, rolls the release back. A rolled-back commit is never deployed again; the next
+failed calls of new kinds, rolls the release back, relay included. A rolled-back commit is never deployed again; the next
 merge is. A schema change or a failed backup holds the deploy and notifies instead.
 
 Only commits on origin/main are deployed. Standard library only: it runs from runtime/bin, outside the
@@ -269,6 +270,32 @@ class Deployer:
             os.chmod(temporary, 0o700)
             os.replace(temporary, installed)
 
+    def refresh_relay(self, release):
+        """Make the installed app relay match the release. Running relays restart themselves into it.
+
+        Returns "updated", "unchanged", "not_installed" (no relay here, or none in the release) or "failed".
+        A failure keeps the installed relay and never fails the deploy: an older relay still works."""
+        runtime = self.runtime_dir(release)
+        new = runtime / "gizmo_relay.py" if runtime else None
+        installed = self.runtime / "bin" / "gizmo-relay.py"
+        if new is None or not new.is_file() or not installed.is_file():
+            return "not_installed"
+        temporary = installed.with_suffix(".py.new")
+        try:
+            if new.read_bytes() == installed.read_bytes():
+                return "unchanged"
+            # Every app connects through this file, so check that it starts before replacing it.
+            subprocess.run([sys.executable, "-I", str(new), "--help"], check=True, capture_output=True, timeout=30)
+            shutil.copy2(installed, installed.with_suffix(".py.prev"))
+            shutil.copyfile(new, temporary)
+            os.chmod(temporary, 0o700)
+            os.replace(temporary, installed)
+        except (OSError, subprocess.SubprocessError):
+            temporary.unlink(missing_ok=True)
+            self.notify("The app relay could not be updated; the installed one was kept")
+            return "failed"
+        return "updated"
+
     # ---- problems ------------------------------------------------------------------------------------
     def problem_rows(self):
         for path in sorted(self.runtime.glob("profiles/*/telemetry/problems-*.jsonl")):
@@ -436,9 +463,10 @@ def deploy(d, commit=None, allow_schema_change=False, dry_run=False, force=False
         d.save(state)
         marked = d.mark_fixed(release, old_commit, commit)
         d.refresh_self(release)
+        relay = d.refresh_relay(release)
         pruned = d.prune({release, previous} - {None})
         return d.log("deployed", release=release, previous=previous, backup=backup, marked_fixed=marked,
-                     pruned=pruned)
+                     pruned=pruned, relay=relay)
 
 
 def roll_back(d, state, release, previous, reason):
@@ -451,11 +479,13 @@ def roll_back(d, state, release, previous, reason):
         restored = dict(state.get("previous_live") or {})
         restored.pop("watch_until", None)
         state["live"] = {**restored, "release": previous, "restored_at": stamp(d.clock())}
+        relay = d.refresh_relay(previous)
     else:
-        served = None
+        served = relay = None
     d.save(state)
     d.notify(f"Rolled back {sha}: {reason}")
-    return d.log("rolled_back", release=release, to=previous, reason=reason, now_serving=served)
+    return d.log("rolled_back", release=release, to=previous, reason=reason, now_serving=served,
+                 relay=relay)
 
 
 def check(d):
