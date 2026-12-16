@@ -501,8 +501,12 @@ class AuditFile:
             fd = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o640)
             try:
                 if not self._mode_set:
-                    os.fchmod(fd, 0o640)  # the umask may have removed the group's read permission
                     self._mode_set = True
+                    try:
+                        os.fchmod(fd, 0o640)  # the umask may have removed the group's read permission
+                    except OSError as exc:  # someone else owns the file: its mode is theirs, the lines still count
+                        sys.stderr.write(json.dumps({"event": "audit_log_mode_unchanged",
+                                                     "error": type(exc).__name__}) + "\n")
                 os.write(fd, (json.dumps(line, ensure_ascii=True) + "\n").encode("ascii"))
             finally:
                 os.close(fd)
@@ -887,6 +891,14 @@ def build_verifier(args):
     return JWTVerifier(jwks_url=args.jwks_url, **common)
 
 
+def server_config(app, host, port):
+    """How serve runs uvicorn. proxy_headers must stay off: uvicorn would replace the connection's address
+    with whatever X-Forwarded-For says, and _caller trusts the header only on a connection from this host."""
+    import uvicorn
+    return uvicorn.Config(app, host=host, port=port, log_level="warning", access_log=False, server_header=False,
+                          proxy_headers=False)
+
+
 def serve(args):
     """Validate the configuration, then serve until interrupted."""
     import uvicorn
@@ -903,5 +915,4 @@ def serve(args):
     app.state.call_log.write({"event": "start", "mode": "serve-http"})
     gateway._emit({"event": "start", "workspace": gateway.workspace_id(args.workspace), "profile": "remote-http",
                    "version": gateway.DESCRIPTION, "mode": "serve-http"})
-    asyncio.run(uvicorn.Server(uvicorn.Config(app, host=host, port=args.port, log_level="warning",
-                                              access_log=False, server_header=False)).serve())
+    asyncio.run(uvicorn.Server(server_config(app, host, args.port)).serve())

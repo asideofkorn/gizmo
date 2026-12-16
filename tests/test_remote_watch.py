@@ -3,14 +3,18 @@
 import asyncio
 import contextlib
 from datetime import datetime, timedelta, timezone
+import http.server
 import io
 import json
 import os
 import random
 from pathlib import Path
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 import unittest.mock
 
@@ -189,6 +193,16 @@ class AuditLineTests(AuditCase):
                          ["fe80::1", "fe80::1"])
         self.assertNotIn("fixture words", self.audit_path.read_text())
 
+    async def test_lines_are_written_when_another_user_owns_the_file(self):
+        self.audit_path.write_text("")
+        errors = io.StringIO()
+        with unittest.mock.patch.object(remote.os, "fchmod", side_effect=PermissionError), \
+                contextlib.redirect_stderr(errors):
+            async with self.serving():
+                await self.rpc()
+        self.assertEqual([line["event"] for line in self.lines()], ["start", "remote_request", "stop"])
+        self.assertEqual(errors.getvalue().count("audit_log_mode_unchanged"), 1)
+
     async def test_mapped_caller_address_is_logged_as_ipv4(self):
         async with self.serving():
             await self.rpc(headers={"x-forwarded-for": f"::ffff:{INSIDE}"})
@@ -316,9 +330,14 @@ class WatcherAlertTests(WatchCase):
         self.assertEqual(self.kinds(), ["audit_log_stopped"])
         self.write({"event": "heartbeat"}, {"event": "stop"})
         self.watch.step()
-        self.advance(minutes=30)
+        self.write({"event": "start"}, {"event": "stop"})  # a quick restart says nothing
+        self.advance(minutes=2)
         self.watch.step()
         self.assertEqual(self.kinds(), ["audit_log_stopped"])
+        for _ in range(3):  # but a server that stays stopped is reported once: its user can write that line too
+            self.advance(minutes=30)
+            self.watcher(silence_minutes=3)
+        self.assertEqual(self.kinds(), ["audit_log_stopped", "server_stopped"])
 
     def test_shrinking_or_rewriting_the_audit_log_alerts(self):
         self.watcher()
@@ -592,6 +611,57 @@ class RestartAndEdgeTests(WatchCase):
         self.assertEqual(self.kinds(), ["token_wrong_identity"])
 
 
+class ReplacedFileTests(WatchCase):
+    def replace(self, *lines):
+        """A new file in the old one's place, as the server's user could leave it."""
+        self.audit.unlink()
+        self.audit.write_text("")
+        self.write(*lines)
+
+    def test_a_stop_line_does_not_hide_a_replaced_file_or_what_is_in_it(self):
+        for gone_first in (False, True):
+            with self.subTest(gone_first=gone_first):
+                self.setUp()
+                self.watcher()
+                self.write({"event": "start"}, {"event": "heartbeat"})
+                self.watch.step()
+                self.write({"event": "stop"})
+                self.watch.step()
+                self.advance(minutes=1)
+                if gone_first:  # a pass while no file is there
+                    self.audit.rename(self.base / "taken")
+                    self.watcher()
+                    self.audit.write_text("")
+                self.replace({"event": "start"}, rejected("wrong_subject"), accepted("withdraw_record"))
+                self.watcher()
+                self.assertEqual(self.kinds(), ["audit_log_rewritten", "token_wrong_identity"])
+
+    def test_old_lines_in_a_replaced_file_are_not_checked_again(self):
+        self.watcher(withdrawals={"count": 3, "minutes": 60})
+        self.write({"event": "start"}, *[accepted("withdraw_record")] * 3, rejected("wrong_subject"))
+        self.watch.step()
+        self.advance(hours=2)
+        self.watch.step()
+        self.runner.calls.clear()
+        text = self.audit.read_text()
+        self.audit.unlink()
+        self.audit.write_text(text + text.splitlines(keepends=True)[1])
+        self.watch.step()
+        self.assertEqual(self.kinds(), ["audit_log_rewritten"])
+        self.write(rejected("wrong_client"))
+        self.advance(minutes=20)
+        self.watch.step()
+        self.assertEqual(self.kinds()[-1], "token_wrong_identity")
+
+    def test_cutting_the_file_after_a_stop_line_alerts(self):
+        self.watcher()
+        self.write({"event": "start"}, accepted(), {"event": "stop"})
+        self.watch.step()
+        self.audit.write_text("")
+        self.watch.step()
+        self.assertEqual(self.kinds(), ["audit_log_shrank"])
+
+
 class HostileFileTests(WatchCase):
     """The server's user controls every byte of the audit file. None of them may stop the watcher."""
 
@@ -720,6 +790,22 @@ class HostileFileTests(WatchCase):
 
 
 class DeliveryTests(WatchCase):
+    def test_held_alert_goes_out_when_the_next_one_arrives_after_the_window(self):
+        settings = {"expected_networks": ["192.0.2.0/24"]}
+        for fresh in (False, True):  # one long run, and a new process for each pass
+            with self.subTest(fresh=fresh):
+                self.setUp()
+                self.watcher(**settings)
+                addresses = [f"203.0.113.{n}" for n in range(1, 6)]
+                for address, minutes in zip(addresses, (10, 10, 30, 5, 60)):
+                    self.write(accepted(remote_addr=address))
+                    self.watcher(**settings) if fresh else self.watch.step()
+                    self.advance(minutes=minutes)
+                self.watcher(**settings) if fresh else self.watch.step()
+                text = " ".join(message["text"] for message in self.runner.sent())
+                for address in addresses:
+                    self.assertEqual(text.count(address), 1, text)
+
     def test_grouped_alert_names_the_other_addresses(self):
         self.watcher(expected_networks=["192.0.2.0/24"])
         others = [f"203.0.113.{n}" for n in range(70, 73)]
@@ -789,7 +875,7 @@ class DeliveryTests(WatchCase):
         self.assertEqual(self.kinds(), ["token_wrong_identity", "endpoint_closed"])
 
     def test_daily_summary_counts_without_content(self):
-        self.watcher()
+        self.watcher(silence_minutes=3 * 24 * 60)
         self.write({"event": "start"}, accepted("get_context"), accepted("get_context"), accepted("capture_input"),
                    accepted("discover", client_id="fixture-phone-connector"), rejected("expired"),
                    rejected("bad_signature", unverified_left_out=4), rejected("missing_scope"),
@@ -845,6 +931,96 @@ class DeliveryTests(WatchCase):
                                           "alert_command": ["fixture-notify"], **bad}))
             with self.subTest(bad=bad):
                 self.assertRaises(ValueError, watch.load_config, config)
+
+
+class KeyServer(http.server.BaseHTTPRequestHandler):
+    """A loopback issuer: its metadata and signing key over real HTTP."""
+
+    def do_GET(self):
+        issuer = f"http://127.0.0.1:{self.server.server_port}"
+        answer = {"/.well-known/oauth-authorization-server": {"issuer": issuer, "jwks_uri": issuer + "/keys"},
+                  "/keys": {"keys": [fixtures.public_jwk(fixtures.SIGNING_KEY, "fixture-key", alg="RS256")]}}.get(self.path)
+        body = json.dumps(answer or {}).encode()
+        self.send_response(200 if answer else 404)
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *_):
+        pass
+
+
+class RealServerTests(unittest.TestCase):
+    """The installed serve-http command over real connections, since in-process requests skip the web server."""
+
+    def setUp(self):
+        self.root, _ = core_fixture(self)
+        issuer = http.server.ThreadingHTTPServer(("127.0.0.1", 0), KeyServer)
+        threading.Thread(target=issuer.serve_forever, daemon=True).start()
+        self.addCleanup(issuer.server_close)
+        self.addCleanup(issuer.shutdown)
+        self.issuer = f"http://127.0.0.1:{issuer.server_port}"
+        self.audit = self.root.parent / "audit.jsonl"
+
+    def serve(self, header):
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        process = subprocess.Popen(
+            [sys.executable, "-c", "import gizmo_core; gizmo_core.gateway()", "--workspace", str(self.root), "serve-http",
+             "--port", str(port), "--resource-url", fixtures.RESOURCE, "--issuer", self.issuer, "--owner-subject",
+             fixtures.OWNER, "--allowed-client", fixtures.CLIENT, "--audit-log", str(self.audit),
+             "--trusted-proxy-header", header], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(process.wait)
+        self.addCleanup(process.kill)
+        for _ in range(300):
+            with contextlib.suppress(OSError), socket.create_connection(("127.0.0.1", port), timeout=1):
+                return process, port
+            time.sleep(0.1)
+        self.fail("serve-http did not start listening")
+
+    def token(self, **changes):
+        return fixtures.signed(fixtures.okta_claims(iss=self.issuer, **changes))
+
+    def post(self, port, headers, token=None):
+        sent = {"accept": "application/json, text/event-stream", **headers,
+                **({"authorization": f"Bearer {token}"} if token else {})}
+        return httpx.post(f"http://127.0.0.1:{port}/mcp", headers=sent, timeout=30,
+                          json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}).status_code
+
+    def test_the_proxys_caller_address_is_logged_and_alerts(self):
+        self.audit.write_text("")
+        config = self.root.parent / "watch.json"
+        config.write_text(json.dumps({"audit_log": str(self.audit), "state_dir": str(self.root.parent / "watch"),
+                                      "alert_command": ["fixture-notify"], "expected_networks": ["192.0.2.0/24"]}))
+        runner = FakeRunner()
+        watcher = watch.Watcher(watch.load_config(config), runner=runner)
+        watcher.step()
+        # Like a tunnel: it connects from this host and says who called, and by which name and scheme.
+        forwarded = {"x-forwarded-host": "gizmo.example", "x-forwarded-proto": "https"}
+        for header in ("X-Forwarded-For", "X-Fixture-Caller"):
+            with self.subTest(header=header):
+                runner.calls.clear()
+                watcher.notifier.windows.clear()
+                before = len(self.audit.read_text().splitlines())
+                process, port = self.serve(header)
+                sent = {**forwarded, "x-forwarded-for": OUTSIDE}
+                self.assertEqual(self.post(port, sent), 401)
+                self.assertEqual(self.post(port, {**sent, header.lower(): INSIDE}, self.token()), 200)
+                watcher.step()
+                self.assertEqual(runner.sent(), [])
+                self.assertEqual(self.post(port, {**sent, header.lower(): OUTSIDE}, self.token()), 200)
+                self.assertEqual(self.post(port, {**sent, header.lower(): OUTSIDE},
+                                           self.token(sub="fixture-someone-else")), 401)
+                process.terminate()
+                process.wait(timeout=30)
+                watcher.step()
+                self.assertEqual([m["kind"] for m in runner.sent()], ["unexpected_network", "token_wrong_identity"])
+                lines = [json.loads(line) for line in self.audit.read_text().splitlines()[before:]]
+                self.assertEqual([line["event"] for line in lines], ["start", *["remote_request"] * 4, "stop"])
+                self.assertEqual([line.get("remote_addr") for line in lines[1:-1]],
+                                 [OUTSIDE if header == "X-Forwarded-For" else None, INSIDE, OUTSIDE, OUTSIDE])
 
 
 class EndToEndTests(AuditCase):

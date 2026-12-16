@@ -8,7 +8,8 @@ token, an argument or a record contains: the audit lines don't hold any.
 
 Immediate alerts: a genuine token for the wrong subject or client; an accepted token from outside the
 expected networks; a burst of reads or withdrawals; a flood of rejected requests; the audit file going
-silent, shrinking or being rewritten while the server runs; a line the server never writes; a change in
+silent, shrinking or being rewritten; a server that stopped and stays stopped (its user can write a stop
+line too, so one never silences the checks); a line the server never writes; a change in
 what the tunnel publishes. The server's user controls every byte of the audit file, so no line or file may
 stop the watcher: _checked keeps only fields of the expected shape. An
 expired token alone never alerts. A daily summary follows each UTC day. Repeated alerts of one kind
@@ -56,6 +57,7 @@ SEVERITY = {
     "audit_log_shrank": "critical", "audit_log_rewritten": "critical", "tunnel_changed": "critical",
     "audit_log_unreadable": "critical", "audit_log_malformed": "critical", "caller_unknown": "warning",
     "read_burst": "warning", "rejection_flood": "warning", "audit_log_stopped": "warning",
+    "server_stopped": "warning",
     "tunnel_check_failed": "warning", "endpoint_closed": "critical", "endpoint_close_failed": "critical",
     "daily_summary": "info", "test": "info",
 }
@@ -70,8 +72,9 @@ TEXT = {
     "withdrawal_burst": "{count} withdrawals within {minutes} minutes, above the limit.",
     "rejection_flood": "{count} rejected requests within {minutes} minutes, above the limit.",
     "audit_log_stopped": "The audit log has had no lines for {minutes} minutes while the server runs.",
-    "audit_log_shrank": "The audit log shrank while the server runs.",
-    "audit_log_rewritten": "The audit log was replaced or rewritten while the server runs.",
+    "server_stopped": "The audit log says the server stopped, and it has had no lines for {minutes} minutes since.",
+    "audit_log_shrank": "The audit log shrank.",
+    "audit_log_rewritten": "The audit log was removed, replaced or rewritten.",
     "tunnel_changed": "What the tunnel publishes has changed.",
     "tunnel_check_failed": "The tunnel check command failed.",
     "endpoint_closed": "The close command ran after a {trigger} alert.",
@@ -263,8 +266,8 @@ class Notifier:
         now = self.clock()
         kind = message["kind"]
         if group:
-            window = self.windows.get(kind)
-            if window is not None and now - window[0] < self.group:
+            if not self._end_window(kind, now) and kind in self.windows:
+                window = self.windows[kind]
                 window[1] += 1
                 item = {"text": message["text"], "details": message["details"]}
                 if item not in window[2]:
@@ -276,21 +279,25 @@ class Notifier:
             self.windows[kind] = [now, 0, [], False]
         self._attempt([message, 0, now])
 
+    def _end_window(self, kind, now):
+        """Send what was held back for this kind if its window is over; returns whether it was over."""
+        start, held, named, more = self.windows.get(kind, (now, 0, [], False))
+        over = now - start >= self.group
+        if over and held:
+            self.windows[kind] = [now, 0, [], False]
+            text = " ".join([f"{held} more {kind} {'alert' if held == 1 else 'alerts'} since {_stamp(start)}.",
+                             *dict.fromkeys(item["text"] for item in named),
+                             *(["There are others: see alerts.jsonl."] if more else [])])
+            self._attempt([{"kind": kind, "severity": SEVERITY.get(kind, "warning"), "ts": _stamp(now), "text": text,
+                            "details": {"alerts": [item["details"] for item in named]}, "grouped": held}, 0, now])
+        elif over:
+            del self.windows[kind]
+        return over
+
     def tick(self):
         now = self.clock()
-        for kind, (start, held, named, more) in list(self.windows.items()):
-            if now - start >= self.group:
-                if held:
-                    self.windows[kind] = [now, 0, [], False]
-                    text = " ".join([f"{held} more {kind} {'alert' if held == 1 else 'alerts'} in the last "
-                                     f"{int(self.group.total_seconds() // 60)} minutes.",
-                                     *dict.fromkeys(item["text"] for item in named),
-                                     *(["There are others: see alerts.jsonl."] if more else [])])
-                    self._attempt([{"kind": kind, "severity": SEVERITY.get(kind, "warning"), "ts": _stamp(now),
-                                    "text": text, "details": {"alerts": [item["details"] for item in named]},
-                                    "grouped": held}, 0, now])
-                else:
-                    del self.windows[kind]
+        for kind in list(self.windows):
+            self._end_window(kind, now)
         due, self.queue = [item for item in self.queue if item[2] <= now], [item for item in self.queue if item[2] > now]
         for item in due:
             self._attempt(item)
@@ -330,6 +337,7 @@ class Watcher:
         self.state = self._load()
         self.windows = {name: deque() for name in ("reads", "withdrawals", "rejections")}  # [time, amount]
         self.running = self.state.get("running") is True
+        self.stopped = self.state.get("stopped") is True  # the last live line was a stop
         self.silent = self.state.get("silent") is True
         self.unreadable = self.state.get("unreadable") is True
         self.last_line = self.state.get("last_line")  # [clock time, awake seconds]
@@ -358,7 +366,7 @@ class Watcher:
             return {}
 
     def _save(self):
-        self.state.update(running=self.running, silent=self.silent, unreadable=self.unreadable,
+        self.state.update(running=self.running, stopped=self.stopped, silent=self.silent, unreadable=self.unreadable,
                           last_line=self.last_line, next_tunnel=self.next_tunnel.isoformat(),
                           closed_at=self.closed_at.isoformat() if self.closed_at else None,
                           bursts={name: [[at.isoformat(), amount] for at, amount in window]
@@ -413,9 +421,9 @@ class Watcher:
         now = min(written, now)
         event = line.get("event")
         if event == "stop":
-            self.running = False
+            self.running, self.stopped = False, True
         elif event in LIVE_EVENTS:
-            self.running = True
+            self.running, self.stopped = True, False
         left_out = line.get("unverified_left_out")
         if left_out:
             self._burst("rejections", "rejection_flood", now, left_out)
@@ -478,8 +486,8 @@ class Watcher:
         return changed
 
     def _tampered(self, kind):
-        if self.running:
-            self.alert(kind)
+        # Whether or not the server runs: whoever can change the file can also write a stop line first.
+        self.alert(kind)
         _append(self.copy, {"watcher": kind, "ts": _stamp(self.clock())})
 
     def poll(self):
@@ -494,7 +502,8 @@ class Watcher:
         except FileNotFoundError:
             if self.state.get("inode") is not None:
                 self._tampered("audit_log_rewritten")
-                self.state.update(inode=None, offset=0, head=None, tail=None, digest=None)
+                self.state.update(inode=None, offset=0, head=None, tail=None, digest=None,
+                                  history="all" if self.state.get("history") == "all" else "old")
                 self.hasher = None
             elif not self.unreadable:
                 self.unreadable = True
@@ -513,11 +522,13 @@ class Watcher:
             info = os.fstat(handle.fileno())
             offset = self.state.get("offset", 0)
             # Lines already there when the watcher first sees a file are history: copied and used for
-            # whether the server runs, but they arrive all at once, so they would look like a burst.
-            quiet = self.state.get("inode") is None or self.state.get("history") is True
+            # whether the server runs, but not checked. In a file that replaced one it knew, only lines
+            # older than its last pass are. history is "all" or "old" until the file is read to its end.
+            since = _time(self.state.get("polled_at"))
+            history = self.state.get("history") or ("all" if self.state.get("inode") is None else None)
             if self.state.get("inode") not in (None, info.st_ino):
                 self._tampered("audit_log_rewritten")
-                offset, quiet = 0, True
+                offset, history = 0, history or "old"
                 self.state.update(offset=0, head=None, tail=None, digest=None)
                 self.hasher = hashlib.sha256()
             elif info.st_size < offset:
@@ -532,7 +543,6 @@ class Watcher:
             complete = data[:data.rfind(b"\n") + 1]
             if not complete and len(data) == MAX_PASS_BYTES:
                 complete = data  # no server line is this long: take it as a malformed one and move on
-            since = _time(self.state.get("polled_at"))
             if complete:
                 fd = os.open(self.copy, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
                 try:
@@ -546,22 +556,24 @@ class Watcher:
                     malformed += not sound
                     if line is None:
                         continue
-                    if not quiet:
+                    written = _time(line.get("ts"))
+                    if history == "all" or (history and since and written and written < since - CLOCK_SLACK):
+                        if line.get("event") in LIVE_EVENTS | {"stop"}:
+                            self.running = line["event"] != "stop"
+                    else:
                         self.observe(line, since)
-                    elif line.get("event") in LIVE_EVENTS | {"stop"}:
-                        self.running = line["event"] != "stop"
-                if malformed and not quiet:
+                if malformed and history != "all":
                     self.alert("audit_log_malformed", count=malformed)
             self.hasher.update(complete)
             self._rebaseline(offset + len(complete), handle)
-            self.state.update(digest=self.hasher.hexdigest(), history=quiet and not caught_up)
+            self.state.update(digest=self.hasher.hexdigest(), history=None if caught_up else history)
             if caught_up:  # until then, unread lines may be older than this pass
                 self.state["polled_at"] = self.clock().isoformat()
         self._save()
 
     def _silence(self):
         minutes = self.config["silence_minutes"]
-        if not self.running or self.silent or self.unreadable:
+        if not (self.running or self.stopped) or self.silent or self.unreadable:
             return
         awake = self.awake()
         if awake < self.last_line[1]:  # the computer restarted, and that clock with it: start counting again
@@ -570,7 +582,7 @@ class Watcher:
         quiet = min((self.clock() - _time(self.last_line[0])).total_seconds(), awake - self.last_line[1])
         if quiet >= minutes * 60:
             self.silent = True
-            self.alert("audit_log_stopped", minutes=minutes)
+            self.alert("audit_log_stopped" if self.running else "server_stopped", minutes=minutes)
 
     # The tunnel ---------------------------------------------------------------------------------
 
