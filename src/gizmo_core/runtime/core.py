@@ -1096,6 +1096,9 @@ class Core:
                 # Only topic & words and topic - words are used below, so the topic hits suffice.
                 ranked.append((2 * len(heading) + len(words), row, None, heading | words))
         else:
+            if hasattr(state, "prefetch"):
+                # The scan reads every body: fetch them together rather than one Git call each.
+                state.prefetch([row["path"] for row in rows if input_type is None or row.get("type") == input_type])
             for row in rows:
                 if input_type is not None and row.get("type") != input_type:
                     continue
