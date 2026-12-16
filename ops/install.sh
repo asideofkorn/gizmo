@@ -66,7 +66,8 @@ case "${1:-}" in
     echo "Coordinator scheduled hourly at :05 (skips when nothing changed). Run now with: launchctl kickstart $DOMAIN/local.gizmo.coordinator"
     ;;
   mcp)
-    # The relay lives outside the release folders so deploys never change what the apps launch.
+    # The relay lives outside the release folders so the path the apps launch never changes. Deploys keep it
+    # up to date (refresh_relay in tools/gizmo_deploy.py).
     RELAY_SRC="$RUNTIME/releases/current/venv/lib/python3.12/site-packages/gizmo_core/runtime/gizmo_relay.py"
     [ -f "$RELAY_SRC" ] || { echo "The current release has no gizmo_relay.py; deploy a release that includes the relay first" >&2; exit 1; }
     mkdir -p "$RUNTIME/bin"
