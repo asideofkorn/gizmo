@@ -15,7 +15,8 @@ with 429 there. Signature mode needs no budget: a made-up token fails locally wi
 and an unknown key ID refetches the keys at most once a minute. Every accepted token gets its own
 per-token limit.
 Each request leaves one content-free audit line in the call log, and lines for requests without a
-verified token are capped per minute, with a count of those left out. A rejection names its reason
+verified token are capped per minute, with a count of those left out. A genuine token for the wrong
+subject or client has its own cap, so a flood of junk can't hide it. A rejection names its reason
 from REJECTION_REASONS. Requests to other paths are logged too, under their own cap. With
 --audit-log, the same lines, a start, a stop and a heartbeat a minute also go to a group-readable file
 that remote_watch reads as another OS user. An unreachable authorization server gives 503, not 401,
@@ -78,6 +79,7 @@ ADMIN_TOOLS = {"get_backend_identity"}
 PATH_FILE_TOOLS = {"capture_file"}
 KNOWN_METHODS = {"initialize", "notifications/initialized", "ping", "tools/list", "tools/call",
                  "resources/list", "resources/templates/list", "prompts/list", "notifications/cancelled"}
+IDENTITY_LOG_LIMIT = 60  # audit lines per RATE_WINDOW for genuine tokens that belong to someone else
 OTHER_PATH_LOG_LIMIT = 60  # audit lines per RATE_WINDOW for requests to paths that aren't served
 HEARTBEAT_SECONDS = 60  # how often the audit file shows the server is alive
 HTTP_METHODS = {"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"}
@@ -86,6 +88,7 @@ HTTP_METHODS = {"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"}
 REJECTION_REASONS = ("missing_token", "malformed", "bad_algorithm", "unknown_key", "bad_signature", "expired",
                      "not_yet_valid", "inactive", "wrong_issuer", "wrong_audience", "wrong_subject", "wrong_client",
                      "missing_scope")
+IDENTITY_REASONS = {"wrong_subject", "wrong_client"}
 _rejection = contextvars.ContextVar("gizmo_rejection", default=None)
 
 
@@ -483,19 +486,23 @@ class RateLimiter:
 class AuditFile:
     """Appends the content-free audit lines to a file a watcher reads as another OS user.
 
-    The file is created 0640, so a group the watcher belongs to can read it; it is never rewritten
-    or rotated, since the watcher treats a shrink or rewrite as tampering. Writing never fails a request."""
+    The file is set to 0640 whatever the umask, so a group the watcher belongs to can read it; it is
+    never rewritten or rotated, since the watcher treats a shrink or rewrite as tampering. Writing never
+    fails a request."""
 
     def __init__(self, path, clock=None):
         self.path = Path(path).expanduser()
         self.clock = clock or (lambda: datetime.now(timezone.utc))
-        self._warned = False
+        self._warned = self._mode_set = False
 
     def write(self, event):
         line = {"v": 1, "ts": self.clock().strftime("%Y-%m-%dT%H:%M:%SZ"), **event}
         try:
             fd = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o640)
             try:
+                if not self._mode_set:
+                    os.fchmod(fd, 0o640)  # the umask may have removed the group's read permission
+                    self._mode_set = True
                 os.write(fd, (json.dumps(line, ensure_ascii=True) + "\n").encode("ascii"))
             finally:
                 os.close(fd)
@@ -535,7 +542,8 @@ def _caller(scope, proxy_header):
         return None
     last = values[-1].split(",")[-1].strip()
     try:
-        return str(ipaddress.ip_address(last))
+        address = ipaddress.ip_address(last)
+        return str(getattr(address, "ipv4_mapped", None) or address)
     except ValueError:
         return None
 
@@ -644,13 +652,13 @@ def _jsonrpc(message_id, **fields):
 
 
 def build_app(root, *, resource_url, issuer, verifier, servers=None, limiter=None, introspections=None,
-              unverified_log=None, log=None, audit=None, proxy_header=None, other_log=None,
+              unverified_log=None, log=None, audit=None, proxy_header=None, other_log=None, identity_log=None,
               heartbeat_seconds=HEARTBEAT_SECONDS):
     """The Starlette app: metadata, the authenticated /mcp endpoint and 404 for anything else.
 
     limiter counts requests per verified token; introspections is the budget shared by tokens not
     verified in the last minute; unverified_log caps audit lines for requests without a verified token
-    and other_log those for other paths. audit, an AuditFile, gets a copy of every audit line;
+    other_log those for other paths, and identity_log those for genuine tokens of someone else. audit, an AuditFile, gets a copy of every audit line;
     proxy_header names the header that carries the caller's address."""
     resource_url = _check_url(resource_url, "--resource-url", path=MCP_PATH)
     proxy_header = check_proxy_header(proxy_header)
@@ -659,6 +667,7 @@ def build_app(root, *, resource_url, issuer, verifier, servers=None, limiter=Non
     introspections = introspections or RateLimiter(limit=INTROSPECTION_LIMIT)
     unverified_log = unverified_log or RateLimiter(limit=UNVERIFIED_LOG_LIMIT)
     other_log = other_log or RateLimiter(limit=OTHER_PATH_LOG_LIMIT)
+    identity_log = identity_log or RateLimiter(limit=IDENTITY_LOG_LIMIT)
     log = log or calllog.CallLog(root, workspace=gateway.workspace_id(root), profile="remote-http",
                                  core_version=VERSION, client_label="remote-http")
 
@@ -772,7 +781,8 @@ def build_app(root, *, resource_url, issuer, verifier, servers=None, limiter=Non
             _rejection.reset(noted)
             user = scope.get("user")
             token = getattr(user, "access_token", None)
-            if token is not None or unverified_log.allow("log"):
+            identity = rejection.get("reason") in IDENTITY_REASONS
+            if token is not None or (identity_log if identity else unverified_log).allow("log"):
                 outcome = _outcome(status["code"])
                 if outcome == "ok" and audit["method"] == "tools/call" and _tool_failed(bytes(answer)):
                     outcome = "tool_error"  # answered with 200, but the tool refused or failed

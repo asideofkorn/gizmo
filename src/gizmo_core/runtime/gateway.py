@@ -504,7 +504,7 @@ def main():
                         "to this file (created 0640) for gizmo-core-watch running as another user.")
     remote.add_argument("--trusted-proxy-header", help="The header your tunnel or proxy on this host sets to the "
                         "caller's address, such as X-Forwarded-For; logged as remote_addr. Off by default.")
-    call =commands.add_parser("call", help="Call the same tools with JSON arguments.")
+    call = commands.add_parser("call", help="Call the same tools with JSON arguments.")
     call.add_argument("tool", choices=list(dict.fromkeys(["get_backend_identity", *DESCRIPTIONS, *WORK_TOOLS,
         *evolution.READ_TOOLS, *evolution.WRITE_TOOLS, *evolution.REVIEW_TOOLS, *evolution.WORKER_TOOLS])))
     call.add_argument("arguments", nargs="?", default="{}", type=json.loads)

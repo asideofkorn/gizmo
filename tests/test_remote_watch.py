@@ -3,6 +3,7 @@
 import asyncio
 import contextlib
 from datetime import datetime, timedelta, timezone
+import io
 import json
 import os
 from pathlib import Path
@@ -149,7 +150,32 @@ class AuditLineTests(AuditCase):
         self.assertEqual(events[0], "start")
         self.assertIn("heartbeat", events)
         self.assertEqual(events[-1], "stop")
-        self.assertEqual(os.stat(self.audit_path).st_mode & 0o777 & ~0o640, 0)
+        self.assertEqual(os.stat(self.audit_path).st_mode & 0o777, 0o640)
+
+    async def test_audit_file_is_group_readable_under_a_private_umask(self):
+        previous = os.umask(0o077)
+        try:
+            async with self.serving():
+                pass
+        finally:
+            os.umask(previous)
+        self.assertEqual(os.stat(self.audit_path).st_mode & 0o777, 0o640)
+
+    async def test_a_flood_of_junk_does_not_hide_a_genuine_token_for_someone_else(self):
+        self.build(unverified_log=remote.RateLimiter(limit=2), identity_log=remote.RateLimiter(limit=2))
+        intruder = fixtures.signed(fixtures.okta_claims(sub="fixture-someone-else"))
+        async with self.serving():
+            for n in range(5):
+                await self.rpc(token=f"fixture-junk-{n}")
+            for _ in range(4):
+                await self.rpc(token=intruder)
+        self.assertEqual([line["reason"] for line in self.lines("remote_request")],
+                         ["malformed", "malformed", "wrong_subject", "wrong_subject"])  # each kind has its own cap
+
+    async def test_mapped_caller_address_is_logged_as_ipv4(self):
+        async with self.serving():
+            await self.rpc(headers={"x-forwarded-for": f"::ffff:{INSIDE}"})
+        self.assertEqual(self.lines("remote_request")[0]["remote_addr"], INSIDE)
 
 
 class FakeRunner:
@@ -239,8 +265,8 @@ class WatcherAlertTests(WatchCase):
         cases = {
             "token_wrong_identity": lambda: self.write(rejected("wrong_subject")),
             "unexpected_network": lambda: self.write(accepted(remote_addr=OUTSIDE), accepted(remote_addr=INSIDE)),
-            "read_burst": lambda: self.write(*[accepted("get_context")] * 6),
-            "withdrawal_burst": lambda: self.write(*[accepted("withdraw_record")] * 4),
+            "read_burst": lambda: self.write(*[accepted("get_context", remote_addr=INSIDE)] * 6),
+            "withdrawal_burst": lambda: self.write(*[accepted("withdraw_record", remote_addr=INSIDE)] * 4),
             "rejection_flood": lambda: self.write(*[rejected("bad_signature")] * 6, *[rejected("expired")] * 20),
         }
         for kind, trigger in cases.items():
@@ -315,6 +341,237 @@ class WatcherAlertTests(WatchCase):
         self.watcher(withdrawals={"count": 3, "minutes": 60})
         self.assertEqual(self.kinds(), [])
         self.assertTrue(self.watch.running)
+
+
+class RestartAndEdgeTests(WatchCase):
+    """Cases where a watcher could miss something, or cry wolf."""
+
+    def restart(self, **settings):
+        """A new process on the same state folder."""
+        return self.watcher(**settings)
+
+    def test_unreadable_audit_log_is_reported_once_and_again_after_it_recovers(self):
+        self.watcher(silence_minutes=3)
+        self.write({"event": "start"})
+        self.watch.step()
+        self.audit.chmod(0)
+        self.addCleanup(self.audit.chmod, 0o600)
+        if os.access(self.audit, os.R_OK):
+            self.skipTest("this user can read any file")
+        for _ in range(30):
+            self.advance(minutes=1)
+            self.watch.step()
+        self.assertEqual(self.kinds(), ["audit_log_unreadable"])
+        self.restart(silence_minutes=3)
+        self.assertEqual(self.kinds(), ["audit_log_unreadable"])
+        self.audit.chmod(0o600)
+        self.write(accepted())
+        self.watch.step()
+        self.assertEqual(self.kinds(), ["audit_log_unreadable"])  # the same file, unchanged: no tampering alert
+        self.advance(minutes=20)
+        self.watch.step()
+        self.audit.chmod(0)
+        self.watch.step()
+        self.assertEqual(self.kinds().count("audit_log_unreadable"), 2)
+
+    def test_audit_log_that_was_never_readable_is_reported(self):
+        self.audit.unlink()
+        self.watcher()
+        self.assertEqual(self.kinds(), ["audit_log_unreadable"])
+
+    def test_backlog_after_downtime_counts_when_it_was_written(self):
+        settings = {"close_command": ["fixture-close"], "close_on": ["withdrawal_burst"]}
+        self.watcher(**settings)
+        self.write({"event": "start"})
+        self.watch.step()
+        for _ in range(6):
+            self.advance(hours=12)
+            self.write(accepted("withdraw_record"))
+        self.restart(**settings)
+        self.assertNotIn("withdrawal_burst", self.kinds())
+        self.assertNotIn("endpoint_closed", self.kinds())
+        for _ in range(6):  # a real burst while the watcher was down is still found
+            self.advance(minutes=1)
+            self.write(accepted("withdraw_record"))
+        self.advance(hours=5)
+        self.restart(**settings)
+        self.assertEqual([k for k in self.kinds() if k != "daily_summary"], ["withdrawal_burst", "endpoint_closed"])
+
+    def test_false_times_do_not_hide_a_burst(self):
+        self.watcher(withdrawals={"count": 3, "minutes": 60})
+        for n in range(5):
+            self.write({**accepted("withdraw_record"), "ts": f"2020-01-0{n + 1}T00:00:00Z"})
+        self.watch.step()
+        self.assertEqual(self.kinds(), ["withdrawal_burst"])
+
+    def test_bursts_add_up_across_single_passes(self):
+        for _ in range(4):
+            self.restart(withdrawals={"count": 3, "minutes": 60})
+            self.write(accepted("withdraw_record"))
+            self.advance(minutes=1)
+        self.restart(withdrawals={"count": 3, "minutes": 60})
+        self.assertEqual(self.kinds(), ["withdrawal_burst"])
+
+    def test_single_passes_detect_silence(self):
+        self.watcher(silence_minutes=3)
+        self.write({"event": "start"})
+        for _ in range(10):
+            self.restart(silence_minutes=3)
+            self.advance(minutes=1)
+        self.assertEqual(self.kinds(), ["audit_log_stopped"])
+
+    def test_failed_delivery_is_retried_by_a_later_pass(self):
+        self.runner.results["fixture-notify"] = [(1, b""), (0, b"")]
+        self.watcher()
+        self.write(rejected("wrong_subject"))
+        self.watch.step()
+        self.advance(seconds=61)
+        self.restart()
+        records = [json.loads(line) for line in (self.base / "watch" / "deliveries.jsonl").read_text().splitlines()]
+        self.assertEqual([(r["attempt"], r["delivered"]) for r in records], [(1, False), (2, True)])
+
+    def test_grouping_survives_a_restart(self):
+        self.watcher()
+        for _ in range(3):
+            self.write(rejected("wrong_subject"))
+            self.restart()
+        self.assertEqual(self.kinds(), ["token_wrong_identity"])
+        self.advance(minutes=16)
+        self.restart()
+        self.assertEqual(self.runner.sent()[-1]["grouped"], 2)
+
+    def test_close_command_is_not_repeated_after_a_restart_but_a_failed_one_is(self):
+        self.runner.results["fixture-close"] = [(1, b""), (0, b"")]
+        closes = lambda: len([c for c in self.runner.calls if c["command"][0] == "fixture-close"])
+        for expected in (1, 2, 2):  # failed, then worked, then left alone
+            self.restart(close_command=["fixture-close"])
+            self.write(rejected("wrong_subject"))
+            self.watch.step()
+            self.assertEqual(closes(), expected)
+            self.advance(minutes=1)
+        self.advance(minutes=61)
+        self.restart(close_command=["fixture-close"])
+        self.write(rejected("wrong_subject"))
+        self.watch.step()
+        self.assertEqual(closes(), 3)
+
+    def sleeping(self):
+        """A watcher whose computer can sleep: wall time moves, awake time doesn't."""
+        self.up = [1000.0]
+        self.watcher(silence_minutes=10)
+        self.watch = watch.Watcher(self.config, clock=lambda: self.now[0], runner=self.runner, awake=lambda: self.up[0])
+        self.write({"event": "start"})
+        self.watch.step()
+
+    def test_computer_sleep_is_not_silence(self):
+        self.sleeping()
+        self.advance(hours=8)  # asleep
+        self.up[0] += 5
+        self.watch.step()
+        self.assertEqual(self.kinds(), [])
+        self.advance(minutes=11)  # awake again, and the server still writes nothing
+        self.up[0] += 11 * 60
+        self.watch.step()
+        self.assertEqual(self.kinds(), ["audit_log_stopped"])
+
+    def test_computer_restart_starts_the_silence_count_again(self):
+        self.sleeping()
+        self.advance(hours=1)
+        self.up[0] = 3.0
+        self.watch = watch.Watcher(self.config, clock=lambda: self.now[0], runner=self.runner, awake=lambda: self.up[0])
+        self.watch.step()
+        self.assertEqual(self.kinds(), [])
+        self.advance(minutes=11)
+        self.up[0] += 11 * 60
+        self.watch.step()
+        self.assertEqual(self.kinds(), ["audit_log_stopped"])  # the server never came back
+
+    def test_edit_in_the_middle_of_a_long_file_alerts(self):
+        for restart in (False, True):
+            with self.subTest(restart=restart):
+                self.setUp()
+                self.watcher()
+                self.write({"event": "start"}, *[accepted("capture_input")] * 100, accepted("get_context"),
+                           *[accepted("capture_input")] * 100)
+                self.watch.step()
+                raw = self.audit.read_bytes()
+                at = raw.index(b"get_context")
+                self.assertTrue(4096 < at < len(raw) - 2 * 4096)
+                with open(self.audit, "r+b") as handle:
+                    handle.seek(at)
+                    handle.write(b"discover_xx")
+                self.restart() if restart else self.watch.step()
+                self.assertEqual(self.kinds(), ["audit_log_rewritten"])
+                self.watch.step()
+                self.assertEqual(self.kinds(), ["audit_log_rewritten"])
+
+    def test_large_file_is_compared_in_full_now_and_then(self):
+        original, watch.FULL_CHECK_BYTES = watch.FULL_CHECK_BYTES, 1024
+        self.addCleanup(setattr, watch, "FULL_CHECK_BYTES", original)
+        self.watcher(verify_minutes=5)
+        self.write({"event": "start"}, *[accepted("capture_input")] * 100, accepted("get_context"),
+                   *[accepted("capture_input")] * 100)
+        self.watch.step()
+        self.watch.step()
+        with open(self.audit, "r+b") as handle:
+            handle.seek(self.audit.read_bytes().index(b"get_context"))
+            handle.write(b"discover_xx")
+        self.write({"event": "heartbeat"})
+        self.watch.step()
+        self.advance(minutes=6)
+        self.watch.step()
+        self.assertEqual(self.kinds(), ["audit_log_rewritten"])
+
+    def test_accepted_call_without_an_address_alerts_only_when_networks_are_set(self):
+        self.watcher()
+        self.write(accepted())
+        self.watch.step()
+        self.assertEqual(self.kinds(), [])
+        self.restart(expected_networks=["192.0.2.0/24"])
+        self.write(accepted(), accepted(remote_addr="fixture-not-an-address"))
+        self.watch.step()
+        self.assertEqual(self.kinds(), ["caller_unknown"])
+
+    def test_mapped_address_inside_the_network_does_not_alert(self):
+        self.watcher(expected_networks=["192.0.2.0/24"])
+        self.write(accepted(remote_addr=f"::ffff:{INSIDE}"))
+        self.watch.step()
+        self.assertEqual(self.kinds(), [])
+        self.write(accepted(remote_addr=f"::ffff:{OUTSIDE}"))
+        self.watch.step()
+        self.assertEqual(self.kinds(), ["unexpected_network"])
+
+    def test_bad_settings_are_refused_with_a_plain_message(self):
+        path = self.base / "bad.json"
+        for bad in ({"group_minutes": "15"}, {"poll_seconds": 0}, {"silence_minutes": True}, {"retry_attempts": 1.5},
+                    {"reads": {"count": "many", "minutes": 10}}, {"withdrawals": 5}, {"rejections": {"count": 3, "minutes": -1}},
+                    {"close_on": "tunnel_changed"}, {"close_on": ["endpoint_closed"]}, {"close_on": [["tunnel_changed"]]}):
+            path.write_text(json.dumps({"audit_log": str(self.audit), "state_dir": str(self.base / "watch"),
+                                        "alert_command": ["fixture-notify"], **bad}))
+            with self.subTest(bad=bad):
+                self.assertRaises(ValueError, watch.load_config, path)
+
+    def test_state_folder_must_be_closed_to_others(self):
+        self.watcher()
+        (self.base / "watch").chmod(0o755)
+        with self.assertRaises(PermissionError):
+            watch.check_state_dir(self.config)
+        for command in (["test-alert"], ["summary"]):
+            result = subprocess.run([sys.executable, "-c", "from gizmo_core import watch; watch()", "--config",
+                                     str(self.base / "watch.json"), *command], capture_output=True, text=True, timeout=60)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("chmod 700", result.stderr)
+
+    def test_damaged_state_does_not_stop_the_watcher(self):
+        self.watcher()
+        state = self.base / "watch" / "state.json"
+        data = json.loads(state.read_text())
+        state.write_text(json.dumps({**data, "bursts": {"reads": 3}, "notifier": [], "last_line": "soon", "closed_at": 7}))
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.restart()
+        self.write(rejected("wrong_subject"))
+        self.watch.step()
+        self.assertEqual(self.kinds(), ["token_wrong_identity"])
 
 
 class DeliveryTests(WatchCase):
