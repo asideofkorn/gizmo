@@ -564,6 +564,27 @@ class PostgresEndToEndTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 restore(archive, Path(folder)/'corrupt', os.environ['GIZMO_TEST_PG_DSN'], 'corrupt-' + uuid4().hex)
 
+    def test_backup_with_a_removed_record_restores_its_empty_history(self):
+        """Removing a record leaves a history row with no payload; restore must keep it empty."""
+        from postgres_admin import backup, restore
+        from postgres_store import PostgresStore
+        source = self.capture()['result']['source_id']
+        self.core.withdraw_input('withdraw', source, 'fixture: user asked', self.core.store.read()[0])
+        query = ('SELECT collection,record_id,seq FROM gizmo_pg_record_versions '
+                 'WHERE workspace=%s AND payload IS NULL ORDER BY 1,2,3')
+        def empty_rows(store):
+            with store._connect() as conn:
+                return conn.execute(query, (store.workspace,)).fetchall()
+        expected = empty_rows(self.core.store)
+        self.assertTrue(expected)
+        with TemporaryDirectory() as folder:
+            archive = Path(folder)/'backup'
+            backup(self.core.store, archive)
+            restored = Path(folder)/'restored'
+            restore(archive, restored, os.environ['GIZMO_TEST_PG_DSN'], 'restored-' + uuid4().hex,
+                    dsn_env='GIZMO_TEST_PG_DSN')
+            self.assertEqual(empty_rows(PostgresStore(restored)), expected)
+
     def test_restore_into_newly_created_empty_database(self):
         """Disaster recovery target: a database with no Gizmo tables at all."""
         import psycopg
