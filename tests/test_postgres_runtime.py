@@ -100,6 +100,73 @@ class PostgresEvolutionTests(PostgreSQLFixture, EvolutionTests):
         self.assertTrue(fired)
         self.assertEqual(self.e.discover_evolution()['contracts']['people']['version'], 1)
 
+    def cite_new_inputs(self, count, start=0):
+        """Claims that each cite their own input, so every one pins a different Core revision."""
+        for i in range(start, start + count):
+            saved = self.core.capture_input(operation_id=f'fiction-{i}', title=f'Fictional ledger {i}', input_type='observation',
+                content=f'Fictional ledger {i} is kept.', author='Fixture source', captured='2026-12-03', coverage='full',
+                tags=['fixture'], expected_revision=self.core.discover()['revision'])
+            source = {'source_id':saved['result']['source_id'], 'revision':saved['revision'], 'locator':'line 1'}
+            result = self.e.capture_claim(f'ledger-{i}', 'fiction', f'ledger-{i}', 'kept', True, [source], self.rev())
+        return result['result']['claim_id'], source
+
+    def test_claim_save_loads_source_authorization_once_however_many_inputs_are_cited(self):
+        import read_session
+        claim, source = self.cite_new_inputs(6)
+        for label, save in (
+                ('capture', lambda: self.e.capture_claim('last', 'fiction', 'ledger-x', 'kept', True, [source], self.rev())),
+                ('correct', lambda: self.e.correct_claim('fix', claim, False, 'Fictional correction', self.rev()))):
+            with self.subTest(label):
+                calls = {'_denied_uncached':0, '_path_bindings_uncached':0, '_open_snapshot':0}
+                def counted(name):
+                    original = getattr(PostgresStore, name)
+                    def run(store, *args):
+                        # Core loads outside the checks apply the withdrawal list too; count only the checks' own.
+                        calls[name] += name != '_denied_uncached' or read_session.CURRENT.get() is not None
+                        return original(store, *args)
+                    return patch.object(PostgresStore, name, run)
+                revision = self.rev()
+                with patch.object(self, 'rev', lambda: revision), counted('_denied_uncached'), \
+                        counted('_path_bindings_uncached'), counted('_open_snapshot'):
+                    save()
+                self.assertEqual(calls, {'_denied_uncached':1, '_path_bindings_uncached':1, '_open_snapshot':1})
+
+    def test_withdrawal_during_evidence_checks_refuses_the_claim_save(self):
+        import read_session
+        claim, _ = self.cite_new_inputs(3)
+        revision = self.rev()
+        original = Evolution._input_check
+        fired = []
+        def race(evolution, state, record, pinned):
+            result = original(evolution, state, record, pinned)
+            if not fired:
+                fired.append(True)
+                self.assertIsNone(read_session.CURRENT.get())
+                self.core.withdraw_input('withdraw-midway', record['source_id'],
+                    'Fixture withdrawal', self.core.store.read()[0])
+            return result
+        with patch.object(Evolution, '_input_check', race), self.assertRaisesRegex(Conflict, 'Source changed'):
+            self.e.correct_claim('fix-midway', claim, False, 'Fictional correction', revision)
+        self.assertTrue(fired)
+        self.assertEqual(self.rev(), revision)
+        self.assertIsNone(self.e._core_pin)
+
+    def test_evidence_snapshot_is_closed_before_publication(self):
+        claim, _ = self.cite_new_inputs(2)
+        opened, at_commit = [], []
+        original_open, original_fence = PostgresStore._open_snapshot, PostgresStore._lease_fence
+        def opening(store):
+            connection, conn = original_open(store)
+            opened.append(connection)
+            return connection, conn
+        def fence(store, *args):
+            at_commit.extend(connection.closed for connection in opened)
+            return original_fence(store, *args)
+        revision = self.rev()
+        with patch.object(PostgresStore, '_open_snapshot', opening), patch.object(PostgresStore, '_lease_fence', fence):
+            self.e.correct_claim('fix-closed', claim, False, 'Fictional correction', revision)
+        self.assertEqual(at_commit, [True])
+
 
 class PostgresBatchTests(PostgreSQLFixture, SealedBatchTests):
     pass

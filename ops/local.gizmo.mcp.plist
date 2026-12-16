@@ -6,7 +6,7 @@
   <string>local.gizmo.mcp</string>
   <!-- The shared local Gizmo server (DR-026): apps connect through runtime/bin/gizmo-relay.py.
        Operator profile at the apply level: apps save, and apply previews the user confirmed (for example adding
-       a recipe to the catalog). Operator review tools (domain approval, user corrections, repairs) need --execute,
+       a recipe to the catalog). Operator review tools (domain approval, user corrections, repairs) need the execute flag,
        which only the coordinator and the operator command line use.
        Deploy: switch releases/current, then `launchctl kickstart -k gui/$UID/local.gizmo.mcp`. -->
   <key>ProgramArguments</key>

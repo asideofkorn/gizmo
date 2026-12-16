@@ -4,6 +4,7 @@ This store owns only evolution claims/contracts. It does not rewrite legacy Core
 records. Sources are checked against the current Core store on every read and
 promotion. Source availability and structural validation are NOT entailment.
 """
+import contextlib
 import copy
 from datetime import date, datetime, timezone
 import hashlib
@@ -407,7 +408,8 @@ class Evolution:
         # participate in one Git ref transaction. A concurrent correction or
         # withdrawal cannot slip between validation and promotion.
         with self._lock:
-            self._core_pin = {"read": self.core_store.read(), "history": {}, "inputs": {}}
+            session = read_session.Session()
+            self._core_pin = {"read": self.core_store.read(), "history": {}, "inputs": {}, "session": session}
             if getattr(self.store, "is_postgres", False):
                 self.store.source_guards = {"core": self._core_pin["read"][0]}
             else:
@@ -417,11 +419,24 @@ class Evolution:
             try:
                 def versioned(state, revision):
                     state['evolution_format']=max(3,state.get('evolution_format',1))
-                    return apply(state,revision)
+                    try:
+                        return apply(state,revision)
+                    finally:
+                        session.close()  # The evidence snapshot never outlives validation into the commit.
                 return self.store.transact(key, payload, expected_revision, versioned)
             finally:
                 self.store.source_guards = None
                 self._core_pin = None
+
+    def _pinned_reads(self):
+        """Share one read-only snapshot across the current write's checks of its pinned Core evidence.
+
+        Without it each cited input reloaded every source's withdrawal and path bindings on new
+        connections, so one claim save in a large domain took most of a minute and lost to any
+        other save meanwhile. The Core revision guard at commit refuses the write if Core,
+        including a withdrawal, changed after the pin. Outside a write this does nothing."""
+        pin = self._core_pin
+        return read_session.activate(pin["session"]) if pin is not None else contextlib.nullcontext()
 
     def _input_check(self, state, record, revision):
         """Whether an input is unchanged since revision: its body, 'changed', or None when unreadable.
@@ -441,13 +456,18 @@ class Evolution:
             return check()
         key = (record['path'], revision, record.get('content_sha256'))
         if key not in pin["inputs"]:
-            pin["inputs"][key] = check()
+            with self._pinned_reads():
+                pin["inputs"][key] = check()
         return pin["inputs"][key]
 
     def _core_read(self):
         """The Core snapshot pinned for the current write (and guarded at commit), else a fresh read."""
         pin = self._core_pin
         return pin["read"] if pin is not None else self.core_store.read()
+
+    def _core_ancestor(self, older, newer):
+        with self._pinned_reads():
+            return self.core_store._ancestor(older, newer)
 
     def _core_history(self, revision):
         """Core state at an immutable revision, cached for the current write."""
@@ -457,7 +477,8 @@ class Evolution:
         if pin is None:
             return load()
         if revision not in pin["history"]:
-            pin["history"][revision] = load()
+            with self._pinned_reads():
+                pin["history"][revision] = load()
         return pin["history"][revision]
 
     @staticmethod
@@ -500,7 +521,7 @@ class Evolution:
                 record = state['events'][source_id]
                 if record.get('superseded_by'):
                     item['availability'] = 'changed'
-                elif self.core_store._ancestor(source['revision'], revision):
+                elif self._core_ancestor(source['revision'], revision):
                     try:
                         pinned_state = self._core_history(source['revision'])
                         pinned = pinned_state['events'][source_id]

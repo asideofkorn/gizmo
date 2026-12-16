@@ -7,7 +7,8 @@ was when its first query ran: a publication committed meanwhile neither blocks
 nor fails the read, and the next request sees it. A git store has no such
 snapshot, so all its participating refs (including HEAD) must remain unchanged
 across the request; otherwise fail closed and let the caller retry. Mutations
-never enter this scope. A cache is not an authority or a replacement for
+never enter this scope; one may only activate() a session around its checks of
+pinned source evidence, and then fences the pinned revision at commit. A cache is not an authority or a replacement for
 validation.
 """
 from contextlib import contextmanager
@@ -76,6 +77,21 @@ def scope(enabled=True):
     finally:
         CURRENT.reset(token)
         session.close()
+
+
+@contextmanager
+def activate(session):
+    """Run reads of already pinned, immutable state inside session; the caller closes it.
+
+    For a mutation's validation reads only. The mutation itself stays outside: it
+    must fence the pinned revision when it commits, since a session opened here
+    does not see, or fail on, a later publication.
+    """
+    token = CURRENT.set(session)
+    try:
+        yield
+    finally:
+        CURRENT.reset(token)
 
 
 def _sizing(value):
