@@ -23,6 +23,7 @@ gizmo-core-guidance = "gizmo_core:guidance"
 gizmo-core-seed = "gizmo_core:seed"
 gizmo-core-work = "gizmo_core:work"
 gizmo-context = "gizmo_core:context"
+gizmo-core-watch = "gizmo_core:watch"
 
 [tool.setuptools.packages.find]
 where = ["src"]

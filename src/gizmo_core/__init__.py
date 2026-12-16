@@ -48,6 +48,11 @@ def guidance():
     load("client_guidance").main()
 
 
+def watch():
+    """gizmo-core-watch: alert on unexpected remote access from serve-http's audit log."""
+    load("remote_watch").main()
+
+
 def postgres():
     """gizmo-core-postgres: explicit local initialization, health and backup/restore."""
     load("postgres_admin").main()

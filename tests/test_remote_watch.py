@@ -1,0 +1,475 @@
+"""serve-http audit lines and gizmo-core-watch alerts, on a fictional workspace with fictional tokens."""
+
+import asyncio
+import contextlib
+from datetime import datetime, timedelta, timezone
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+import httpx
+import jwt
+
+import gizmo_core
+import test_remote_gateway as fixtures
+from test_tool_annotations import capture_args, core_fixture
+
+
+remote = gizmo_core.load("remote_gateway")
+watch = gizmo_core.load("remote_watch")
+
+PHRASE = "Fictional harbor survey notes"
+OUTSIDE = "198.51.100.20"  # documentation addresses only
+INSIDE = "192.0.2.30"
+
+
+class AuditCase(unittest.IsolatedAsyncioTestCase):
+    """A served app in signature mode that also writes an audit file and trusts X-Forwarded-For."""
+
+    def setUp(self):
+        self.root, _ = core_fixture(self)
+        self.keys = fixtures.FakeKeyServer()
+        self.audit_path = self.root.parent / "audit" / "audit.jsonl"
+        self.audit_path.parent.mkdir()
+        self.audit_now = datetime(2026, 3, 2, 9, 0, tzinfo=timezone.utc)
+        self.build()
+
+    def build(self, **changes):
+        options = dict(verifier=self.keys.verifier(), servers=remote.build_servers(self.root),
+                       audit=remote.AuditFile(self.audit_path, clock=lambda: self.audit_now),
+                       proxy_header="X-Forwarded-For")
+        options.update(changes)
+        self.app = remote.build_app(self.root, resource_url=fixtures.RESOURCE, issuer=fixtures.ISSUER, **options)
+
+    @contextlib.asynccontextmanager
+    async def serving(self, client=("127.0.0.1", 50000)):
+        async with self.app.router.lifespan_context(self.app), httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=self.app, client=client), base_url="http://127.0.0.1:8231") as http:
+            self.http = http
+            yield
+
+    async def rpc(self, method="tools/list", params=None, token=None, headers=None):
+        sent = {"accept": "application/json, text/event-stream", "content-type": "application/json", **(headers or {})}
+        if token is not None:
+            sent["authorization"] = f"Bearer {token}"
+        message = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}}
+        return await self.http.post("/mcp", headers=sent, content=json.dumps(message).encode())
+
+    def lines(self, event=None):
+        found = [json.loads(line) for line in self.audit_path.read_text().splitlines()]
+        return [line for line in found if event is None or line["event"] == event]
+
+
+class AuditLineTests(AuditCase):
+    async def test_rejections_name_their_reason(self):
+        now = int(fixtures.time.time())
+        tokens = {
+            "missing_token": None,
+            "malformed": "fixture-opaque-token",
+            "bad_algorithm": fixtures.hmac_with_public_key(fixtures.okta_claims()),
+            "unknown_key": fixtures.signed(fixtures.okta_claims(), key=fixtures.OTHER_KEY, kid="fixture-unknown"),
+            "bad_signature": fixtures.signed(fixtures.okta_claims(), key=fixtures.OTHER_KEY),
+            "expired": fixtures.signed(fixtures.okta_claims(exp=now - 120)),
+            "not_yet_valid": fixtures.signed(fixtures.okta_claims(nbf=now + 600)),
+            "wrong_issuer": fixtures.signed(fixtures.okta_claims(iss="https://other-auth.example")),
+            "wrong_audience": fixtures.signed(fixtures.okta_claims(aud="https://other.example/mcp")),
+            "wrong_subject": fixtures.signed(fixtures.okta_claims(sub="fixture-someone-else")),
+            "wrong_client": fixtures.signed(fixtures.okta_claims(cid="fixture-unknown-client")),
+            "missing_scope": fixtures.signed(fixtures.okta_claims(scp=["profile"])),
+        }
+        async with self.serving():
+            for reason, token in tokens.items():
+                response = await self.rpc(token=token)
+                self.assertIn(response.status_code, (401, 403), reason)
+            self.assertEqual((await self.rpc(token=fixtures.signed(fixtures.okta_claims()))).status_code, 200)
+        requests = self.lines("remote_request")
+        self.assertEqual([line.get("reason") for line in requests], [*tokens, None])
+        self.assertLessEqual(set(tokens), set(remote.REJECTION_REASONS))
+
+    async def test_introspection_rejections_name_their_reason(self):
+        auth = fixtures.FakeAuthorizationServer()
+        self.build(verifier=auth.verifier())
+        async with self.serving():
+            for token in ("fixture-inactive-token", "fixture-subject-token", "fixture-client-token",
+                          "fixture-expired-token", "fixture-audience-token", "fixture-issuer-token"):
+                await self.rpc(token=token)
+        self.assertEqual([line["reason"] for line in self.lines("remote_request")],
+                         ["inactive", "wrong_subject", "wrong_client", "expired", "wrong_audience", "wrong_issuer"])
+
+    async def test_caller_address_only_from_the_named_header_on_a_local_connection(self):
+        token = fixtures.signed(fixtures.okta_claims())
+        async with self.serving():
+            await self.rpc(token=token, headers={"x-forwarded-for": f"{INSIDE}, {OUTSIDE}"})
+            await self.rpc(token=token, headers={"x-real-ip": OUTSIDE})
+            await self.rpc(token=token, headers={"x-forwarded-for": "fixture-not-an-address"})
+        self.build()
+        async with self.serving(client=("192.0.2.99", 50000)):
+            await self.rpc(token=token, headers={"x-forwarded-for": OUTSIDE})
+        self.build(proxy_header=None)
+        async with self.serving():
+            await self.rpc(token=token, headers={"x-forwarded-for": OUTSIDE})
+        self.assertEqual([line.get("remote_addr") for line in self.lines("remote_request")],
+                         [OUTSIDE, None, None, None, None])
+        for name in ("Authorization", "cookie", "X Forwarded"):
+            self.assertRaises(ValueError, remote.check_proxy_header, name)
+
+    async def test_other_paths_are_counted_and_capped_without_the_path(self):
+        self.build(other_log=remote.RateLimiter(limit=2))
+        async with self.serving():
+            for n in range(5):
+                await self.http.get(f"/fixture-probe-{n}", headers={"x-forwarded-for": OUTSIDE})
+            await self.http.request("PROPFIND", "/fixture-probe-x")
+            self.assertEqual((await self.http.get("/.well-known/oauth-protected-resource/mcp")).status_code, 200)
+            self.assertEqual((await self.rpc()).status_code, 401)
+        other = self.lines("remote_other_path")
+        self.assertEqual(len(other), 2)
+        self.assertEqual(other[0], {**other[0], "http_method": "GET", "remote_addr": OUTSIDE})
+        self.assertNotIn("fixture-probe", self.audit_path.read_text())
+        folder = self.root / ".git" / "gizmo-core"
+        self.assertNotIn("fixture-probe", "".join(p.read_text() for p in folder.iterdir() if p.is_file()))
+        moment = [0.0]
+        self.build(other_log=remote.RateLimiter(limit=1, clock=lambda: moment[0]))
+        async with self.serving():
+            for _ in range(3):
+                await self.http.get("/fixture-probe")
+            moment[0] += remote.RATE_WINDOW + 1
+            await self.http.get("/fixture-probe")
+        last = self.lines("remote_other_path")[-1]
+        self.assertEqual(last["other_left_out"], 2)  # the count rides on the next line written
+
+    async def test_audit_file_has_start_heartbeat_and_stop_and_is_group_readable(self):
+        self.build(heartbeat_seconds=0.01)
+        async with self.serving():
+            await asyncio.sleep(0.05)
+        events = [line["event"] for line in self.lines()]
+        self.assertEqual(events[0], "start")
+        self.assertIn("heartbeat", events)
+        self.assertEqual(events[-1], "stop")
+        self.assertEqual(os.stat(self.audit_path).st_mode & 0o777 & ~0o640, 0)
+
+
+class FakeRunner:
+    """Stands in for subprocess.run: records each command and answers from per-command scripts."""
+
+    def __init__(self):
+        self.calls = []
+        self.results = {}  # program name -> list of (returncode, stdout), the last one repeating
+
+    def __call__(self, command, input=None, env=None, **_):
+        self.calls.append({"command": command, "input": input, "env": env})
+        script = self.results.get(command[0], [(0, b"")])
+        code, out = script.pop(0) if len(script) > 1 else script[0]
+        return subprocess.CompletedProcess(command, code, stdout=out, stderr=b"")
+
+    def sent(self, program="fixture-notify"):
+        return [json.loads(call["input"]) for call in self.calls if call["command"][0] == program]
+
+
+class WatchCase(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.base = Path(folder.name)
+        self.audit = self.base / "audit.jsonl"
+        self.audit.write_text("")
+        self.now = [datetime(2026, 3, 2, 9, 0, tzinfo=timezone.utc)]
+        self.runner = FakeRunner()
+
+    def watcher(self, **settings):
+        # These tests write no heartbeats, so the silence check waits a day unless a test sets it.
+        config = {"audit_log": str(self.audit), "state_dir": str(self.base / "watch"),
+                  "alert_command": ["fixture-notify"], "silence_minutes": 24 * 60, **settings}
+        path = self.base / "watch.json"
+        path.write_text(json.dumps(config))
+        self.config = watch.load_config(path)
+        self.watch = watch.Watcher(self.config, clock=lambda: self.now[0], runner=self.runner)
+        self.watch.step()
+        return self.watch
+
+    def write(self, *lines):
+        with open(self.audit, "a") as handle:
+            for line in lines:
+                handle.write(json.dumps({"v": 1, "ts": self.now[0].strftime("%Y-%m-%dT%H:%M:%SZ"), **line}) + "\n")
+
+    def advance(self, **delta):
+        self.now[0] += timedelta(**delta)
+
+    def kinds(self):
+        return [message["kind"] for message in self.runner.sent()]
+
+
+def accepted(tool="get_context", **extra):
+    return {"event": "remote_request", "client_id": "fixture-connector", "subject_hash": "0" * 16,
+            "method": "tools/call", "tool": tool, "outcome": "ok", "status": 200, **extra}
+
+
+def rejected(reason, **extra):
+    return {"event": "remote_request", "client_id": None, "subject_hash": None, "method": "tools/list",
+            "tool": None, "outcome": "unauthorized", "status": 401, "reason": reason, **extra}
+
+
+class WatcherAlertTests(WatchCase):
+    def normal_day(self):
+        self.write({"event": "start", "mode": "serve-http"})
+        for minute in range(60):
+            self.write({"event": "heartbeat"}, accepted("get_context", remote_addr=INSIDE),
+                       accepted("capture_input", remote_addr=INSIDE))
+            if minute % 15 == 0:  # the connector's token expires and it refreshes
+                self.write(rejected("expired", remote_addr=INSIDE), accepted("discover", remote_addr=INSIDE))
+            if minute == 30:
+                self.write({"event": "remote_other_path", "http_method": "GET"})
+            self.watch.step()
+            self.advance(minutes=1)
+
+    def test_normal_use_with_token_refreshes_raises_no_alert(self):
+        self.runner.results["fixture-tunnel"] = [(0, b"fixture tunnel routes\n")]
+        self.watcher(expected_networks=["192.0.2.0/24"], tunnel_command=["fixture-tunnel"], tunnel_minutes=5,
+                     silence_minutes=3,
+                     reads={"count": 120, "minutes": 10}, rejections={"count": 3, "minutes": 5})
+        self.normal_day()
+        self.assertEqual(self.kinds(), [])
+        self.assertGreater(len([c for c in self.runner.calls if c["command"] == ["fixture-tunnel"]]), 5)
+        self.assertFalse((self.base / "watch" / "alerts.jsonl").exists())
+
+    def test_each_alert_fires_once(self):
+        cases = {
+            "token_wrong_identity": lambda: self.write(rejected("wrong_subject")),
+            "unexpected_network": lambda: self.write(accepted(remote_addr=OUTSIDE), accepted(remote_addr=INSIDE)),
+            "read_burst": lambda: self.write(*[accepted("get_context")] * 6),
+            "withdrawal_burst": lambda: self.write(*[accepted("withdraw_record")] * 4),
+            "rejection_flood": lambda: self.write(*[rejected("bad_signature")] * 6, *[rejected("expired")] * 20),
+        }
+        for kind, trigger in cases.items():
+            with self.subTest(kind=kind):
+                self.setUp()
+                self.watcher(expected_networks=["192.0.2.0/24"], reads={"count": 5, "minutes": 10},
+                             withdrawals={"count": 3, "minutes": 60}, rejections={"count": 5, "minutes": 5})
+                self.write({"event": "start"})
+                trigger()
+                self.watch.step()
+                self.advance(seconds=30)
+                self.watch.step()
+                self.assertEqual(self.kinds(), [kind])
+
+    def test_wrong_client_is_an_identity_alert_too(self):
+        self.watcher()
+        self.write(rejected("wrong_client", remote_addr=OUTSIDE))
+        self.watch.step()
+        [message] = self.runner.sent()
+        self.assertEqual((message["kind"], message["details"]), ("token_wrong_identity",
+                                                                 {"reason": "client", "remote_addr": OUTSIDE}))
+
+    def test_audit_log_stopping_alerts_once_and_not_after_a_clean_stop(self):
+        self.watcher(silence_minutes=3)
+        self.write({"event": "start"})
+        self.watch.step()
+        for _ in range(10):
+            self.advance(minutes=1)
+            self.watch.step()
+        self.assertEqual(self.kinds(), ["audit_log_stopped"])
+        self.write({"event": "heartbeat"}, {"event": "stop"})
+        self.watch.step()
+        self.advance(minutes=30)
+        self.watch.step()
+        self.assertEqual(self.kinds(), ["audit_log_stopped"])
+
+    def test_shrinking_or_rewriting_the_audit_log_alerts(self):
+        self.watcher()
+        self.write({"event": "start"}, accepted(), accepted())
+        self.watch.step()
+        copy = (self.base / "watch" / "audit-copy.jsonl").read_text()
+        text = self.audit.read_text()
+        self.audit.write_text(text.splitlines(keepends=True)[0])  # same file, cut short
+        self.watch.step()
+        self.assertEqual(self.kinds(), ["audit_log_shrank"])
+        self.write(accepted())
+        self.watch.step()
+        current = self.audit.read_text()
+        self.audit.write_text(current.replace("get_context", "discover_xx"))  # same length, altered in place
+        self.watch.step()
+        replacement = self.base / "replacement.jsonl"
+        replacement.write_text(current)
+        os.replace(replacement, self.audit)  # a new file in its place
+        self.watch.step()
+        self.assertEqual(self.kinds(), ["audit_log_shrank", "audit_log_rewritten"])  # the second is grouped
+        self.advance(minutes=20)
+        self.watch.step()
+        self.assertEqual(self.runner.sent()[-1]["grouped"], 1)
+        self.assertTrue((self.base / "watch" / "audit-copy.jsonl").read_text().startswith(copy))
+
+    def test_a_change_in_what_the_tunnel_publishes_alerts(self):
+        self.runner.results["fixture-tunnel"] = [(0, b"route A\n"), (0, b"route A\n"), (0, b"route B\n"), (1, b"")]
+        self.watcher(tunnel_command=["fixture-tunnel"], tunnel_minutes=5)
+        for _ in range(4):
+            self.advance(minutes=5)
+            self.watch.step()
+        self.assertEqual(self.kinds(), ["tunnel_changed", "tunnel_check_failed"])
+        self.assertNotIn("route", json.dumps(self.runner.sent()))
+
+    def test_first_pass_treats_existing_lines_as_history(self):
+        self.write({"event": "start"}, *[rejected("wrong_subject")] * 3, *[accepted("withdraw_record")] * 10)
+        self.watcher(withdrawals={"count": 3, "minutes": 60})
+        self.assertEqual(self.kinds(), [])
+        self.assertTrue(self.watch.running)
+
+
+class DeliveryTests(WatchCase):
+    def test_repeated_alerts_are_grouped(self):
+        self.watcher(group_minutes=15)
+        for _ in range(3):
+            self.write(rejected("wrong_subject"))
+            self.watch.step()
+            self.advance(minutes=1)
+        self.assertEqual(self.kinds(), ["token_wrong_identity"])
+        self.advance(minutes=15)
+        self.watch.step()
+        grouped = self.runner.sent()[-1]
+        self.assertEqual((grouped["kind"], grouped["grouped"]), ("token_wrong_identity", 2))
+        self.assertEqual(len((self.base / "watch" / "alerts.jsonl").read_text().splitlines()), 3)
+
+    def test_failed_delivery_is_retried_and_recorded(self):
+        self.runner.results["fixture-notify"] = [(1, b""), (1, b""), (0, b"")]
+        self.watcher(retry_seconds=60, retry_attempts=3)
+        self.write(rejected("wrong_subject"))
+        self.watch.step()
+        for _ in range(3):
+            self.advance(seconds=61)
+            self.watch.step()
+        records = [json.loads(line) for line in (self.base / "watch" / "deliveries.jsonl").read_text().splitlines()]
+        self.assertEqual([(r["attempt"], r["delivered"]) for r in records], [(1, False), (2, False), (3, True)])
+        self.runner.results["fixture-notify"] = [(1, b"")]
+        self.write(rejected("bad_signature"), *[rejected("wrong_client")])
+        self.advance(minutes=20)
+        self.watch.step()
+        for _ in range(4):
+            self.advance(seconds=61)
+            self.watch.step()
+        records = [json.loads(line) for line in (self.base / "watch" / "deliveries.jsonl").read_text().splitlines()]
+        self.assertTrue(records[-1].get("gave_up"))
+        self.assertEqual(len(records), 6)
+
+    def test_close_command_runs_once_on_a_serious_alert_and_is_off_by_default(self):
+        self.watcher()
+        self.write(rejected("wrong_subject"))
+        self.watch.step()
+        self.assertEqual([c for c in self.runner.calls if c["command"][0] == "fixture-close"], [])
+        self.setUp()
+        self.watcher(close_command=["fixture-close", "--endpoint", "fixture"])
+        self.write(*[rejected("bad_signature")] * 3, rejected("wrong_subject"), rejected("wrong_client"))
+        self.watch.step()
+        self.assertEqual(len([c for c in self.runner.calls if c["command"][0] == "fixture-close"]), 1)
+        self.assertEqual(self.kinds(), ["token_wrong_identity", "endpoint_closed"])
+
+    def test_daily_summary_counts_without_content(self):
+        self.watcher()
+        self.write({"event": "start"}, accepted("get_context"), accepted("get_context"), accepted("capture_input"),
+                   accepted("discover", client_id="fixture-phone-connector"), rejected("expired"),
+                   rejected("bad_signature", unverified_left_out=4), rejected("missing_scope"),
+                   {"event": "remote_other_path", "http_method": "GET", "other_left_out": 2}, {"event": "stop"})
+        self.watch.step()
+        self.advance(days=1)
+        self.watch.step()
+        [summary] = self.runner.sent()
+        self.assertEqual(summary["kind"], "daily_summary")
+        self.assertEqual(summary["details"], {
+            "day": "2026-03-02", "accepted": 4, "rejected": 7, "other_paths": 3,
+            "accepted_by_client_and_tool": {"fixture-connector": {"capture_input": 1, "get_context": 2},
+                                            "fixture-phone-connector": {"discover": 1}},
+            "rejected_by_reason": {"bad_signature": 1, "expired": 1, "missing_scope": 1, "not_logged": 4}})
+        self.advance(hours=1)
+        self.watch.step()
+        self.assertEqual(self.kinds(), ["daily_summary"])
+
+    def test_test_alert_command_delivers_a_sample(self):
+        received = self.base / "received.json"
+        notify = [sys.executable, "-c", "import os, sys; open(sys.argv[1], 'w').write(os.environ['GIZMO_ALERT_KIND'] "
+                  "+ '\\n' + sys.stdin.read())", str(received)]
+        config = self.base / "watch.json"
+        config.write_text(json.dumps({"audit_log": str(self.audit), "state_dir": str(self.base / "watch"),
+                                      "alert_command": notify}))
+        command = [sys.executable, "-c", "from gizmo_core import watch; watch()", "--config", str(config), "test-alert"]
+        result = subprocess.run(command, capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), {"delivered": True})
+        kind, payload = received.read_text().split("\n", 1)
+        self.assertEqual((kind, json.loads(payload)["kind"]), ("test", "test"))
+        config.write_text(json.dumps({"audit_log": str(self.audit), "state_dir": str(self.base / "watch"),
+                                      "alert_command": [sys.executable, "-c", "raise SystemExit(3)"]}))
+        failed = subprocess.run(command, capture_output=True, text=True, timeout=60)
+        self.assertEqual(failed.returncode, 1)
+        records = (self.base / "watch" / "deliveries.jsonl").read_text().splitlines()
+        self.assertEqual(json.loads(records[-1])["exit"], 3)
+
+    def test_watcher_refuses_to_run_as_the_servers_user(self):
+        config = self.base / "watch.json"
+        config.write_text(json.dumps({"audit_log": str(self.audit), "state_dir": str(self.base / "watch"),
+                                      "alert_command": ["fixture-notify"]}))
+        loaded = watch.load_config(config)
+        with self.assertRaises(PermissionError):
+            watch.check_separation(loaded)
+        result = subprocess.run([sys.executable, "-c", "from gizmo_core import watch; watch()", "--config", str(config),
+                                 "run", "--once"], capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("different OS user", result.stderr)
+        for bad in ({"alert_command": "fixture-notify --shell"}, {"alert_command": None},
+                    {"expected_networks": ["fixture-network"]}):
+            config.write_text(json.dumps({"audit_log": str(self.audit), "state_dir": str(self.base / "watch"),
+                                          "alert_command": ["fixture-notify"], **bad}))
+            with self.subTest(bad=bad):
+                self.assertRaises(ValueError, watch.load_config, config)
+
+
+class EndToEndTests(AuditCase):
+    """The server's audit file read by the watcher: alerts fire, and no token or content reaches anything."""
+
+    async def test_server_lines_drive_alerts_and_hold_no_token_argument_or_content(self):
+        good = fixtures.signed(fixtures.okta_claims())
+        intruder = fixtures.signed(fixtures.okta_claims(sub="fixture-someone-else"))
+        expired = fixtures.signed(fixtures.okta_claims(exp=int(fixtures.time.time()) - 120))
+        runner = FakeRunner()
+        now = [datetime(2026, 3, 2, 9, 0, tzinfo=timezone.utc)]
+        state = self.root.parent / "watch"
+        config = self.root.parent / "watch.json"
+        config.write_text(json.dumps({"audit_log": str(self.audit_path), "state_dir": str(state),
+                                      "alert_command": ["fixture-notify"], "expected_networks": ["192.0.2.0/24"]}))
+        self.audit_path.write_text("")
+        watcher = watch.Watcher(watch.load_config(config), clock=lambda: now[0], runner=runner)
+        watcher.step()
+        inside, outside = {"x-forwarded-for": INSIDE}, {"x-forwarded-for": OUTSIDE}
+        async with self.serving():
+            discovered = await self.rpc("tools/call", {"name": "discover", "arguments": {}}, good, inside)
+            revision = discovered.json()["result"]["structuredContent"]["revision"]
+            arguments = {**capture_args(revision, "fixture-remote-op-watch"), "content": PHRASE}
+            await self.rpc("tools/call", {"name": "capture_input", "arguments": arguments}, good, inside)
+            await self.rpc("tools/call", {"name": "get_context", "arguments": {"query": PHRASE}}, good, inside)
+            await self.rpc(token=expired, headers=inside)
+            watcher.step()
+            self.assertEqual(runner.sent(), [])
+            await self.rpc(token=intruder, headers=outside)
+            await self.rpc("tools/call", {"name": "get_context", "arguments": {"query": PHRASE}}, good, outside)
+            await self.http.get("/fixture-probe", headers=outside)
+            watcher.step()
+        now[0] += timedelta(days=1)
+        watcher.step()
+        self.assertEqual([m["kind"] for m in runner.sent()],
+                         ["token_wrong_identity", "unexpected_network", "daily_summary"])
+        summary = runner.sent()[-1]["details"]
+        self.assertEqual(summary["rejected_by_reason"], {"expired": 1, "wrong_subject": 1})
+        self.assertEqual(summary["other_paths"], 1)
+        self.assertEqual(summary["accepted_by_client_and_tool"],
+                         {fixtures.CLIENT: {"capture_input": 1, "discover": 1, "get_context": 2}})
+        everything = "".join([self.audit_path.read_text(), *(p.read_text() for p in state.iterdir() if p.is_file()),
+                              *(call["input"].decode() for call in runner.calls if call["input"]),
+                              *(json.dumps(call["env"] and {k: v for k, v in call["env"].items()
+                                                            if k.startswith("GIZMO_ALERT")}) for call in runner.calls)])
+        for secret in (good, intruder, expired, good.split(".")[1], PHRASE, "harbor", fixtures.OWNER,
+                       "fixture-someone-else", "Bearer", "arguments", "fixture-probe", "fixture-remote-op-watch"):
+            self.assertNotIn(secret, everything)
+
+
+if __name__ == "__main__":
+    unittest.main()

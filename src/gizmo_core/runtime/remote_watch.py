@@ -1,0 +1,493 @@
+"""Watch serve-http's audit file and alert on unexpected remote access (gizmo-core-watch).
+
+Run it as a different OS user from the server, in a group that can read the --audit-log file. It only
+reads that file: it copies each complete line into its own state folder, which the server's user can't
+change, and alerts through an operator-supplied command. It never opens the workspace or talks to the
+server. Alerts and summaries say what happened (a kind, counts, a client ID, an address), never what a
+token, an argument or a record contains: the audit lines don't hold any.
+
+Immediate alerts: a genuine token for the wrong subject or client; an accepted token from outside the
+expected networks; a burst of reads or withdrawals; a flood of rejected requests; the audit file going
+silent, shrinking or being rewritten while the server runs; a change in what the tunnel publishes. An
+expired token alone never alerts. A daily summary follows each UTC day. Repeated alerts of one kind
+are grouped, failed deliveries are retried, and every attempt is recorded. An optional close command
+runs on the most serious alerts.
+"""
+import argparse
+from collections import Counter, defaultdict, deque
+from datetime import datetime, timedelta, timezone
+import hashlib
+import ipaddress
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+import time
+
+import calllog
+
+
+WITHDRAW_TOOLS = {"withdraw_input", "withdraw_record"}
+IDENTITY_REASONS = {"wrong_subject", "wrong_client"}  # only reached past the signature, issuer, audience and expiry
+LIVE_EVENTS = {"start", "heartbeat", "remote_request", "remote_other_path"}
+DEFAULTS = {
+    "poll_seconds": 2,
+    "reads": {"count": 300, "minutes": 10},
+    "withdrawals": {"count": 5, "minutes": 60},
+    "rejections": {"count": 30, "minutes": 5},
+    "silence_minutes": 3,  # the server writes a heartbeat a minute
+    "tunnel_minutes": 5,
+    "group_minutes": 15,
+    "retry_attempts": 5,
+    "retry_seconds": 60,
+    "command_timeout_seconds": 30,
+    "close_on": ["token_wrong_identity", "unexpected_network", "withdrawal_burst", "tunnel_changed"],
+}
+SEVERITY = {
+    "token_wrong_identity": "critical", "unexpected_network": "critical", "withdrawal_burst": "critical",
+    "audit_log_shrank": "critical", "audit_log_rewritten": "critical", "tunnel_changed": "critical",
+    "read_burst": "warning", "rejection_flood": "warning", "audit_log_stopped": "warning",
+    "tunnel_check_failed": "warning", "endpoint_closed": "critical", "endpoint_close_failed": "critical",
+    "daily_summary": "info", "test": "info",
+}
+TEXT = {
+    "token_wrong_identity": "A correctly signed, unexpired token for the wrong {reason} reached Gizmo and was refused.",
+    "unexpected_network": "An accepted token was used from {remote_addr}, outside the expected networks.",
+    "read_burst": "{count} reads within {minutes} minutes, above the limit.",
+    "withdrawal_burst": "{count} withdrawals within {minutes} minutes, above the limit.",
+    "rejection_flood": "{count} rejected requests within {minutes} minutes, above the limit.",
+    "audit_log_stopped": "The audit log has had no lines for {minutes} minutes while the server runs.",
+    "audit_log_shrank": "The audit log shrank while the server runs.",
+    "audit_log_rewritten": "The audit log was replaced or rewritten while the server runs.",
+    "tunnel_changed": "What the tunnel publishes has changed.",
+    "tunnel_check_failed": "The tunnel check command failed.",
+    "endpoint_closed": "The close command ran after a {trigger} alert.",
+    "endpoint_close_failed": "The close command failed after a {trigger} alert.",
+    "daily_summary": "Gizmo remote access on {day}: {accepted} accepted calls, {rejected} rejected requests, "
+                     "{other_paths} requests to other paths.",
+    "test": "Test alert from gizmo-core-watch: delivery works.",
+}
+HEAD_BYTES = 4096
+
+
+def _now():
+    return datetime.now(timezone.utc)
+
+
+def _stamp(moment):
+    return moment.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def load_config(path):
+    """The operator's JSON configuration merged over DEFAULTS, validated."""
+    try:
+        data = json.loads(Path(path).expanduser().read_text())
+    except (OSError, ValueError):
+        raise ValueError("The watcher configuration must be a readable JSON file.") from None
+    if not isinstance(data, dict):
+        raise ValueError("The watcher configuration must be a JSON object.")
+    config = {**DEFAULTS, **data}
+    for name in ("reads", "withdrawals", "rejections"):
+        config[name] = {**DEFAULTS[name], **(data.get(name) or {})}
+    for name in ("audit_log", "state_dir"):
+        if not isinstance(config.get(name), str) or not config[name]:
+            raise ValueError(f"Name {name} in the watcher configuration.")
+    for name in ("alert_command", "close_command", "tunnel_command"):
+        value = config.get(name)
+        if value is not None and not (isinstance(value, list) and value and all(isinstance(v, str) for v in value)):
+            raise ValueError(f"{name} must be a list of program and arguments, run without a shell.")
+    if not config.get("alert_command"):
+        raise ValueError("Name an alert_command: the program that delivers alerts to you.")
+    try:
+        config["networks"] = [ipaddress.ip_network(n, strict=False) for n in config.get("expected_networks") or []]
+    except (TypeError, ValueError):
+        raise ValueError("expected_networks must be a list of networks such as 192.0.2.0/24.") from None
+    return config
+
+
+def check_separation(config, uid=None):
+    """Refuse to run as the server's user, or with a state folder others could change."""
+    uid = os.geteuid() if uid is None else uid
+    audit = Path(config["audit_log"]).expanduser()
+    try:
+        owner = os.stat(audit).st_uid
+    except OSError:
+        raise ValueError("The audit log can't be read; start serve-http with --audit-log first.") from None
+    if owner == uid:
+        raise PermissionError("Run the watcher as a different OS user from the server: this user owns the "
+                              "audit log, so it could change the evidence.")
+    state = Path(config["state_dir"]).expanduser()
+    state.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = os.stat(state)
+    if info.st_uid != uid or info.st_mode & 0o022:
+        raise PermissionError("The watcher's state_dir must belong to the watcher's user and not be writable "
+                              "by group or others (chmod 700).")
+
+
+def _append(path, line):
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+    try:
+        os.write(fd, (json.dumps(line, ensure_ascii=True, sort_keys=True) + "\n").encode("ascii"))
+    finally:
+        os.close(fd)
+
+
+def _run(runner, command, timeout, payload=None, env=None):
+    """(ok, stdout bytes, what to record). The record holds an exit code or error type, never output."""
+    try:
+        done = runner(command, input=payload, capture_output=True, timeout=timeout, check=False,
+                      env={**os.environ, **(env or {})})
+    except subprocess.TimeoutExpired:
+        return False, b"", {"error": "timeout"}
+    except OSError as exc:
+        return False, b"", {"error": type(exc).__name__}
+    return done.returncode == 0, done.stdout or b"", {"exit": done.returncode}
+
+
+class Notifier:
+    """Delivers alerts through the operator's command, groups repeats and retries failures.
+
+    The command gets the alert as JSON on stdin, and GIZMO_ALERT_KIND, GIZMO_ALERT_SEVERITY and
+    GIZMO_ALERT_TEXT in its environment. The first alert of a kind goes out at once; more of that kind
+    within group_minutes are counted and sent as one grouped alert when the window ends."""
+
+    def __init__(self, config, folder, clock=_now, runner=subprocess.run):
+        self.command = config["alert_command"]
+        self.group = timedelta(minutes=config["group_minutes"])
+        self.attempts, self.retry = config["retry_attempts"], timedelta(seconds=config["retry_seconds"])
+        self.timeout = config["command_timeout_seconds"]
+        self.log = Path(folder) / "deliveries.jsonl"
+        self.clock, self.runner = clock, runner
+        self.windows = {}  # kind -> (window start, alerts held back)
+        self.queue = []  # [message, attempts made, next attempt]
+
+    def send(self, message, group=True):
+        now = self.clock()
+        kind = message["kind"]
+        if group:
+            window = self.windows.get(kind)
+            if window is not None and now - window[0] < self.group:
+                self.windows[kind] = (window[0], window[1] + 1)
+                return
+            self.windows[kind] = (now, 0)
+        self._attempt([message, 0, now])
+
+    def tick(self):
+        now = self.clock()
+        for kind, (start, held) in list(self.windows.items()):
+            if now - start >= self.group:
+                if held:
+                    self.windows[kind] = (now, 0)
+                    self._attempt([{"kind": kind, "severity": SEVERITY.get(kind, "warning"), "ts": _stamp(now),
+                                    "text": f"{held} more {kind} alerts in the last "
+                                            f"{int(self.group.total_seconds() // 60)} minutes.",
+                                    "grouped": held}, 0, now])
+                else:
+                    del self.windows[kind]
+        due, self.queue = [item for item in self.queue if item[2] <= now], [item for item in self.queue if item[2] > now]
+        for item in due:
+            self._attempt(item)
+
+    def deliver_once(self, message):
+        """One attempt, recorded and never retried: for the test alert."""
+        return self._attempt([message, self.attempts - 1, self.clock()], retry=False)
+
+    def _attempt(self, item, retry=True):
+        message, made = item[0], item[1] + 1
+        ok, _, result = _run(self.runner, self.command, self.timeout, json.dumps(message).encode(),
+                             {"GIZMO_ALERT_KIND": message["kind"], "GIZMO_ALERT_SEVERITY": message["severity"],
+                              "GIZMO_ALERT_TEXT": message["text"]})
+        now = self.clock()
+        gave_up = not ok and made >= self.attempts
+        _append(self.log, {"ts": _stamp(now), "kind": message["kind"], "attempt": made if retry else 1,
+                           "delivered": ok, **({"gave_up": True} if gave_up and retry else {}), **result})
+        if not ok and not gave_up:
+            self.queue.append([message, made, now + self.retry])
+        return ok
+
+
+class Watcher:
+    """Reads new audit lines into its own copy and turns them into alerts and daily summaries."""
+
+    def __init__(self, config, clock=_now, runner=subprocess.run):
+        self.config, self.clock, self.runner = config, clock, runner
+        self.audit = Path(config["audit_log"]).expanduser()
+        self.folder = Path(config["state_dir"]).expanduser()
+        self.folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.copy, self.alerts = self.folder / "audit-copy.jsonl", self.folder / "alerts.jsonl"
+        self.state_path = self.folder / "state.json"
+        self.notifier = Notifier(config, self.folder, clock, runner)
+        self.state = self._load()
+        self.windows = {name: deque() for name in ("reads", "withdrawals", "rejections")}
+        self.running = self.state.get("running", False)
+        self.last_line = clock()
+        self.silent = False
+        self.next_tunnel = clock()
+        self.closed = False
+
+    # State --------------------------------------------------------------------------------------
+
+    def _load(self):
+        try:
+            data = json.loads(self.state_path.read_text())
+            return data if isinstance(data, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def _save(self):
+        self.state["running"] = self.running
+        temp = self.state_path.with_name("state.json.tmp")
+        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as handle:
+            json.dump(self.state, handle, sort_keys=True)
+        os.replace(temp, self.state_path)
+
+    # Alerts -------------------------------------------------------------------------------------
+
+    def alert(self, kind, **details):
+        now = self.clock()
+        message = {"kind": kind, "severity": SEVERITY[kind], "ts": _stamp(now),
+                   "text": TEXT[kind].format(**details), "details": details}
+        _append(self.alerts, message)
+        self.notifier.send(message, group=kind not in ("daily_summary", "test"))
+        close = self.config.get("close_command")
+        if close and kind in self.config["close_on"] and not self.closed:
+            self.closed = True  # once per run: the operator reopens the endpoint
+            ok, _, result = _run(self.runner, close, self.config["command_timeout_seconds"])
+            _append(self.folder / "closes.jsonl", {"ts": _stamp(now), "trigger": kind, **result})
+            self.alert("endpoint_closed" if ok else "endpoint_close_failed", trigger=kind)
+        return message
+
+    def _burst(self, name, kind, now, amount=1):
+        limit = self.config[name]
+        window = self.windows[name]
+        window.extend([now] * amount)
+        while window and window[0] <= now - timedelta(minutes=limit["minutes"]):
+            window.popleft()
+        if len(window) > limit["count"]:
+            self.alert(kind, count=len(window), minutes=limit["minutes"])
+            window.clear()  # a new alert needs a new burst; repeats are grouped anyway
+
+    def observe(self, line):
+        """Check one audit line."""
+        if not isinstance(line, dict):
+            return
+        now = self.clock()
+        event = line.get("event")
+        if event == "stop":
+            self.running = False
+        elif event in LIVE_EVENTS:
+            self.running = True
+        left_out = line.get("unverified_left_out")
+        if isinstance(left_out, int) and left_out > 0:
+            self._burst("rejections", "rejection_flood", now, left_out)
+        if event != "remote_request":
+            return
+        accepted = line.get("client_id") is not None
+        outcome, reason = line.get("outcome"), line.get("reason")
+        if outcome in ("unauthorized", "forbidden") and reason in IDENTITY_REASONS:
+            self.alert("token_wrong_identity", reason="subject" if reason == "wrong_subject" else "client",
+                       **({"remote_addr": line["remote_addr"]} if isinstance(line.get("remote_addr"), str) else {}))
+        if (outcome in ("unauthorized", "forbidden") and reason != "expired") or (
+                outcome == "rate_limited" and not accepted):
+            self._burst("rejections", "rejection_flood", now)
+        if accepted and self.config["networks"] and isinstance(line.get("remote_addr"), str):
+            try:
+                address = ipaddress.ip_address(line["remote_addr"])
+            except ValueError:
+                address = None
+            if address is None or not any(address in network for network in self.config["networks"]):
+                self.alert("unexpected_network", remote_addr=line["remote_addr"], client_id=line["client_id"])
+        if accepted and line.get("method") == "tools/call" and outcome in ("ok", "tool_error"):
+            tool = line.get("tool")
+            if tool in WITHDRAW_TOOLS:
+                self._burst("withdrawals", "withdrawal_burst", now)
+            elif tool not in calllog.WRITE_TOOLS and tool != "unknown":
+                self._burst("reads", "read_burst", now)
+
+    # The audit file -----------------------------------------------------------------------------
+
+    def _read_range(self, handle, start, length):
+        handle.seek(start)
+        return handle.read(length)
+
+    def _rebaseline(self, size, handle):
+        self.state.update(offset=size, head=hashlib.sha256(self._read_range(handle, 0, min(size, HEAD_BYTES))).hexdigest(),
+                          tail=hashlib.sha256(self._read_range(handle, max(0, size - HEAD_BYTES),
+                                                               min(size, HEAD_BYTES))).hexdigest())
+
+    def _tampered(self, kind):
+        if self.running:
+            self.alert(kind)
+        _append(self.copy, {"watcher": kind, "ts": _stamp(self.clock())})
+
+    def poll(self):
+        """Copy and check whatever the audit file gained since the last poll."""
+        try:
+            handle = open(self.audit, "rb")
+        except OSError:
+            if self.state.get("inode") is not None:
+                self._tampered("audit_log_rewritten")
+                self.state.update(inode=None, offset=0, head=None, tail=None)
+                self._save()
+            return
+        with handle:
+            info = os.fstat(handle.fileno())
+            offset = self.state.get("offset", 0)
+            # Lines already there when the watcher first sees a file are history: copied and used for
+            # whether the server runs, but they arrive all at once, so they would look like a burst.
+            quiet = self.state.get("inode") is None
+            if self.state.get("inode") not in (None, info.st_ino):
+                self._tampered("audit_log_rewritten")
+                offset, quiet = 0, True
+                self.state.update(offset=0, head=None, tail=None)
+            elif info.st_size < offset:
+                self._tampered("audit_log_shrank")
+                self._rebaseline(info.st_size, handle)
+                offset = info.st_size
+            elif offset and (hashlib.sha256(self._read_range(handle, 0, min(offset, HEAD_BYTES))).hexdigest()
+                             != self.state.get("head")
+                             or hashlib.sha256(self._read_range(handle, max(0, offset - HEAD_BYTES),
+                                                                min(offset, HEAD_BYTES))).hexdigest()
+                             != self.state.get("tail")):
+                self._tampered("audit_log_rewritten")
+            self.state["inode"] = info.st_ino
+            data = self._read_range(handle, offset, info.st_size - offset)
+            complete = data[:data.rfind(b"\n") + 1]
+            if complete:
+                fd = os.open(self.copy, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+                try:
+                    os.write(fd, complete)
+                finally:
+                    os.close(fd)
+                self.last_line, self.silent = self.clock(), False
+                for raw in complete.splitlines():
+                    try:
+                        line = json.loads(raw)
+                    except ValueError:
+                        continue
+                    if not quiet:
+                        self.observe(line)
+                    elif isinstance(line, dict) and line.get("event") in LIVE_EVENTS | {"stop"}:
+                        self.running = line["event"] != "stop"
+            self._rebaseline(offset + len(complete), handle)
+        self._save()
+
+    def _silence(self):
+        minutes = self.config["silence_minutes"]
+        if self.running and not self.silent and self.clock() - self.last_line >= timedelta(minutes=minutes):
+            self.silent = True
+            self.alert("audit_log_stopped", minutes=minutes)
+
+    # The tunnel ---------------------------------------------------------------------------------
+
+    def check_tunnel(self):
+        command = self.config.get("tunnel_command")
+        if not command or self.clock() < self.next_tunnel:
+            return
+        self.next_tunnel = self.clock() + timedelta(minutes=self.config["tunnel_minutes"])
+        ok, output, result = _run(self.runner, command, self.config["command_timeout_seconds"])
+        if not ok:
+            self.alert("tunnel_check_failed", **result)
+            return
+        digest = hashlib.sha256(output).hexdigest()
+        if self.state.get("tunnel") not in (None, digest):
+            self.alert("tunnel_changed")
+        self.state["tunnel"] = digest
+        self._save()
+
+    # The daily summary --------------------------------------------------------------------------
+
+    def summary(self, day):
+        """Counts for one UTC day from the watcher's own copy."""
+        calls, rejections, other = defaultdict(Counter), Counter(), 0
+        try:
+            raw_lines = self.copy.read_text(encoding="ascii", errors="replace").splitlines()
+        except OSError:
+            raw_lines = []
+        for raw in raw_lines:
+            try:
+                line = json.loads(raw)
+            except ValueError:
+                continue
+            if not isinstance(line, dict) or not str(line.get("ts", "")).startswith(day):
+                continue
+            if isinstance(line.get("unverified_left_out"), int):
+                rejections["not_logged"] += line["unverified_left_out"]
+            if line.get("event") == "remote_other_path":
+                other += 1 + (line["other_left_out"] if isinstance(line.get("other_left_out"), int) else 0)
+            if line.get("event") != "remote_request":
+                continue
+            if line.get("outcome") in ("unauthorized", "forbidden"):
+                rejections[str(line.get("reason") or "unknown")] += 1
+            elif line.get("client_id") is not None and line.get("method") == "tools/call":
+                calls[str(line["client_id"])][str(line.get("tool"))] += 1
+        by_client = {client: dict(sorted(tools.items())) for client, tools in sorted(calls.items())}
+        return {"day": day, "accepted": sum(sum(t.values()) for t in calls.values()),
+                "accepted_by_client_and_tool": by_client, "rejected": sum(rejections.values()),
+                "rejected_by_reason": dict(sorted(rejections.items())), "other_paths": other}
+
+    def _daily(self):
+        today = self.clock().strftime("%Y-%m-%d")
+        last = self.state.get("summarized_through")
+        if last is None:
+            self.state["summarized_through"] = today
+            self._save()
+            return
+        if today > last:
+            yesterday = (self.clock() - timedelta(days=1)).strftime("%Y-%m-%d")
+            result = self.summary(yesterday)
+            self.alert("daily_summary", **result)
+            self.state["summarized_through"] = today
+            self._save()
+
+    def step(self):
+        """One pass: the file, the silence check, the tunnel, the summary and pending deliveries."""
+        self.poll()
+        self._silence()
+        self.check_tunnel()
+        self._daily()
+        self.notifier.tick()
+
+    def test_alert(self):
+        message = {"kind": "test", "severity": "info", "ts": _stamp(self.clock()), "text": TEXT["test"], "details": {}}
+        return self.notifier.deliver_once(message)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("--config", type=Path, required=True, help="The watcher's JSON configuration.")
+    commands = parser.add_subparsers(dest="command", required=True)
+    run = commands.add_parser("run", help="Watch the audit log until stopped.")
+    run.add_argument("--once", action="store_true", help="One pass, then exit (for a scheduler).")
+    commands.add_parser("test-alert", help="Send a sample alert through alert_command.")
+    report = commands.add_parser("summary", help="Print a day's summary from the watcher's copy.")
+    report.add_argument("--day", help="UTC day, YYYY-MM-DD (default today).")
+    args = parser.parse_args(argv)
+    try:
+        config = load_config(args.config)
+        if args.command == "test-alert":
+            delivered = Watcher(config).test_alert()
+            print(json.dumps({"delivered": delivered}))
+            raise SystemExit(0 if delivered else 1)
+        if args.command == "summary":
+            print(json.dumps(Watcher(config).summary(args.day or _now().strftime("%Y-%m-%d"))))
+            return
+        check_separation(config)
+        watcher = Watcher(config)
+        while True:
+            watcher.step()
+            if args.once:
+                return
+            time.sleep(config["poll_seconds"])
+    except (ValueError, PermissionError) as exc:
+        sys.stderr.write(f"gizmo-core-watch: {exc}\n")
+        raise SystemExit(1)
+    except KeyboardInterrupt:
+        return
+
+
+if __name__ == "__main__":
+    main()
