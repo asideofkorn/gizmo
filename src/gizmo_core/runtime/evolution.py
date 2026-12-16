@@ -397,11 +397,17 @@ class Evolution:
         # the whole Core state for each source made a single capture cost thousands of queries.
         self._core_pin = None
 
-    def _write(self, operation_id, payload, expected_revision, apply, review=False, worker=False):
+    def _write(self, operation_id, payload, expected_revision, apply, review=False, worker=False, additive=False):
+        """additive: like Core captures, the operation only adds a new record whose checks run on the
+        current state, so a stale expected_revision is applied instead of refused. Everything else stays strict."""
         if not self.writable or (review and (not self.can_execute or self.worker_id)):
             raise PermissionError('This operation requires the operator review profile.' if review else 'Read-only evolution connection.')
         if worker and not self.worker_id:
             raise PermissionError('This operation requires a configured worker identity.')
+        if additive:
+            if not isinstance(expected_revision, str) or not expected_revision.strip():
+                raise ValueError('expected_revision is required.')
+            expected_revision = None
         key = 'evolution/' + digest([self.worker_id, operation_id])
         # The evolution publication and checks of the original Core source ref
         # participate in one Git ref transaction. A concurrent correction or
@@ -904,7 +910,7 @@ class Evolution:
             self._put_claim(state, claim_id, domain, subject, predicate, value, sources, effective_from,effective_to,origin)
             candidate = self._nominate(state, domain, 'A captured claim exposes a contract gap.')
             return {'claim_id':claim_id,'version':1,'nomination':candidate}
-        return self._write(operation_id, payload, expected_revision, apply)
+        return self._write(operation_id, payload, expected_revision, apply, additive=True)
 
     def correct_claim(self, operation_id: str, claim_id: str, value: Any, reason: str,
                       expected_revision: str) -> dict[str, Any]:
