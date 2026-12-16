@@ -954,11 +954,15 @@ class Evolution:
         metadata via the response table/join note; citation bindings stay inline.
         Full (default) retains inline evidence. Contract inspection is opt-in via
         include_contract=True or discover_evolution(include_details=True).
+        Pages hold limit 1–100 claims (default 20) from offset 0 or more; when truncated,
+        pass the response's next_offset to read the next page.
         """
         if not isinstance(evidence_format,str) or evidence_format not in ('full','compact_v1'):
             raise ValueError('evidence_format must be full or compact_v1.')
         if type(limit) is not int or not 1 <= limit <= 100 or type(offset) is not int or offset < 0:
-            raise ValueError('Use limit 1–100 and a nonnegative offset.')
+            wrong = f'limit {limit!r}' if type(limit) is not int or not 1 <= limit <= 100 else f'offset {offset!r}'
+            raise ValueError(f'Got {wrong}; use limit 1–100 and offset 0 or more. For more than 100 claims, '
+                             'read page by page with the response\'s next_offset.')
         domain_name(domain); day(at)
         revision,state = self.store.read()
         matches,provisional,gaps = self._view(state,domain)
