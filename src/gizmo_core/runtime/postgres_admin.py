@@ -139,7 +139,8 @@ def restore(archive,root,dsn,workspace,*,dsn_env='GIZMO_POSTGRES_DSN'):
                     row[columns.index('owner')]=None
                     row[columns.index('lease_until')]=None
                 for index,value in enumerate(row):
-                    if tables[table]['types'][index] in (114,3802):
+                    # An empty column (a removed record's history) stays SQL NULL, not JSON null.
+                    if value is not None and tables[table]['types'][index] in (114,3802):
                         row[index]=_json(value)
                 query=sql.SQL('INSERT INTO {} ({}) VALUES ({})').format(sql.Identifier('gizmo_pg_'+table),
                         sql.SQL(',').join(map(sql.Identifier,columns)),sql.SQL(',').join(sql.Placeholder() for _ in columns))
