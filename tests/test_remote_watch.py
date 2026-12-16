@@ -6,11 +6,13 @@ from datetime import datetime, timedelta, timezone
 import io
 import json
 import os
+import random
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 
 import httpx
 import jwt
@@ -171,6 +173,21 @@ class AuditLineTests(AuditCase):
                 await self.rpc(token=intruder)
         self.assertEqual([line["reason"] for line in self.lines("remote_request")],
                          ["malformed", "malformed", "wrong_subject", "wrong_subject"])  # each kind has its own cap
+
+    async def test_token_that_expired_moments_ago_is_logged_as_expired(self):
+        # The verifiers allow 30 seconds of clock skew; the SDK then refuses the token without a reason.
+        async with self.serving():
+            response = await self.rpc(token=fixtures.signed(fixtures.okta_claims(exp=int(fixtures.time.time()) - 10)))
+            self.assertEqual(response.status_code, 401)
+        self.assertEqual([line["reason"] for line in self.lines("remote_request")], ["expired"])
+
+    async def test_caller_address_never_carries_other_text(self):
+        async with self.serving():
+            await self.rpc(headers={"x-forwarded-for": "fe80::1%fixture words from the caller"})
+            await self.http.get("/fixture-probe", headers={"x-forwarded-for": "fe80::1%fixture words"})
+        self.assertEqual([line.get("remote_addr") for line in self.lines() if "remote" in line["event"]],
+                         ["fe80::1", "fe80::1"])
+        self.assertNotIn("fixture words", self.audit_path.read_text())
 
     async def test_mapped_caller_address_is_logged_as_ipv4(self):
         async with self.serving():
@@ -530,7 +547,8 @@ class RestartAndEdgeTests(WatchCase):
         self.restart(expected_networks=["192.0.2.0/24"])
         self.write(accepted(), accepted(remote_addr="fixture-not-an-address"))
         self.watch.step()
-        self.assertEqual(self.kinds(), ["caller_unknown"])
+        # The server never writes text that isn't an address, so that line also counts as malformed.
+        self.assertEqual(self.kinds(), ["caller_unknown", "audit_log_malformed"])
 
     def test_mapped_address_inside_the_network_does_not_alert(self):
         self.watcher(expected_networks=["192.0.2.0/24"])
@@ -574,7 +592,156 @@ class RestartAndEdgeTests(WatchCase):
         self.assertEqual(self.kinds(), ["token_wrong_identity"])
 
 
+class HostileFileTests(WatchCase):
+    """The server's user controls every byte of the audit file. None of them may stop the watcher."""
+
+    ODD = [None, True, False, 0, -1, 1.5, 10**400, float("nan"), float("inf"), "", "x" * 5000, "\x00", "\ud800",
+           "fe80::1%\x00", "0001-01-01T00:00:00+23:59", "9999-12-31T23:59:59-23:59", "2026-03-02", [], ["x"], {},
+           {"x": ["y"]}]
+    FIELDS = ("event", "reason", "tool", "outcome", "method", "client_id", "remote_addr", "ts",
+              "unverified_left_out", "other_left_out", "v", "status", "subject_hash")
+
+    def raw(self, data):
+        with open(self.audit, "ab") as handle:
+            handle.write(data)
+
+    def assert_still_alerts(self):
+        """The watcher, then a fresh one on its saved state, keep working and see a real alert."""
+        self.watch.step()
+        self.watcher(**self.settings)
+        for _ in range(2):  # the first sends any grouped alert and opens a new window; the second ends it
+            self.advance(minutes=20)
+            self.watch.step()
+        self.runner.calls.clear()
+        self.write(rejected("wrong_client"))
+        self.watch.step()
+        self.assertIn("token_wrong_identity", self.kinds())
+        self.watch.summary("2026-03-02")
+
+    def start(self, **settings):
+        self.settings = {"expected_networks": ["192.0.2.0/24"], "close_command": ["fixture-close"], **settings}
+        self.watcher(**self.settings)
+        self.write({"event": "start"})
+        self.watch.step()
+
+    def test_every_field_survives_every_odd_value(self):
+        bases = [accepted(remote_addr=INSIDE), accepted("withdraw_record", remote_addr=OUTSIDE),
+                 rejected("wrong_subject", remote_addr=OUTSIDE), {"event": "remote_other_path"}, {"event": "stop"}]
+        self.start()
+        for field in self.FIELDS:
+            with self.subTest(field=field):
+                self.write(*[{**base, field: value} for base in bases for value in self.ODD])
+                self.assert_still_alerts()
+
+    def test_a_list_as_the_event_alerts_and_is_copied_once(self):
+        for line in ({"event": ["x"]}, rejected(["wrong_subject"]), accepted({"x": 1}, remote_addr=INSIDE)):
+            with self.subTest(line=line):
+                self.setUp()
+                self.start()
+                self.write(line)
+                for _ in range(3):
+                    self.watcher(**self.settings)
+                self.assertEqual(self.kinds(), ["audit_log_malformed"])
+                self.assertEqual((self.base / "watch" / "audit-copy.jsonl").read_bytes(), self.audit.read_bytes())
+
+    def test_an_odd_field_does_not_hide_the_rest_of_its_line(self):
+        self.start()
+        self.write(rejected("wrong_subject", tool=["x"], remote_addr="fe80::1%fixture words"))
+        self.watch.step()
+        self.assertEqual(sorted(self.kinds()), ["audit_log_malformed", "endpoint_closed", "token_wrong_identity"])
+        self.assertNotIn("fixture words", json.dumps(self.runner.sent()))
+
+    def test_lines_that_are_not_json_objects(self):
+        for data in (b"\n", b"\n\n\n", b"not json\n", b"\xff\xfe\x00\n", b"null\n", b"[1]\n", b'"text"\n',
+                     b"[" * 200_000 + b"\n", b'{"event":' * 50_000 + b"\n", b"9" * 10_000 + b"\n", b"\x00" * 5000 + b"\n",
+                     b'{"event": "heartbeat"\n', b'{"event": "start"}\r{"event": "stop"}\n'):
+            with self.subTest(data=data[:20]):
+                self.setUp()
+                self.start()
+                self.raw(data)
+                self.watch.step()
+                self.assertEqual(self.kinds(), ["audit_log_malformed"])
+                self.assert_still_alerts()
+
+    def test_odd_lines_already_in_the_file_do_not_stop_the_first_pass(self):
+        self.write(*[{field: value} for field in self.FIELDS for value in self.ODD])
+        self.start()
+        self.assert_still_alerts()
+
+    def test_random_lines_never_stop_the_watcher(self):
+        chance = random.Random(20260302)
+        names = ["remote_request", "start", "stop", "heartbeat", "wrong_subject", "unauthorized", "forbidden", "ok",
+                 "tools/call", "withdraw_input", "get_context", INSIDE, OUTSIDE, "2026-03-02T09:00:00Z", 1, 7]
+        self.start()
+        for _ in range(40):
+            for _ in range(25):
+                line = {field: chance.choice(names + self.ODD) for field in self.FIELDS if chance.random() < 0.8}
+                data = json.dumps(line).encode()
+                if chance.random() < 0.3:
+                    spot = chance.randrange(len(data))
+                    data = data[:spot] + chance.randbytes(chance.randrange(4)) + data[spot + chance.randrange(3):]
+                self.raw(data + b"\n")
+            self.watch.step()
+            self.advance(seconds=30)
+        self.assert_still_alerts()
+
+    def test_a_pipe_or_folder_in_place_of_the_file_is_reported_not_waited_on(self):
+        for make in (os.mkfifo, os.mkdir):
+            with self.subTest(make=make.__name__):
+                self.setUp()
+                self.start()
+                self.audit.unlink()
+                make(self.audit)
+                self.watch.step()
+                self.watch.step()
+                self.assertEqual(self.kinds(), ["audit_log_unreadable"])
+
+    def test_a_long_file_is_read_in_parts_without_false_bursts(self):
+        limits = {"withdrawals": {"count": 3, "minutes": 60}, "expected_networks": []}
+        with unittest.mock.patch.object(watch, "MAX_PASS_BYTES", 600):
+            for _ in range(6):  # history, seen at the first pass
+                self.write(accepted("withdraw_record"))
+                self.advance(minutes=1)
+            self.start(**limits)
+            for _ in range(10):
+                self.watch.step()
+            for _ in range(6):  # ordinary use while the watcher was off, hours apart
+                self.advance(hours=12)
+                self.write(accepted("withdraw_record"))
+            for _ in range(10):
+                self.watcher(**self.settings)
+            self.assertNotIn("withdrawal_burst", self.kinds())
+            self.assertEqual((self.base / "watch" / "audit-copy.jsonl").read_bytes(), self.audit.read_bytes())
+            self.raw(b"x" * 5000)  # a line that never ends
+            for _ in range(10):
+                self.watch.step()
+            self.assertIn("audit_log_malformed", self.kinds())
+            self.assertLess(len(self.audit.read_bytes()) - self.watch.state["offset"], 600)
+
+
 class DeliveryTests(WatchCase):
+    def test_grouped_alert_names_the_other_addresses(self):
+        self.watcher(expected_networks=["192.0.2.0/24"])
+        others = [f"203.0.113.{n}" for n in range(70, 73)]
+        for address in (OUTSIDE, *others, others[0]):
+            self.write(accepted(remote_addr=address))
+        self.watch.step()
+        self.watcher(expected_networks=["192.0.2.0/24"])  # a restart keeps them
+        self.advance(minutes=16)
+        self.watch.step()
+        grouped = self.runner.sent()[-1]
+        self.assertEqual(grouped["grouped"], 4)
+        for address in others:
+            self.assertEqual(grouped["text"].count(address), 1)
+        self.assertEqual([d["remote_addr"] for d in grouped["details"]["alerts"]], others)
+        self.write(*[accepted(remote_addr=f"203.0.113.{n}") for n in range(100, 120)])
+        self.watch.step()
+        self.advance(minutes=16)
+        self.watch.step()
+        grouped = self.runner.sent()[-1]
+        self.assertEqual((grouped["grouped"], len(grouped["details"]["alerts"])), (20, watch.HELD_DETAILS))
+        self.assertIn("alerts.jsonl", grouped["text"])
+
     def test_repeated_alerts_are_grouped(self):
         self.watcher(group_minutes=15)
         for _ in range(3):

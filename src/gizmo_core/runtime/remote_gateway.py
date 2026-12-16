@@ -543,9 +543,26 @@ def _caller(scope, proxy_header):
     last = values[-1].split(",")[-1].strip()
     try:
         address = ipaddress.ip_address(last)
-        return str(getattr(address, "ipv4_mapped", None) or address)
+        # An IPv6 zone ID (fe80::1%zone) may be any text, so it never reaches a log.
+        return str(getattr(address, "ipv4_mapped", None) or address).partition("%")[0]
     except ValueError:
         return None
+
+
+class _NotedVerifier:
+    """Notes which tokens the verifier accepted, for the audit line's reason.
+
+    The SDK then refuses an accepted token for one cause only: it expired within CLOCK_LEEWAY."""
+
+    def __init__(self, verifier):
+        self.verifier = verifier
+
+    async def verify_token(self, token):
+        access = await self.verifier.verify_token(token)
+        holder = _rejection.get()
+        if access is not None and holder is not None:
+            holder["verified"] = True
+        return access
 
 
 class _OtherPaths:
@@ -718,7 +735,7 @@ def build_app(root, *, resource_url, issuer, verifier, servers=None, limiter=Non
         await managers[chosen].handle_request(scope, receive, send)
 
     authenticated = AuthenticationMiddleware(
-        RequireAuthMiddleware(dispatch, [], metadata_url), backend=BearerAuthBackend(verifier),
+        RequireAuthMiddleware(dispatch, [], metadata_url), backend=BearerAuthBackend(_NotedVerifier(verifier)),
         on_error=lambda _conn, _exc: JSONResponse({"error": "temporarily_unavailable"}, status_code=503,
                                                   headers={"retry-after": str(RETRY_SECONDS)}))
 
@@ -792,7 +809,8 @@ def build_app(root, *, resource_url, issuer, verifier, servers=None, limiter=Non
                         "method": audit["method"], "tool": audit["tool"], "outcome": outcome,
                         "status": status["code"], "duration_ms": round((time.monotonic() - started) * 1000, 1)}
                 if outcome in ("unauthorized", "forbidden"):
-                    line["reason"] = rejection.get("reason") or ("malformed" if _bearer(scope) else "missing_token")
+                    line["reason"] = rejection.get("reason") or (
+                        "expired" if rejection.get("verified") else "malformed" if _bearer(scope) else "missing_token")
                 address = _caller(scope, proxy_header)
                 if address is not None:
                     line["remote_addr"] = address

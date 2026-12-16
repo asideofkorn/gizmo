@@ -8,7 +8,9 @@ token, an argument or a record contains: the audit lines don't hold any.
 
 Immediate alerts: a genuine token for the wrong subject or client; an accepted token from outside the
 expected networks; a burst of reads or withdrawals; a flood of rejected requests; the audit file going
-silent, shrinking or being rewritten while the server runs; a change in what the tunnel publishes. An
+silent, shrinking or being rewritten while the server runs; a line the server never writes; a change in
+what the tunnel publishes. The server's user controls every byte of the audit file, so no line or file may
+stop the watcher: _checked keeps only fields of the expected shape. An
 expired token alone never alerts. A daily summary follows each UTC day. Repeated alerts of one kind
 are grouped, failed deliveries are retried, and every attempt is recorded. An optional close command
 runs on the most serious alerts. Everything the watcher needs to carry on (what it has read, recent
@@ -52,7 +54,8 @@ DEFAULTS = {
 SEVERITY = {
     "token_wrong_identity": "critical", "unexpected_network": "critical", "withdrawal_burst": "critical",
     "audit_log_shrank": "critical", "audit_log_rewritten": "critical", "tunnel_changed": "critical",
-    "audit_log_unreadable": "critical", "caller_unknown": "warning", "read_burst": "warning", "rejection_flood": "warning", "audit_log_stopped": "warning",
+    "audit_log_unreadable": "critical", "audit_log_malformed": "critical", "caller_unknown": "warning",
+    "read_burst": "warning", "rejection_flood": "warning", "audit_log_stopped": "warning",
     "tunnel_check_failed": "warning", "endpoint_closed": "critical", "endpoint_close_failed": "critical",
     "daily_summary": "info", "test": "info",
 }
@@ -62,6 +65,7 @@ TEXT = {
     "caller_unknown": "An accepted token was used, but the audit log has no caller address to check against the "
                       "expected networks. Check --trusted-proxy-header.",
     "audit_log_unreadable": "The watcher can't read the audit log, so it can't see what reaches Gizmo.",
+    "audit_log_malformed": "The audit log gained lines the server never writes ({count}). It may have been tampered with.",
     "read_burst": "{count} reads within {minutes} minutes, above the limit.",
     "withdrawal_burst": "{count} withdrawals within {minutes} minutes, above the limit.",
     "rejection_flood": "{count} rejected requests within {minutes} minutes, above the limit.",
@@ -79,6 +83,11 @@ TEXT = {
 HEAD_BYTES = 4096
 FULL_CHECK_BYTES = 4 * 1024 * 1024
 CLOCK_SLACK = timedelta(seconds=60)
+MAX_PASS_BYTES = 16 * 1024 * 1024  # read per pass; the next pass carries on from there
+MAX_TEXT = 200
+HELD_DETAILS = 5  # different alerts named in one grouped message
+TEXT_FIELDS = ("event", "reason", "outcome", "method", "tool", "client_id", "http_method")
+COUNT_FIELDS = ("unverified_left_out", "other_left_out")
 
 
 def _now():
@@ -96,6 +105,44 @@ def _time(text):
     except ValueError:
         return None
     return parsed if parsed.tzinfo else None
+
+
+def _checked(raw):
+    """(line, whether the server could have written it). The line has only fields of the expected type, so
+    nothing read from the audit file can stop the watcher; a field of the wrong shape is dropped."""
+    try:
+        data = json.loads(raw)
+    except (ValueError, RecursionError):
+        return None, False
+    if not isinstance(data, dict):
+        return None, False
+    line, sound = {}, isinstance(data.get("event"), str)
+    for name in TEXT_FIELDS:
+        value = data.get(name)
+        if isinstance(value, str) and len(value) <= MAX_TEXT:
+            line[name] = value
+        elif value is not None:
+            sound = False
+    for name in COUNT_FIELDS:
+        value = data.get(name)
+        if isinstance(value, int) and not isinstance(value, bool) and 0 <= value < 10**9:
+            line[name] = value
+        elif value is not None:
+            sound = False
+    if data.get("ts") is not None:
+        if isinstance(data["ts"], str) and len(data["ts"]) <= MAX_TEXT and _time(data["ts"]):
+            line["ts"] = data["ts"]
+        else:
+            sound = False
+    if data.get("remote_addr") is not None:
+        try:
+            if not isinstance(data["remote_addr"], str) or "%" in data["remote_addr"]:
+                raise ValueError
+            address = ipaddress.ip_address(data["remote_addr"])
+            line["remote_addr"] = str(getattr(address, "ipv4_mapped", None) or address)
+        except ValueError:
+            sound = False
+    return line, sound
 
 
 def _positive(value, name, whole=False):
@@ -180,7 +227,7 @@ def _run(runner, command, timeout, payload=None, env=None):
                       env={**os.environ, **(env or {})})
     except subprocess.TimeoutExpired:
         return False, b"", {"error": "timeout"}
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
         return False, b"", {"error": type(exc).__name__}
     return done.returncode == 0, done.stdout or b"", {"exit": done.returncode}
 
@@ -190,7 +237,8 @@ class Notifier:
 
     The command gets the alert as JSON on stdin, and GIZMO_ALERT_KIND, GIZMO_ALERT_SEVERITY and
     GIZMO_ALERT_TEXT in its environment. The first alert of a kind goes out at once; more of that kind
-    within group_minutes are counted and sent as one grouped alert when the window ends."""
+    within group_minutes are held back and sent as one grouped alert when the window ends. It names up to HELD_DETAILS
+    different ones; alerts.jsonl has them all."""
 
     def __init__(self, config, folder, clock=_now, runner=subprocess.run):
         self.command = config["alert_command"]
@@ -199,15 +247,16 @@ class Notifier:
         self.timeout = config["command_timeout_seconds"]
         self.log = Path(folder) / "deliveries.jsonl"
         self.clock, self.runner = clock, runner
-        self.windows = {}  # kind -> (window start, alerts held back)
+        self.windows = {}  # kind -> [window start, alerts held back, up to HELD_DETAILS different ones, whether more]
         self.queue = []  # [message, attempts made, next attempt]
 
     def dump(self):
-        return {"windows": {kind: [start.isoformat(), held] for kind, (start, held) in self.windows.items()},
+        return {"windows": {kind: [start.isoformat(), *held] for kind, (start, *held) in self.windows.items()},
                 "queue": [[message, made, due.isoformat()] for message, made, due in self.queue]}
 
     def restore(self, data):
-        self.windows = {kind: (_time(start), int(held)) for kind, (start, held) in data["windows"].items() if _time(start)}
+        self.windows = {kind: [_time(start), int(held), list(named), bool(more)]
+                        for kind, (start, held, named, more) in data["windows"].items() if _time(start)}
         self.queue = [[message, int(made), _time(due) or self.clock()] for message, made, due in data["queue"]]
 
     def send(self, message, group=True):
@@ -216,20 +265,29 @@ class Notifier:
         if group:
             window = self.windows.get(kind)
             if window is not None and now - window[0] < self.group:
-                self.windows[kind] = (window[0], window[1] + 1)
+                window[1] += 1
+                item = {"text": message["text"], "details": message["details"]}
+                if item not in window[2]:
+                    if len(window[2]) < HELD_DETAILS:
+                        window[2].append(item)
+                    else:
+                        window[3] = True
                 return
-            self.windows[kind] = (now, 0)
+            self.windows[kind] = [now, 0, [], False]
         self._attempt([message, 0, now])
 
     def tick(self):
         now = self.clock()
-        for kind, (start, held) in list(self.windows.items()):
+        for kind, (start, held, named, more) in list(self.windows.items()):
             if now - start >= self.group:
                 if held:
-                    self.windows[kind] = (now, 0)
+                    self.windows[kind] = [now, 0, [], False]
+                    text = " ".join([f"{held} more {kind} {'alert' if held == 1 else 'alerts'} in the last "
+                                     f"{int(self.group.total_seconds() // 60)} minutes.",
+                                     *dict.fromkeys(item["text"] for item in named),
+                                     *(["There are others: see alerts.jsonl."] if more else [])])
                     self._attempt([{"kind": kind, "severity": SEVERITY.get(kind, "warning"), "ts": _stamp(now),
-                                    "text": f"{held} more {kind} alerts in the last "
-                                            f"{int(self.group.total_seconds() // 60)} minutes.",
+                                    "text": text, "details": {"alerts": [item["details"] for item in named]},
                                     "grouped": held}, 0, now])
                 else:
                     del self.windows[kind]
@@ -347,14 +405,11 @@ class Watcher:
             window.clear()  # a new alert needs a new burst; repeats are grouped anyway
 
     def observe(self, line, since=None):
-        """Check one audit line. It counts at the time it was written, so lines read after a pause don't look
+        """Check one line from _checked. It counts at the time it was written, so lines read after a pause don't look
         like a burst. since is the previous pass: a new line can't be older, whatever its time claims."""
-        if not isinstance(line, dict):
-            return
         now = self.clock()
         written = _time(line.get("ts")) or now
-        if since is not None:
-            written = max(written, since - CLOCK_SLACK)
+        written = max(written, since - CLOCK_SLACK if since is not None else now - timedelta(days=1))
         now = min(written, now)
         event = line.get("event")
         if event == "stop":
@@ -362,7 +417,7 @@ class Watcher:
         elif event in LIVE_EVENTS:
             self.running = True
         left_out = line.get("unverified_left_out")
-        if isinstance(left_out, int) and left_out > 0:
+        if left_out:
             self._burst("rejections", "rejection_flood", now, left_out)
         if event != "remote_request":
             return
@@ -370,20 +425,16 @@ class Watcher:
         outcome, reason = line.get("outcome"), line.get("reason")
         if outcome in ("unauthorized", "forbidden") and reason in IDENTITY_REASONS:
             self.alert("token_wrong_identity", reason="subject" if reason == "wrong_subject" else "client",
-                       **({"remote_addr": line["remote_addr"]} if isinstance(line.get("remote_addr"), str) else {}))
+                       **({"remote_addr": line["remote_addr"]} if "remote_addr" in line else {}))
         if (outcome in ("unauthorized", "forbidden") and reason != "expired") or (
                 outcome == "rate_limited" and not accepted):
             self._burst("rejections", "rejection_flood", now)
         if accepted and self.config["networks"]:
-            try:
-                address = ipaddress.ip_address(line["remote_addr"])
-                address = getattr(address, "ipv4_mapped", None) or address
-            except (KeyError, ValueError):
-                address = None
+            address = line.get("remote_addr")
             if address is None:
                 self.alert("caller_unknown", client_id=line["client_id"])
-            elif not any(address in network for network in self.config["networks"]):
-                self.alert("unexpected_network", remote_addr=str(address), client_id=line["client_id"])
+            elif not any(ipaddress.ip_address(address) in network for network in self.config["networks"]):
+                self.alert("unexpected_network", remote_addr=address, client_id=line["client_id"])
         if accepted and line.get("method") == "tools/call" and outcome in ("ok", "tool_error"):
             tool = line.get("tool")
             if tool in WITHDRAW_TOOLS:
@@ -434,7 +485,12 @@ class Watcher:
     def poll(self):
         """Copy and check whatever the audit file gained since the last poll."""
         try:
-            handle = open(self.audit, "rb")
+            # Not blocking, and only a regular file: the server's user could leave a pipe here that never answers.
+            fd = os.open(self.audit, os.O_RDONLY | os.O_NONBLOCK)
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                os.close(fd)
+                raise OSError("not a regular file")
+            handle = os.fdopen(fd, "rb")
         except FileNotFoundError:
             if self.state.get("inode") is not None:
                 self._tampered("audit_log_rewritten")
@@ -458,7 +514,7 @@ class Watcher:
             offset = self.state.get("offset", 0)
             # Lines already there when the watcher first sees a file are history: copied and used for
             # whether the server runs, but they arrive all at once, so they would look like a burst.
-            quiet = self.state.get("inode") is None
+            quiet = self.state.get("inode") is None or self.state.get("history") is True
             if self.state.get("inode") not in (None, info.st_ino):
                 self._tampered("audit_log_rewritten")
                 offset, quiet = 0, True
@@ -471,8 +527,11 @@ class Watcher:
             elif self._altered(handle, offset):
                 self._tampered("audit_log_rewritten")
             self.state["inode"] = info.st_ino
-            data = self._read_range(handle, offset, info.st_size - offset)
+            data = self._read_range(handle, offset, min(info.st_size - offset, MAX_PASS_BYTES))
+            caught_up = offset + len(data) >= info.st_size
             complete = data[:data.rfind(b"\n") + 1]
+            if not complete and len(data) == MAX_PASS_BYTES:
+                complete = data  # no server line is this long: take it as a malformed one and move on
             since = _time(self.state.get("polled_at"))
             if complete:
                 fd = os.open(self.copy, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
@@ -481,18 +540,23 @@ class Watcher:
                 finally:
                     os.close(fd)
                 self._heard()
-                for raw in complete.splitlines():
-                    try:
-                        line = json.loads(raw)
-                    except ValueError:
+                malformed = 0
+                for raw in complete.rstrip(b"\n").split(b"\n"):
+                    line, sound = _checked(raw)
+                    malformed += not sound
+                    if line is None:
                         continue
                     if not quiet:
                         self.observe(line, since)
-                    elif isinstance(line, dict) and line.get("event") in LIVE_EVENTS | {"stop"}:
+                    elif line.get("event") in LIVE_EVENTS | {"stop"}:
                         self.running = line["event"] != "stop"
+                if malformed and not quiet:
+                    self.alert("audit_log_malformed", count=malformed)
             self.hasher.update(complete)
             self._rebaseline(offset + len(complete), handle)
-            self.state.update(digest=self.hasher.hexdigest(), polled_at=self.clock().isoformat())
+            self.state.update(digest=self.hasher.hexdigest(), history=quiet and not caught_up)
+            if caught_up:  # until then, unread lines may be older than this pass
+                self.state["polled_at"] = self.clock().isoformat()
         self._save()
 
     def _silence(self):
@@ -535,22 +599,19 @@ class Watcher:
         except OSError:
             raw_lines = []
         for raw in raw_lines:
-            try:
-                line = json.loads(raw)
-            except ValueError:
+            line, _ = _checked(raw)
+            if line is None or not line.get("ts", "").startswith(day):
                 continue
-            if not isinstance(line, dict) or not str(line.get("ts", "")).startswith(day):
-                continue
-            if isinstance(line.get("unverified_left_out"), int):
+            if line.get("unverified_left_out"):
                 rejections["not_logged"] += line["unverified_left_out"]
             if line.get("event") == "remote_other_path":
-                other += 1 + (line["other_left_out"] if isinstance(line.get("other_left_out"), int) else 0)
+                other += 1 + line.get("other_left_out", 0)
             if line.get("event") != "remote_request":
                 continue
             if line.get("outcome") in ("unauthorized", "forbidden"):
-                rejections[str(line.get("reason") or "unknown")] += 1
+                rejections[line.get("reason") or "unknown"] += 1
             elif line.get("client_id") is not None and line.get("method") == "tools/call":
-                calls[str(line["client_id"])][str(line.get("tool"))] += 1
+                calls[line["client_id"]][line.get("tool") or "unknown"] += 1
         by_client = {client: dict(sorted(tools.items())) for client, tools in sorted(calls.items())}
         return {"day": day, "accepted": sum(sum(t.values()) for t in calls.values()),
                 "accepted_by_client_and_tool": by_client, "rejected": sum(rejections.values()),
