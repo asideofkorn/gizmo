@@ -66,6 +66,7 @@ class Snapshot(dict):
         self._revision = revision
         self._changes = {}
         self._listing = None
+        self._fetched = {}
         self.receipt_edits = {}
 
     def source_revision(self, path):
@@ -109,7 +110,16 @@ class Snapshot(dict):
             if self._changes[path] is None:
                 raise FileNotFoundError(path)
             return self._changes[path]
+        if path in self._fetched:
+            return self._fetched[path]
         return self._store._blob(self._revision, path)
+
+    def prefetch(self, paths):
+        """Read the given committed files in one Git call; later read_bytes calls are served from memory."""
+        # A newline would end the batch line early, so such a path keeps its single-file read.
+        wanted = sorted({_path(p) for p in paths if p not in self._changes and p not in self._fetched and "\n" not in p})
+        if wanted:
+            self._fetched.update(self._store._blobs(self._revision, wanted))
 
     def read_json(self, path):
         return json.loads(self.read_bytes(path))
@@ -158,6 +168,27 @@ class Store:
         if blob.returncode:
             raise FileNotFoundError(path)
         return blob.stdout
+
+    def _blobs(self, rev, paths):
+        """Read many files at one revision with a single Git call. Missing paths and non-files are left out."""
+        found = self._batch([(rev, path) for path in paths])
+        return {path: found[rev, path] for path in paths if (rev, path) in found}
+
+    @request_metrics.measured("blob", "blob_reads")
+    def _batch(self, names):
+        """Read many (revision, path) files with a single Git call. Missing paths and non-files are left out."""
+        out = self._git("cat-file", "--batch", data="".join(f"{rev}:{path}\n" for rev, path in names).encode()).stdout
+        found, at = {}, 0
+        for name in names:
+            end = out.index(b"\n", at)
+            header, at = out[at:end].split(b" "), end + 1
+            if header[-1] in (b"missing", b"ambiguous"):
+                continue  # "<name> missing": no content follows, and the name may hold spaces
+            size = int(header[2])
+            if header[1] == b"blob":
+                found[name] = out[at:at + size]
+            at += size + 1
+        return found
 
     def _check_workspace(self):
         entry = self._git("ls-tree", "HEAD", "--", ".gizmo-workspace", check=False)
@@ -240,6 +271,45 @@ class Store:
         if operation_id in receipts:
             return self._receipt(operation_id, receipts[operation_id], tip, receipts)
         return None
+
+    def receipts(self, operation_ids):
+        """Find many receipts' publications with one history walk and one state read, as receipt() would.
+        Unknown IDs are left out."""
+        tip, _, _, receipts = self._load()
+        wanted = {key: receipts[key] for key in operation_ids if key in receipts}
+        # Withdrawn and imported legacy receipts keep their own lookup.
+        plain = {key: record for key, record in wanted.items()
+                 if not record.get("withdrawn_by") and not record.get("legacy_core")}
+        found = {}
+        parents = sorted({record["parent"] for record in plain.values()})
+        if len(parents) > 1:
+            base = self._git("merge-base", "--octopus", *parents, check=False)
+            bottom = base.stdout.decode().split()[0] if base.returncode == 0 and base.stdout.strip() else None
+        else:
+            bottom = parents[0] if parents else None
+        if bottom:
+            # Every commit after a common ancestor of the parents: each receipt's original
+            # publication is a single-parent child of its parent among them, as in _receipt.
+            children = {}
+            for line in self._git("rev-list", "--parents", f"{bottom}..{tip}").stdout.decode().splitlines():
+                candidate, *rest = line.split()
+                if len(rest) == 1 and rest[0] in parents:
+                    children.setdefault(rest[0], []).append(candidate)
+            blobs = self._batch([(c, self.state_path) for p in parents for c in children.get(p, [])])
+            docs = {}
+            for key, record in plain.items():
+                for candidate in children.get(record["parent"], []):
+                    if (candidate, self.state_path) not in blobs:
+                        continue
+                    if candidate not in docs:
+                        docs[candidate] = json.loads(blobs[candidate, self.state_path])
+                    if docs[candidate]["receipts"].get(key) == record:
+                        found[key] = {"operation_id": key, "revision": candidate, "result": record["result"]}
+                        break
+        for key, record in wanted.items():
+            if key not in found:
+                found[key] = self._receipt(key, record, tip, receipts)
+        return found
 
     def transact(self, operation_id, payload, expected_revision, apply):
         if read_session.CURRENT.get() is not None:

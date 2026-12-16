@@ -1,4 +1,5 @@
-"""get_context walks the workspace history at most once per call, and not at all without observation tasks."""
+"""get_context walks the workspace history at most once per call, and not at all without observation tasks.
+Its Git calls stay fixed however many inputs are saved."""
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -11,7 +12,9 @@ import request_metrics
 from store import Store
 
 GIT_BUDGET = 22  # Every Git subprocess one get_context starts, including the request's ref fence.
-MISSING_TASK = "task-" + "0" * 64
+RECEIPT_CALLS = 2  # Finding a returned input's publication: one history walk and one state read.
+PUBLICATION_CALLS = 3  # Finding all returned inputs' publications: a common ancestor, one walk, one state read.
+MISSING_TASK ="task-" + "0" * 64
 
 
 class GetContextWorkTests(unittest.TestCase):
@@ -65,6 +68,43 @@ class GetContextWorkTests(unittest.TestCase):
             found, logs, counts = self.measure(core, **arguments)
             self.assertEqual(logs, [], arguments)
             self.assertLessEqual(counts["git_calls"], GIT_BUDGET, arguments)
+
+    def test_input_search_reads_bodies_in_one_git_call(self):
+        core = self.workspace("The shed hinge squeaks.")
+        for n in range(12):
+            core.capture_input(operation_id=f"note-{n}", title=f"Garden note {n}", input_type="observation",
+                               content=f"Lantern bracket {n} needs oil.", author="Fixture author",
+                               captured="2026-11-30", coverage="full", tags=["fixture"],
+                               expected_revision=core.store.read()[0])
+        # Every input body is scored, so the cost must not grow with the number of saved inputs.
+        for arguments in ({"query": "teapot glaze"}, {"query": "lantern bracket", "limit": 1},
+                          {"query": "teapot glaze", "domain": "inputs"}):
+            found, _, counts = self.measure(core, **arguments)
+            returned = sum(row.get("domain") == "inputs" for row in found["matches"])
+            self.assertLessEqual(counts["git_calls"], GIT_BUDGET + RECEIPT_CALLS * returned, arguments)
+        found, _, _ = self.measure(core, query="lantern bracket 7", domain="inputs")
+        self.assertEqual(found["matches"][0]["title"], "Garden note 7")
+        self.assertIn("Lantern bracket 7", found["matches"][0]["excerpt"])
+
+    def test_returned_inputs_find_their_publications_together(self):
+        core = self.workspace("The shed hinge squeaks.")
+        published = {}
+        for n in range(12):
+            receipt = core.capture_input(operation_id=f"note-{n}", title=f"Garden note {n}", input_type="observation",
+                                         content=f"Lantern bracket {n} needs oil.", author="Fixture author",
+                                         captured="2026-11-30", coverage="full", tags=["fixture"],
+                                         expected_revision=core.store.read()[0])
+            published[receipt["result"]["source_id"]] = receipt["revision"]
+        # Each returned input names the commit that published it; finding those must not
+        # walk history and read the state once per returned input.
+        for arguments in ({"query": "lantern bracket"}, {"query": "lantern bracket", "domain": "inputs"}):
+            found, _, counts = self.measure(core, **arguments)
+            inputs = [row for row in found["matches"] if row.get("domain") == "inputs"]
+            self.assertEqual(len(inputs), 12, arguments)
+            self.assertLessEqual(counts["git_calls"], GIT_BUDGET + PUBLICATION_CALLS, arguments)
+            for row in inputs:
+                self.assertEqual(row["revision"], published[row["source_id"]])
+                self.assertEqual(row["expansion"]["revision"], published[row["source_id"]])
 
 
 if __name__ == "__main__":
