@@ -312,6 +312,15 @@ class WatcherAlertTests(WatchCase):
                 self.watch.step()
                 self.assertEqual(self.kinds(), [kind])
 
+    def test_every_remote_write_tool_is_known_as_one(self):
+        root, _ = core_fixture(self)
+        names = {profile: {tool.name for tool in asyncio.run(server.list_tools())}
+                 for profile, server in remote.build_servers(root).items()}
+        read, write = sorted(names.values(), key=len)
+        self.assertTrue(read < write)
+        self.assertEqual(write - read - watch.WRITE_TOOLS, set())
+        self.assertEqual(read & watch.WRITE_TOOLS, set())
+
     def test_wrong_client_is_an_identity_alert_too(self):
         self.watcher()
         self.write(rejected("wrong_client", remote_addr=OUTSIDE))
@@ -580,7 +589,8 @@ class RestartAndEdgeTests(WatchCase):
 
     def test_bad_settings_are_refused_with_a_plain_message(self):
         path = self.base / "bad.json"
-        for bad in ({"group_minutes": "15"}, {"poll_seconds": 0}, {"silence_minutes": True}, {"retry_attempts": 1.5},
+        for bad in ({"expected_network": ["192.0.2.0/24"]}, {"close_comand": ["fixture-close"]},
+                    {"reads": {"cuont": 5}}, {"retry_later_minutes": 0}, {"group_minutes": "15"}, {"poll_seconds": 0}, {"silence_minutes": True}, {"retry_attempts": 1.5},
                     {"reads": {"count": "many", "minutes": 10}}, {"withdrawals": 5}, {"rejections": {"count": 3, "minutes": -1}},
                     {"close_on": "tunnel_changed"}, {"close_on": ["endpoint_closed"]}, {"close_on": [["tunnel_changed"]]}):
             path.write_text(json.dumps({"audit_log": str(self.audit), "state_dir": str(self.base / "watch"),
@@ -613,9 +623,11 @@ class RestartAndEdgeTests(WatchCase):
 
 class ReplacedFileTests(WatchCase):
     def replace(self, *lines):
-        """A new file in the old one's place, as the server's user could leave it."""
-        self.audit.unlink()
-        self.audit.write_text("")
+        """A new file in the old one's place, as the server's user could leave it. Made beside the old one first:
+        Linux may give a file made after a delete the same inode, and then it looks like one changed in place."""
+        new = self.base / "new.jsonl"
+        new.write_text("")
+        os.replace(new, self.audit)
         self.write(*lines)
 
     def test_a_stop_line_does_not_hide_a_replaced_file_or_what_is_in_it(self):
@@ -636,6 +648,56 @@ class ReplacedFileTests(WatchCase):
                 self.watcher()
                 self.assertEqual(self.kinds(), ["audit_log_rewritten", "token_wrong_identity"])
 
+    def test_lines_in_a_file_changed_in_place_are_checked(self):
+        for padding, kind in ((0, "audit_log_shrank"), (9, "audit_log_rewritten")):
+            with self.subTest(kind=kind):
+                self.setUp()
+                self.watcher(silence_minutes=3)
+                self.write({"event": "start"}, *[{"event": "heartbeat"}] * 6)
+                old = self.now[0].strftime("%Y-%m-%dT%H:%M:%SZ")
+                self.watch.step()
+                self.advance(minutes=2)
+                self.write({"event": "heartbeat"})
+                self.watch.step()
+                self.advance(minutes=2)
+                inode = self.audit.stat().st_ino
+                self.audit.write_text("")
+                self.write({"event": "stop", "ts": old}, rejected("wrong_subject"), *[{"event": "heartbeat"}] * padding)
+                self.assertEqual(self.audit.stat().st_ino, inode)
+                self.watcher(silence_minutes=3)
+                self.assertEqual(self.kinds(), [kind, "token_wrong_identity"])
+                copy = (self.base / "watch" / "audit-copy.jsonl").read_text()
+                self.assertEqual((copy.count('"stop"'), copy.count("wrong_subject")), (0, 1))
+                for _ in range(5):
+                    self.advance(minutes=1)
+                    self.watch.step()
+                self.assertEqual(self.kinds()[2:], ["audit_log_stopped"])
+
+    def test_an_old_stop_line_does_not_end_the_silence_check(self):
+        self.watcher(silence_minutes=3)
+        self.write({"event": "start"})
+        self.watch.step()
+        old = self.now[0].strftime("%Y-%m-%dT%H:%M:%SZ")
+        self.advance(minutes=2)
+        self.write({"event": "heartbeat"})
+        self.watch.step()
+        self.replace({"event": "stop", "ts": old})
+        for _ in range(6):
+            self.advance(minutes=1)
+            self.watch.step()
+        self.assertEqual(self.kinds(), ["audit_log_rewritten", "audit_log_stopped"])
+
+    def test_lines_kept_by_a_shortened_file_count_once_in_the_summary(self):
+        self.watcher()
+        self.write({"event": "start"}, *[accepted()] * 4)
+        self.watch.step()
+        self.advance(minutes=5)
+        self.watch.step()
+        text = self.audit.read_text()
+        self.audit.write_text("".join(text.splitlines(keepends=True)[:3]))
+        self.watch.step()
+        self.assertEqual(self.watch.summary("2026-03-02")["accepted"], 4)
+
     def test_old_lines_in_a_replaced_file_are_not_checked_again(self):
         self.watcher(withdrawals={"count": 3, "minutes": 60})
         self.write({"event": "start"}, *[accepted("withdraw_record")] * 3, rejected("wrong_subject"))
@@ -644,7 +706,7 @@ class ReplacedFileTests(WatchCase):
         self.watch.step()
         self.runner.calls.clear()
         text = self.audit.read_text()
-        self.audit.unlink()
+        self.replace()
         self.audit.write_text(text + text.splitlines(keepends=True)[1])
         self.watch.step()
         self.assertEqual(self.kinds(), ["audit_log_rewritten"])
@@ -859,8 +921,48 @@ class DeliveryTests(WatchCase):
             self.advance(seconds=61)
             self.watch.step()
         records = [json.loads(line) for line in (self.base / "watch" / "deliveries.jsonl").read_text().splitlines()]
-        self.assertTrue(records[-1].get("gave_up"))
-        self.assertEqual(len(records), 6)
+        self.assertEqual([r.get("attempt") for r in records[3:]], [1, 2, 3])
+        self.assertNotIn(True, [r["delivered"] for r in records[3:]])
+
+    def test_alerts_from_an_outage_arrive_once_delivery_works_again(self):
+        self.runner.results["fixture-notify"] = [(1, b"")]
+        self.watcher(retry_attempts=2, group_minutes=1)
+        for n in range(8):
+            self.write(rejected("wrong_subject", remote_addr=f"198.51.100.{n}"), accepted("withdraw_record"))
+            self.advance(minutes=2)
+            self.watch.step()
+        self.write({"event": ["fixture"]})
+        for _ in range(180):  # three hours, as run --once would pass them
+            self.advance(minutes=1)
+            self.watcher(retry_attempts=2, group_minutes=1)
+        log = self.base / "watch" / "deliveries.jsonl"
+        late = [r for r in map(json.loads, log.read_text().splitlines()) if r.get("late")]
+        self.assertLess(len(late), 25)  # one try per retry_later_minutes, whatever is waiting
+        self.assertEqual({r["kind"] for r in late},  # each gets its turn
+                         {"token_wrong_identity", "withdrawal_burst", "audit_log_malformed"})
+        self.runner.calls.clear()
+        self.runner.results["fixture-notify"] = [(0, b"")]
+        for _ in range(30):
+            self.advance(minutes=1)
+            self.watcher(retry_attempts=2, group_minutes=1)
+        sent = {message["kind"]: message for message in self.runner.sent()}
+        self.assertEqual(sorted(self.kinds()), ["audit_log_malformed", "token_wrong_identity", "withdrawal_burst"])
+        self.assertEqual(sent["token_wrong_identity"]["grouped"], 8)
+        self.assertEqual(sent["token_wrong_identity"]["severity"], "critical")
+        self.assertIn("2026-03-02T09:02:00Z", sent["token_wrong_identity"]["text"])
+        self.assertIn("alerts.jsonl", sent["token_wrong_identity"]["text"])
+
+    def test_late_alerts_follow_the_next_delivery_that_works(self):
+        self.runner.results["fixture-notify"] = [(1, b""), (0, b"")]
+        self.watcher(retry_attempts=1, retry_later_minutes=600)
+        self.write(rejected("wrong_subject"))
+        self.watch.step()
+        self.advance(minutes=1)
+        self.watch.step()
+        self.assertEqual(len(self.runner.sent()), 1)
+        self.write({"event": ["fixture"]})
+        self.watch.step()
+        self.assertEqual(self.kinds(), ["token_wrong_identity", "audit_log_malformed", "token_wrong_identity"])
 
     def test_close_command_runs_once_on_a_serious_alert_and_is_off_by_default(self):
         self.watcher()

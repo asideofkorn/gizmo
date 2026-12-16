@@ -13,7 +13,7 @@ line too, so one never silences the checks); a line the server never writes; a c
 what the tunnel publishes. The server's user controls every byte of the audit file, so no line or file may
 stop the watcher: _checked keeps only fields of the expected shape. An
 expired token alone never alerts. A daily summary follows each UTC day. Repeated alerts of one kind
-are grouped, failed deliveries are retried, and every attempt is recorded. An optional close command
+are grouped, failed deliveries are retried until one works, and every attempt is recorded. An optional close command
 runs on the most serious alerts. Everything the watcher needs to carry on (what it has read, recent
 counts, grouped alerts, pending deliveries) is kept in its state folder, so restarts and run --once
 behave like one long run.
@@ -35,6 +35,7 @@ import calllog
 
 
 WITHDRAW_TOOLS = {"withdraw_input", "withdraw_record"}
+WRITE_TOOLS = calllog.WRITE_TOOLS | {"capture_image"}  # the call log doesn't list it; everything else counts as a read
 IDENTITY_REASONS = {"wrong_subject", "wrong_client"}  # only reached past the signature, issuer, audience and expiry
 LIVE_EVENTS = {"start", "heartbeat", "remote_request", "remote_other_path"}
 DEFAULTS = {
@@ -47,6 +48,7 @@ DEFAULTS = {
     "group_minutes": 15,
     "retry_attempts": 5,
     "retry_seconds": 60,
+    "retry_later_minutes": 10,  # after retry_attempts, how often an undelivered alert is tried again
     "command_timeout_seconds": 30,
     "close_on": ["token_wrong_identity", "unexpected_network", "tunnel_changed"],
     "close_again_minutes": 60,  # after a close that worked, how long before another alert may close again
@@ -83,6 +85,7 @@ TEXT = {
                      "{other_paths} requests to other paths.",
     "test": "Test alert from gizmo-core-watch: delivery works.",
 }
+SETTINGS = {*DEFAULTS, "audit_log", "state_dir", "alert_command", "close_command", "tunnel_command", "expected_networks"}
 HEAD_BYTES = 4096
 FULL_CHECK_BYTES = 4 * 1024 * 1024
 CLOCK_SLACK = timedelta(seconds=60)
@@ -161,11 +164,18 @@ def load_config(path):
         raise ValueError("The watcher configuration must be a readable JSON file.") from None
     if not isinstance(data, dict):
         raise ValueError("The watcher configuration must be a JSON object.")
+    # A misspelled setting would otherwise leave its check off without a word.
+    unknown = sorted(set(data) - SETTINGS)
+    if unknown:
+        raise ValueError(f"Unknown settings in the watcher configuration: {', '.join(unknown)}. "
+                         f"Known ones: {', '.join(sorted(SETTINGS))}.")
     config = {**DEFAULTS, **data}
     for name in ("reads", "withdrawals", "rejections"):
         limit = data.get(name)
         if limit is not None and not isinstance(limit, dict):
             raise ValueError(f"{name} must look like {{\"count\": 5, \"minutes\": 60}}.")
+        if set(limit or {}) - {"count", "minutes"}:
+            raise ValueError(f"{name} takes only count and minutes.")
         config[name] = {**DEFAULTS[name], **(limit or {})}
         _positive(config[name]["count"], f"{name}.count", whole=True)
         _positive(config[name]["minutes"], f"{name}.minutes")
@@ -241,26 +251,35 @@ class Notifier:
     The command gets the alert as JSON on stdin, and GIZMO_ALERT_KIND, GIZMO_ALERT_SEVERITY and
     GIZMO_ALERT_TEXT in its environment. The first alert of a kind goes out at once; more of that kind
     within group_minutes are held back and sent as one grouped alert when the window ends. It names up to HELD_DETAILS
-    different ones; alerts.jsonl has them all."""
+    different ones; alerts.jsonl has them all. An alert that fails retry_attempts times joins late, at most one message
+    per kind, which is tried every retry_later_minutes and as soon as any other delivery works."""
 
     def __init__(self, config, folder, clock=_now, runner=subprocess.run):
         self.command = config["alert_command"]
         self.group = timedelta(minutes=config["group_minutes"])
         self.attempts, self.retry = config["retry_attempts"], timedelta(seconds=config["retry_seconds"])
+        self.later = timedelta(minutes=config["retry_later_minutes"])
         self.timeout = config["command_timeout_seconds"]
         self.log = Path(folder) / "deliveries.jsonl"
         self.clock, self.runner = clock, runner
         self.windows = {}  # kind -> [window start, alerts held back, up to HELD_DETAILS different ones, whether more]
         self.queue = []  # [message, attempts made, next attempt]
+        self.late = {}  # kind -> [when first raised, alerts undelivered, up to HELD_DETAILS different ones, whether more]
+        self.next_late = clock()
 
     def dump(self):
         return {"windows": {kind: [start.isoformat(), *held] for kind, (start, *held) in self.windows.items()},
-                "queue": [[message, made, due.isoformat()] for message, made, due in self.queue]}
+                "queue": [[message, made, due.isoformat()] for message, made, due in self.queue],
+                "late": [[kind, *entry] for kind, entry in self.late.items()],  # in order
+                "next_late": self.next_late.isoformat()}
 
     def restore(self, data):
         self.windows = {kind: [_time(start), int(held), list(named), bool(more)]
                         for kind, (start, held, named, more) in data["windows"].items() if _time(start)}
         self.queue = [[message, int(made), _time(due) or self.clock()] for message, made, due in data["queue"]]
+        self.late = {kind: [str(first), int(count), list(named), bool(more)]
+                     for kind, first, count, named, more in data.get("late", [])}
+        self.next_late = _time(data.get("next_late")) or self.clock()
 
     def send(self, message, group=True):
         now = self.clock()
@@ -268,16 +287,28 @@ class Notifier:
         if group:
             if not self._end_window(kind, now) and kind in self.windows:
                 window = self.windows[kind]
-                window[1] += 1
-                item = {"text": message["text"], "details": message["details"]}
-                if item not in window[2]:
-                    if len(window[2]) < HELD_DETAILS:
-                        window[2].append(item)
-                    else:
-                        window[3] = True
+                self._hold(window, message)
                 return
             self.windows[kind] = [now, 0, [], False]
         self._attempt([message, 0, now])
+
+    @staticmethod
+    def _hold(entry, message):
+        """Count a message in [when, count, up to HELD_DETAILS different ones, whether more]."""
+        entry[1] += message.get("grouped", 1)
+        item = {"text": message["text"], "details": message["details"]}
+        if item not in entry[2]:
+            if len(entry[2]) < HELD_DETAILS:
+                entry[2].append(item)
+            else:
+                entry[3] = True
+
+    @staticmethod
+    def _combined(kind, opening, count, named, more, now):
+        text = " ".join([opening, *dict.fromkeys(item["text"] for item in named),
+                         *(["There are others: see alerts.jsonl."] if more else [])])
+        return {"kind": kind, "severity": SEVERITY.get(kind, "warning"), "ts": _stamp(now), "text": text,
+                "details": {"alerts": [item["details"] for item in named]}, "grouped": count}
 
     def _end_window(self, kind, now):
         """Send what was held back for this kind if its window is over; returns whether it was over."""
@@ -285,11 +316,8 @@ class Notifier:
         over = now - start >= self.group
         if over and held:
             self.windows[kind] = [now, 0, [], False]
-            text = " ".join([f"{held} more {kind} {'alert' if held == 1 else 'alerts'} since {_stamp(start)}.",
-                             *dict.fromkeys(item["text"] for item in named),
-                             *(["There are others: see alerts.jsonl."] if more else [])])
-            self._attempt([{"kind": kind, "severity": SEVERITY.get(kind, "warning"), "ts": _stamp(now), "text": text,
-                            "details": {"alerts": [item["details"] for item in named]}, "grouped": held}, 0, now])
+            opening = f"{held} more {kind} {'alert' if held == 1 else 'alerts'} since {_stamp(start)}."
+            self._attempt([self._combined(kind, opening, held, named, more, now), 0, now])
         elif over:
             del self.windows[kind]
         return over
@@ -301,22 +329,45 @@ class Notifier:
         due, self.queue = [item for item in self.queue if item[2] <= now], [item for item in self.queue if item[2] > now]
         for item in due:
             self._attempt(item)
+        self._send_late()
+
+    def _send_late(self):
+        """Try the undelivered alerts, stopping at the first that fails: a broken command may take its whole timeout."""
+        for kind in list(self.late):
+            now = self.clock()
+            if now < self.next_late:
+                return
+            first, count, named, more = self.late[kind]
+            opening = f"Delayed: {count} {kind} {'alert' if count == 1 else 'alerts'} since {first} could not be delivered before."
+            if not self._deliver(self._combined(kind, opening, count, named, more, now), {"late": True}):
+                self.late[kind] = self.late.pop(kind)  # the next try starts with another kind
+                self.next_late = now + self.later
+                return
+            del self.late[kind]
 
     def deliver_once(self, message):
         """One attempt, recorded and never retried: for the test alert."""
-        return self._attempt([message, self.attempts - 1, self.clock()], retry=False)
+        return self._deliver(message, {"attempt": 1})
 
-    def _attempt(self, item, retry=True):
+    def _attempt(self, item):
         message, made = item[0], item[1] + 1
+        ok = self._deliver(message, {"attempt": made})
+        now = self.clock()
+        if ok:
+            self.next_late = now  # delivery works, so what is late need not wait
+        elif made < self.attempts:
+            self.queue.append([message, made, now + self.retry])
+        else:
+            if not self.late:
+                self.next_late = now + self.later
+            self._hold(self.late.setdefault(message["kind"], [message["ts"], 0, [], False]), message)
+
+    def _deliver(self, message, record):
+        """Run the operator's command once and record it; returns whether it worked."""
         ok, _, result = _run(self.runner, self.command, self.timeout, json.dumps(message).encode(),
                              {"GIZMO_ALERT_KIND": message["kind"], "GIZMO_ALERT_SEVERITY": message["severity"],
                               "GIZMO_ALERT_TEXT": message["text"]})
-        now = self.clock()
-        gave_up = not ok and made >= self.attempts
-        _append(self.log, {"ts": _stamp(now), "kind": message["kind"], "attempt": made if retry else 1,
-                           "delivered": ok, **({"gave_up": True} if gave_up and retry else {}), **result})
-        if not ok and not gave_up:
-            self.queue.append([message, made, now + self.retry])
+        _append(self.log, {"ts": _stamp(self.clock()), "kind": message["kind"], "delivered": ok, **record, **result})
         return ok
 
 
@@ -447,7 +498,7 @@ class Watcher:
             tool = line.get("tool")
             if tool in WITHDRAW_TOOLS:
                 self._burst("withdrawals", "withdrawal_burst", now)
-            elif tool not in calllog.WRITE_TOOLS and tool != "unknown":
+            elif tool not in WRITE_TOOLS and tool != "unknown":
                 self._burst("reads", "read_burst", now)
 
     # The audit file -----------------------------------------------------------------------------
@@ -522,21 +573,23 @@ class Watcher:
             info = os.fstat(handle.fileno())
             offset = self.state.get("offset", 0)
             # Lines already there when the watcher first sees a file are history: copied and used for
-            # whether the server runs, but not checked. In a file that replaced one it knew, only lines
-            # older than its last pass are. history is "all" or "old" until the file is read to its end.
+            # whether the server runs, but not checked. A file that was replaced, cut short or changed is read
+            # again from its start, skipping lines older than the last pass: the copy has them as they were.
+            # history is "all" or "old" until the file is read to its end.
             since = _time(self.state.get("polled_at"))
             history = self.state.get("history") or ("all" if self.state.get("inode") is None else None)
+            changed = None
             if self.state.get("inode") not in (None, info.st_ino):
-                self._tampered("audit_log_rewritten")
+                changed = "audit_log_rewritten"
+            elif info.st_size < offset:
+                changed = "audit_log_shrank"
+            elif self._altered(handle, offset):
+                changed = "audit_log_rewritten"
+            if changed:
+                self._tampered(changed)
                 offset, history = 0, history or "old"
                 self.state.update(offset=0, head=None, tail=None, digest=None)
                 self.hasher = hashlib.sha256()
-            elif info.st_size < offset:
-                self._tampered("audit_log_shrank")
-                offset = info.st_size
-                self.hasher = self._hash_prefix(handle, offset)
-            elif self._altered(handle, offset):
-                self._tampered("audit_log_rewritten")
             self.state["inode"] = info.st_ino
             data = self._read_range(handle, offset, min(info.st_size - offset, MAX_PASS_BYTES))
             caught_up = offset + len(data) >= info.st_size
@@ -544,24 +597,25 @@ class Watcher:
             if not complete and len(data) == MAX_PASS_BYTES:
                 complete = data  # no server line is this long: take it as a malformed one and move on
             if complete:
-                fd = os.open(self.copy, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
-                try:
-                    os.write(fd, complete)
-                finally:
-                    os.close(fd)
-                self._heard()
-                malformed = 0
+                malformed, kept, fresh = 0, [], []
                 for raw in complete.rstrip(b"\n").split(b"\n"):
                     line, sound = _checked(raw)
                     malformed += not sound
-                    if line is None:
-                        continue
-                    written = _time(line.get("ts"))
-                    if history == "all" or (history and since and written and written < since - CLOCK_SLACK):
-                        if line.get("event") in LIVE_EVENTS | {"stop"}:
-                            self.running = line["event"] != "stop"
-                    else:
+                    written = _time(line.get("ts")) if line else None
+                    old = history == "old" and since and written and written < since - CLOCK_SLACK
+                    if not (old and sound):
+                        kept.append(raw + b"\n")
+                    if line is not None and not old:  # a stop among old lines is not the server's latest word
+                        fresh.append(line)
+                if kept:
+                    with open(self.copy, "ab", opener=lambda path, flags: os.open(path, flags, 0o600)) as copy:
+                        copy.write(b"".join(kept))
+                    self._heard()
+                for line in fresh:
+                    if history != "all":
                         self.observe(line, since)
+                    elif line.get("event") in LIVE_EVENTS | {"stop"}:
+                        self.running = line["event"] != "stop"
                 if malformed and history != "all":
                     self.alert("audit_log_malformed", count=malformed)
             self.hasher.update(complete)
