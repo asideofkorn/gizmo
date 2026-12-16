@@ -80,7 +80,16 @@ class Snapshot(dict):
         """Read an earlier version of a file on this workspace snapshot's lineage."""
         if not self._store._ancestor(revision, self._revision):
             raise ValueError("Source revision is outside this workspace history.")
-        return self._store._blob(revision, _path(path))
+        path = _path(path)
+        if revision == self._revision or path in self._changes or path in self._fetched or "\n" in path:
+            return self._store._blob(revision, path)
+        # Callers compare the cited version with the current one, so read both in one Git call.
+        found = self._store._batch([(revision, path), (self._revision, path)])
+        if (self._revision, path) in found:
+            self._fetched[path] = found[self._revision, path]
+        if (revision, path) not in found:
+            raise FileNotFoundError(path)
+        return found[revision, path]
 
     def paths(self, prefix=""):
         if prefix:
@@ -112,7 +121,9 @@ class Snapshot(dict):
             return self._changes[path]
         if path in self._fetched:
             return self._fetched[path]
-        return self._store._blob(self._revision, path)
+        # A committed file never changes, so a snapshot reads each one from Git at most once.
+        self._fetched[path] = self._store._blob(self._revision, path)
+        return self._fetched[path]
 
     def prefetch(self, paths):
         """Read the given committed files in one Git call; later read_bytes calls are served from memory."""
