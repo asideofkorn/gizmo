@@ -66,6 +66,7 @@ class Snapshot(dict):
         self._revision = revision
         self._changes = {}
         self._listing = None
+        self._fetched = {}
         self.receipt_edits = {}
 
     def source_revision(self, path):
@@ -109,7 +110,16 @@ class Snapshot(dict):
             if self._changes[path] is None:
                 raise FileNotFoundError(path)
             return self._changes[path]
+        if path in self._fetched:
+            return self._fetched[path]
         return self._store._blob(self._revision, path)
+
+    def prefetch(self, paths):
+        """Read the given committed files in one Git call; later read_bytes calls are served from memory."""
+        # A newline would end the batch line early, so such a path keeps its single-file read.
+        wanted = sorted({_path(p) for p in paths if p not in self._changes and p not in self._fetched and "\n" not in p})
+        if wanted:
+            self._fetched.update(self._store._blobs(self._revision, wanted))
 
     def read_json(self, path):
         return json.loads(self.read_bytes(path))
@@ -158,6 +168,22 @@ class Store:
         if blob.returncode:
             raise FileNotFoundError(path)
         return blob.stdout
+
+    @request_metrics.measured("blob", "blob_reads")
+    def _blobs(self, rev, paths):
+        """Read many files at one revision with a single Git call. Missing paths and non-files are left out."""
+        out = self._git("cat-file", "--batch", data="".join(f"{rev}:{path}\n" for path in paths).encode()).stdout
+        found, at = {}, 0
+        for path in paths:
+            end = out.index(b"\n", at)
+            header, at = out[at:end].split(b" "), end + 1
+            if header[-1] in (b"missing", b"ambiguous"):
+                continue  # "<name> missing": no content follows, and the name may hold spaces
+            size = int(header[2])
+            if header[1] == b"blob":
+                found[path] = out[at:at + size]
+            at += size + 1
+        return found
 
     def _check_workspace(self):
         entry = self._git("ls-tree", "HEAD", "--", ".gizmo-workspace", check=False)
