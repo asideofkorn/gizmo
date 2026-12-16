@@ -311,5 +311,16 @@ class SocketIdentityTests(unittest.TestCase):
             server.close()
 
 
+class ServiceFileTests(unittest.TestCase):
+    def test_service_files_are_well_formed(self):
+        """plutil accepts '--' inside an XML comment; Python's plistlib and other parsers refuse the whole file."""
+        import plistlib
+        files = sorted((Path(__file__).resolve().parents[2] / "ops").glob("*.plist"))
+        self.assertTrue(files)
+        for path in files:
+            with self.subTest(path.name), path.open("rb") as stream:
+                self.assertEqual(plistlib.load(stream)["Label"], path.stem)
+
+
 if __name__ == "__main__":
     unittest.main()
