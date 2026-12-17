@@ -49,7 +49,8 @@ def exif_block(taken="2026:11:02 14:05:09", offset="+02:00", gps=True, device=Tr
         inner[0x9286] = comment
     if gps:
         where = exif.get_ifd(0x8825)
-        where.update({1: "S", 2: (33.0, 51.0, 54.0), 3: "W", 4: (70.0, 39.0, 0.0), 0x1F: 8.0})
+        where.update(gps if isinstance(gps, dict) else
+                     {1: "S", 2: (33.0, 51.0, 54.0), 3: "W", 4: (70.0, 39.0, 0.0), 0x1F: 8.0})
     return exif.tobytes()
 
 
@@ -422,6 +423,27 @@ class GetUploadTests(UploadCase):
         description = write._tool_manager._tools["create_upload_link"].description
         for words in ("never invent one", "never guess", "Give the user the link first", "offer once"):
             self.assertIn(words, description)
+
+
+class RemoteTests(UploadCase):
+    def test_the_write_scope_makes_links_and_records_the_named_oauth_client(self):
+        remote_gateway = gizmo_core.load("remote_gateway")
+        servers = remote_gateway.build_servers(self.root)
+        self.assertIn("create_upload_link", servers["gizmo.write"]._tool_manager._tools)
+        self.assertNotIn("create_upload_link", servers["gizmo.read"]._tool_manager._tools)
+        self.assertIn("get_upload", servers["gizmo.read"]._tool_manager._tools)
+        names = remote_gateway.client_names(["client-fict-1=Phone assistant"], ["client-fict-1"])
+        with self.assertRaises(ValueError):
+            remote_gateway.client_names(["client-other=Anything"], ["client-fict-1"])
+        provenance = gizmo_core.load("provenance")
+        with mock.patch.dict(upload_tools.CLIENT_NAMES, names):
+            token = provenance.CLIENT.set({"saved_by": "fictional-client 1.0", "oauth_client": "client-fict-1"})
+            try:
+                made = self.core.create_upload_link()
+            finally:
+                provenance.CLIENT.reset(token)
+        record = self.core.get_upload(made["upload_id"])
+        self.assertEqual((record["app"], record["oauth_client"]), ("Phone assistant", "client-fict-1"))
 
 
 class PrivacyTests(UploadCase):

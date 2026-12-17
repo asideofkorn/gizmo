@@ -119,8 +119,8 @@ REMOTE_DESCRIPTIONS = {
     "capture_image": (("original bytes up to 20 MiB. Send the original file as uploaded: don't resize, compress or "
                        "convert it first.",
                        "original bytes. A request over this connection carries at most 256 KiB, so only images up to "
-                       "about 180 KB fit; for a larger original, tell the user to save it through a local Gizmo "
-                       "connection rather than shrinking it."),
+                       "about 180 KB fit; for a larger original, give the user a link with create_upload_link "
+                       "rather than shrinking it."),
                       ("Prefer path (an absolute local path, such as a chat upload): the local relay reads the "
                        "file and sends its bytes, so they never pass through you. Otherwise supply inline "
                        "standard base64.",

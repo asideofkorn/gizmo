@@ -257,6 +257,28 @@ def read(raw, mime_type, filename=None, width=None, height=None):
     return found
 
 
+_POINT = re.compile(r"\s*(?:geo:)?\s*(-?\d{1,3}(?:\.\d+)?)\s*,\s*(-?\d{1,3}(?:\.\d+)?)\s*\Z", re.IGNORECASE)
+
+
+def point(text):
+    """(latitude, longitude) from "LAT,LON" or a geo:LAT,LON key, or None."""
+    match = _POINT.match(text) if isinstance(text, str) else None
+    if not match:
+        return None
+    latitude, longitude = float(match.group(1)), float(match.group(2))
+    if not (-90 <= latitude <= 90 and -180 <= longitude <= 180):
+        return None
+    return latitude, longitude
+
+
+def distance_km(a, b):
+    """Great-circle distance between two (latitude, longitude) points."""
+    from math import asin, cos, radians, sin, sqrt
+    lat1, lon1, lat2, lon2 = map(radians, (*a, *b))
+    h = sin((lat2 - lat1) / 2) ** 2 + cos(lat1) * cos(lat2) * sin((lon2 - lon1) / 2) ** 2
+    return 2 * 6371.0088 * asin(min(1.0, sqrt(h)))
+
+
 def without_position(metadata):
     """The metadata for a search result: says a position exists, leaves the coordinates to an exact read."""
     if not isinstance(metadata, dict) or "position" not in metadata:

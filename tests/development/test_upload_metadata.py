@@ -121,5 +121,53 @@ class SavedMetadataTests(UploadCase):
         self.assertEqual(row["person_says"]["origin"], "received_or_saved")
 
 
+class PhotoSearchTests(UploadCase):
+    def setUp(self):
+        super().setUp()
+        far = {1: "N", 2: (10.0, 0.0, 0.0), 3: "E", 4: (20.0, 0.0, 0.0)}
+        self.ids = {}
+        for operation_id, raw, title in (
+                ("op-photo-a", jpeg(exif_block()), "Fictional valve photo"),
+                ("op-photo-b", jpeg(exif_block(taken="2026:12:10 08:00:00", gps=far)), "Fictional gate photo"),
+                ("op-photo-c", png(), "Fictional sketch")):
+            saved = self.core.capture_image(operation_id, self.core.discover()["revision"],
+                                            "image/png" if raw.startswith(b"\x89PNG") else "image/jpeg",
+                                            data_base64=base64.b64encode(raw).decode(), title=title)
+            self.ids[operation_id[-1]] = saved["result"]["source_id"]
+
+    def found(self, query="*", **filters):
+        return [m["source_id"] for m in self.core.get_context(query, **filters)["matches"]]
+
+    def test_filter_by_when_a_photo_was_taken(self):
+        self.assertEqual(self.found(taken_after="2026-11-01", taken_before="2026-11-30"), [self.ids["a"]])
+        self.assertEqual(self.found(taken_after="2026-12-01"), [self.ids["b"]])
+        self.assertEqual(self.found(taken_before="2026-01-01"), [])
+        with self.assertRaisesRegex(ValueError, "YYYY-MM-DD"):
+            self.found(taken_after="last week")
+
+    def test_filter_by_distance_from_a_point(self):
+        result = self.core.get_context("*", near="-33.87,-70.65", within_km=2)
+        match, = result["matches"]
+        self.assertEqual(match["source_id"], self.ids["a"])
+        self.assertLess(match["distance_km"], 2)
+        self.assertEqual(match["file_metadata"]["position"]["present"], True)
+        self.assertNotIn("-33.865", json.dumps(result))
+        self.assertEqual(self.found(near="-33.87,-70.65", within_km=0.1), [])
+        self.assertEqual(set(self.found(near="0,0", within_km=20000)), {self.ids["a"], self.ids["b"]})
+
+    def test_filter_by_distance_from_a_saved_place(self):
+        revision = self.core.discover()["revision"]
+        place = self.core.capture_entity("op-place-1", "Fictional workshop", [self.ids["a"]], revision, kind="place",
+                                         keys=["geo:-33.866,-70.651"])["result"]["entity_id"]
+        self.assertEqual(self.found(near=place), [self.ids["a"]])
+        plain = self.core.capture_entity("op-place-2", "Fictional cabin", [self.ids["a"]],
+                                         self.core.discover()["revision"], kind="place")["result"]["entity_id"]
+        with self.assertRaisesRegex(ValueError, "no coordinates"):
+            self.found(near=plain)
+
+    def test_query_words_narrow_the_filtered_photos(self):
+        self.assertEqual(self.found("gate", near="0,0", within_km=20000), [self.ids["b"]])
+
+
 if __name__ == "__main__":
     unittest.main()

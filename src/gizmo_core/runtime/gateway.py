@@ -52,7 +52,10 @@ DESCRIPTIONS = {
         "Find matching workspace records. Input matches carry passages (line number and text) and "
         "matched_terms/missing_terms. Status partial means no record matched every topic term: report "
         "the miss instead of substituting a near match. To read a saved input in full, use its exact "
-        'receipt source_id as query and domain="inputs". Label excerpts and passages as such.'
+        'receipt source_id as query and domain="inputs". Label excerpts and passages as such. '
+        "For photos, filter by when they were taken (taken_after, taken_before: YYYY-MM-DD) and by distance "
+        '(near: "LAT,LON" or a saved place with a geo:LAT,LON key, within_km); with a filter, query "*" matches '
+        "every photo that passes it. A result says whether a position exists; read it exactly only when needed."
     ),
     "get_capture_skill": (
         "Read Gizmo's capture skill: how to save a source exactly, with its URL, every link's full target, "

@@ -328,13 +328,22 @@ class Core(UploadTools):
                 and "AGENTS.md" in state.paths("AGENTS.md")
                 and b"personal/inventory/AGENTS.md" in state.read_bytes("AGENTS.md"))
 
-    def get_context(self, query: str, domain: str = "all", limit: int = 20, offset: int = 0) -> dict[str, Any]:
-        """Find candidate records and linked observations inside the configured workspace."""
+    def get_context(self, query: str, domain: str = "all", limit: int = 20, offset: int = 0,
+                    taken_after: str | None = None, taken_before: str | None = None, near: str | None = None,
+                    within_km: float | None = None) -> dict[str, Any]:
+        """Find candidate records and linked observations inside the configured workspace.
+
+        Photo filters search saved images by what they say about themselves: taken_after and taken_before are
+        YYYY-MM-DD dates (inclusive, the local date the photo was taken); near is "LAT,LON" or the ID of a saved
+        place whose handle has a geo:LAT,LON key, with within_km (default 1). With a filter, query "*" matches
+        every photo that passes it. Results say whether a position exists; an exact read returns it."""
         _required(query, "query")
         if type(limit) is not int or not 1 <= limit <= 100 or type(offset) is not int or offset < 0:
             raise ValueError("Use limit 1–100 and a nonnegative offset.")
         domain = _domain(domain)
         revision, state = self.store.read()
+        if any(value is not None for value in (taken_after, taken_before, near, within_km)):
+            return self._photo_search(state, revision, query, limit, offset, taken_after, taken_before, near, within_km)
         # Exact contract queries use query_domain. This bridge lets ordinary discovery/search
         # find those records without treating legacy notes as validated contract instances.
         evolution = self._evolution() if self._has_evolution() else None
@@ -489,6 +498,73 @@ class Core(UploadTools):
             result["truncated"] = True
         if any(row.get("open_identity") for row in matches):
             result["identity_note"] = IDENTITY_NOTE
+        return result
+
+    def _photo_search(self, state, revision, query, limit, offset, taken_after, taken_before, near, within_km):
+        """Saved images filtered by when they were taken and how far from a point or saved place."""
+        for value, name in ((taken_after, "taken_after"), (taken_before, "taken_before")):
+            if value is None:
+                continue
+            valid = isinstance(value, str) and len(value) == 10
+            try:
+                valid = valid and bool(date.fromisoformat(value))
+            except ValueError:
+                valid = False
+            if not valid:
+                raise ValueError(f"Give {name} as a YYYY-MM-DD date.")
+        center = None
+        if near is not None:
+            center = file_metadata.point(near)
+            if center is None:
+                place = entity_domain.canonical(state, near.strip()) if isinstance(near, str) else None
+                keys = entity_domain.active(state).get(place, {}).get("keys", []) if place else []
+                center = next((file_metadata.point(k) for k in keys if k.startswith("geo:") and file_metadata.point(k)), None)
+                if place is None:
+                    raise ValueError("near is \"LAT,LON\" or the ID of a saved place.")
+                if center is None:
+                    raise ValueError("That place has no coordinates: add a geo:LAT,LON key to it with "
+                                     "correct_entity, or give near as \"LAT,LON\".")
+        if within_km is not None and (not isinstance(within_km, (int, float)) or not 0 < within_km <= 20000):
+            raise ValueError("within_km is a distance above 0, at most 20000.")
+        if within_km is not None and center is None:
+            raise ValueError("within_km needs near.")
+        radius = within_km if within_km is not None else 1.0
+        topic = _terms(query) - GENERIC_TERMS if query.strip() != "*" else set()
+        found = []
+        for row in state.get("inputs", {}).values():
+            read = row.get("file_metadata") or {}
+            if not read:
+                continue
+            day = (read.get("taken") or "")[:10]
+            if (taken_after or taken_before) and not day:
+                continue
+            if (taken_after and day < taken_after) or (taken_before and day > taken_before):
+                continue
+            distance = None
+            if center is not None:
+                position = read.get("position")
+                if not position:
+                    continue
+                distance = file_metadata.distance_km(center, (position["latitude"], position["longitude"]))
+                if distance > radius:
+                    continue
+            words = _terms(" ".join([row["title"], row["author"], *row["tags"], row.get("filename") or ""]))
+            if topic and not topic & words:
+                continue
+            match = {**_brief(row), "domain": "inputs", "sensitivity": row.get("sensitivity", "normal"),
+                     "file_metadata": file_metadata.without_position(read),
+                     **({"upload_id": row["upload_id"]} if row.get("upload_id") else {})}
+            if distance is not None:
+                match["distance_km"] = round(distance, 2)
+            found.append((distance if distance is not None else 0, read.get("taken") or "", match))
+        found.sort(key=lambda item: (item[0], item[1], item[2]["source_id"]))
+        page = [match for *_, match in found[offset:offset + limit]]
+        result = {"revision": revision, "status": "candidates" if page else "no_match", "matches": page,
+                  "capabilities": self._capabilities(), "total_candidates_at_least": len(found), "offset": offset,
+                  "limit": limit, "next_offset": offset + limit if len(found) > offset + limit else None,
+                  "scope_note": ("Saved images whose own metadata passes the filters; a photo without a date or "
+                                 "position can't match them. Metadata is evidence, not proof."),
+                  "next_step": "An exact read, get_context(query=source_id, domain=\"inputs\"), returns a photo's position."}
         return result
 
     def _known_id(self, state, revision, query):
