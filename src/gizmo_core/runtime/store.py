@@ -100,6 +100,8 @@ class Snapshot(dict):
         _path(path)
         if path in self._changes:
             return self._changes[path] is not None
+        if path in self._fetched:
+            return True
         if self._listing is not None:
             return path in self._listing
         return self._store._git("cat-file", "-e", f"{self._revision}:{path}", check=False).returncode == 0

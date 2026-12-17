@@ -14,8 +14,13 @@ import recipes
 
 
 def _tables(snapshot):
-    paths = set(snapshot.paths("personal/recipes"))
     required = {name: f"personal/recipes/{name}.json" for name in recipes.TABLES}
+    if hasattr(snapshot, "prefetch"):
+        # Read the tables together and check them by name, rather than listing the whole workspace.
+        snapshot.prefetch(required.values())
+        paths = {path for path in required.values() if snapshot.exists(path)}
+    else:
+        paths = set(snapshot.paths("personal/recipes"))
     if not paths.intersection(required.values()):
         return None
     state = {}
