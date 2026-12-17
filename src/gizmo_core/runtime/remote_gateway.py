@@ -33,6 +33,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import stat
 import sys
 import time
@@ -487,8 +488,9 @@ class AuditFile:
     """Appends the content-free audit lines to a file a watcher reads as another OS user.
 
     The file is set to 0640 whatever the umask, so a group the watcher belongs to can read it; it is
-    never rewritten or rotated, since the watcher treats a shrink or rewrite as tampering. Writing never
-    fails a request."""
+    never rewritten or rotated, since the watcher treats a shrink or rewrite as tampering. Each line has a
+    random line_id, so no two are the same and the watcher, which skips lines it has already copied when a file
+    is replaced, can't take a new one for an old one. Writing never fails a request."""
 
     def __init__(self, path, clock=None):
         self.path = Path(path).expanduser()
@@ -496,11 +498,12 @@ class AuditFile:
         self._warned = self._mode_set = False
 
     def write(self, event):
-        line = {"v": 1, "ts": self.clock().strftime("%Y-%m-%dT%H:%M:%SZ"), **event}
+        line = {"v": 1, "ts": self.clock().strftime("%Y-%m-%dT%H:%M:%SZ"), **event, "line_id": secrets.token_hex(8)}
         try:
             fd = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o640)
             try:
-                if not self._mode_set:
+                # An empty file is a new one: someone may have moved the old one away while the server runs.
+                if not self._mode_set or not os.fstat(fd).st_size:
                     self._mode_set = True
                     try:
                         os.fchmod(fd, 0o640)  # the umask may have removed the group's read permission

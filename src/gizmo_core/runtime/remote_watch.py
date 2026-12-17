@@ -96,6 +96,7 @@ FULL_CHECK_BYTES = 4 * 1024 * 1024
 CLOCK_SLACK = timedelta(seconds=60)
 MAX_PASS_BYTES = 16 * 1024 * 1024  # read per pass; the next pass carries on from there
 MAX_TEXT = 200
+MAX_KEEP_DAYS = 36500
 SUMMARY_NAMES = 50  # different clients, tools or reasons counted by name in a summary; the rest are "other"
 HELD_DETAILS = 5  # different alerts named in one grouped message
 TEXT_FIELDS = ("event", "reason", "outcome", "method", "tool", "client_id", "http_method")
@@ -194,6 +195,8 @@ def load_config(path):
     for name, default in DEFAULTS.items():
         if isinstance(default, int):
             _positive(config[name], name, whole=name in ("retry_attempts", "keep_days"))
+    if config["keep_days"] > MAX_KEEP_DAYS:
+        raise ValueError(f"keep_days can be at most {MAX_KEEP_DAYS}.")
     allowed = set(SEVERITY) - {"endpoint_closed", "endpoint_close_failed", "daily_summary", "test"}
     if not isinstance(config["close_on"], list) or not all(isinstance(k, str) and k in allowed for k in config["close_on"]):
         raise ValueError(f"close_on must be a list of alerts from: {', '.join(sorted(allowed))}.")
@@ -206,9 +209,13 @@ def load_config(path):
             raise ValueError(f"{name} must be a list of program and arguments, run without a shell.")
     if not config.get("alert_command"):
         raise ValueError("Name an alert_command: the program that delivers alerts to you.")
+    networks = config.get("expected_networks")
     try:
-        config["networks"] = [ipaddress.ip_network(n, strict=False) for n in config.get("expected_networks") or []]
-    except (TypeError, ValueError):
+        # ip_network also takes numbers, and an empty string would leave the check off.
+        if networks is not None and not (isinstance(networks, list) and all(isinstance(n, str) for n in networks)):
+            raise ValueError
+        config["networks"] = [ipaddress.ip_network(n, strict=False) for n in networks or []]
+    except ValueError:
         raise ValueError("expected_networks must be a list of networks such as 192.0.2.0/24.") from None
     return config
 
@@ -444,6 +451,9 @@ class Watcher:
             self._heard()
         self.next_tunnel = _time(self.state.get("next_tunnel")) or clock()
         self.closed_at = _time(self.state.get("closed_at"))
+        due = self.state.get("close_due")  # a serious alert that came after this pass's close had failed
+        self.close_due = due if isinstance(due, str) and due in SEVERITY else None
+        self.close_tried = False  # in this pass
         self.hasher = None  # SHA-256 of everything read so far; rebuilt from the file after a restart
         self.next_verify = clock()
         self.behind = False  # whether the last pass left lines unread
@@ -467,7 +477,7 @@ class Watcher:
     def _save(self):
         self.state.update(running=self.running, stopped=self.stopped, silent=self.silent, unreadable=self.unreadable,
                           last_line=self.last_line, next_tunnel=self.next_tunnel.isoformat(),
-                          closed_at=self.closed_at.isoformat() if self.closed_at else None,
+                          closed_at=self.closed_at.isoformat() if self.closed_at else None, close_due=self.close_due,
                           bursts={name: [[at.isoformat(), amount] for at, amount in window]
                                   for name, window in self.windows.items()},
                           notifier=self.notifier.dump())
@@ -488,17 +498,27 @@ class Watcher:
                    "text": text or TEXT[kind].format(**details), "details": details}
         self.alerts.record(message)
         self.notifier.send(message, group=kind not in ("daily_summary", "test"))
-        close = self.config.get("close_command")
-        recent = self.closed_at and now - self.closed_at < timedelta(minutes=self.config["close_again_minutes"])
-        if close and kind in self.config["close_on"] and not recent:
-            # Once per close_again_minutes: the operator reopens the endpoint. A close that failed is
-            # tried again on the next serious alert.
-            ok, _, result = _run(self.runner, close, self.config["command_timeout_seconds"])
-            if ok:
-                self.closed_at = now
-            self.closes.record({"ts": _stamp(now), "trigger": kind, **result})
-            self.alert("endpoint_closed" if ok else "endpoint_close_failed", trigger=kind)
+        if kind in self.config["close_on"]:
+            self._close(kind)
         return message
+
+    def _close(self, kind):
+        """Run the close command, once per close_again_minutes: the operator reopens the endpoint. One that failed is
+        tried again for the next serious alert, but at most once a pass, since a hung one takes its whole timeout."""
+        now = self.clock()
+        close = self.config.get("close_command")
+        if not close or (self.closed_at and now - self.closed_at < timedelta(minutes=self.config["close_again_minutes"])):
+            self.close_due = None
+            return
+        if self.close_tried:
+            self.close_due = kind
+            return
+        self.close_tried, self.close_due = True, None
+        ok, _, result = _run(self.runner, close, self.config["command_timeout_seconds"])
+        if ok:
+            self.closed_at = now
+        self.closes.record({"ts": _stamp(now), "trigger": kind, **result})
+        self.alert("endpoint_closed" if ok else "endpoint_close_failed", trigger=kind)
 
     def _burst(self, name, kind, now, amount=1):
         limit = self.config[name]
@@ -787,9 +807,12 @@ class Watcher:
 
     def step(self):
         """One pass: the file, the silence check, the tunnel, the summary and pending deliveries."""
+        self.close_tried = False
         self.poll()
         self._silence()
         self.check_tunnel()
+        if self.close_due and not self.close_tried:
+            self._close(self.close_due)
         self._daily()
         self.notifier.tick()
         self._save()
