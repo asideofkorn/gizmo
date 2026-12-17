@@ -12,7 +12,8 @@ silent, shrinking or being rewritten; a server that stopped and stays stopped (i
 line too, so one never silences the checks); a line the server never writes; a change in
 what the tunnel publishes. The server's user controls every byte of the audit file, so no line or file may
 stop the watcher: _checked keeps only fields of the expected shape. An
-expired token alone never alerts. A daily summary follows each UTC day. Repeated alerts of one kind
+expired token alone never alerts. A daily summary follows each UTC day. What the watcher keeps is in one file a
+day, limited in size and number. Repeated alerts of one kind
 are grouped, failed deliveries are retried until one works, and every attempt is recorded. An optional close command
 runs on the most serious alerts. Everything the watcher needs to carry on (what it has read, recent
 counts, grouped alerts, pending deliveries) is kept in its state folder, so restarts and run --once
@@ -20,7 +21,7 @@ behave like one long run.
 """
 import argparse
 from collections import Counter, defaultdict, deque
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 import hashlib
 import ipaddress
 import json
@@ -52,12 +53,14 @@ DEFAULTS = {
     "command_timeout_seconds": 30,
     "close_on": ["token_wrong_identity", "unexpected_network", "tunnel_changed"],
     "close_again_minutes": 60,  # after a close that worked, how long before another alert may close again
+    "keep_days": 90,  # how many daily files of each kind stay in the state folder
+    "day_megabytes": 64,  # the most one of them may hold; more audit lines are still checked, but not copied
     "verify_minutes": 5,  # how often a large audit log is compared in full; a small one is at every pass
 }
 SEVERITY = {
     "token_wrong_identity": "critical", "unexpected_network": "critical", "withdrawal_burst": "critical",
     "audit_log_shrank": "critical", "audit_log_rewritten": "critical", "tunnel_changed": "critical",
-    "audit_log_unreadable": "critical", "audit_log_malformed": "critical", "caller_unknown": "warning",
+    "audit_copy_full": "critical", "audit_log_unreadable": "critical", "audit_log_malformed": "critical", "caller_unknown": "warning",
     "read_burst": "warning", "rejection_flood": "warning", "audit_log_stopped": "warning",
     "server_stopped": "warning",
     "tunnel_check_failed": "warning", "endpoint_closed": "critical", "endpoint_close_failed": "critical",
@@ -70,6 +73,8 @@ TEXT = {
                       "expected networks. Check --trusted-proxy-header.",
     "audit_log_unreadable": "The watcher can't read the audit log, so it can't see what reaches Gizmo.",
     "audit_log_malformed": "The audit log gained lines the server never writes ({count}). It may have been tampered with.",
+    "audit_copy_full": "The watcher's copy of today's audit lines is full ({megabytes} MB). More lines today are checked, "
+                       "but not kept.",
     "read_burst": "{count} reads within {minutes} minutes, above the limit.",
     "withdrawal_burst": "{count} withdrawals within {minutes} minutes, above the limit.",
     "rejection_flood": "{count} rejected requests within {minutes} minutes, above the limit.",
@@ -91,6 +96,7 @@ FULL_CHECK_BYTES = 4 * 1024 * 1024
 CLOCK_SLACK = timedelta(seconds=60)
 MAX_PASS_BYTES = 16 * 1024 * 1024  # read per pass; the next pass carries on from there
 MAX_TEXT = 200
+SUMMARY_NAMES = 50  # different clients, tools or reasons counted by name in a summary; the rest are "other"
 HELD_DETAILS = 5  # different alerts named in one grouped message
 TEXT_FIELDS = ("event", "reason", "outcome", "method", "tool", "client_id", "http_method")
 COUNT_FIELDS = ("unverified_left_out", "other_left_out")
@@ -151,6 +157,12 @@ def _checked(raw):
     return line, sound
 
 
+def _name(counted, name):
+    """The key to count name under: the server's user could otherwise invent names without end."""
+    name = name or "unknown"
+    return name if name in counted or len(counted) < SUMMARY_NAMES else "other"
+
+
 def _positive(value, name, whole=False):
     if isinstance(value, bool) or not isinstance(value, int if whole else (int, float)) or not 0 < value < 10**6:
         raise ValueError(f"{name} must be a {'whole ' if whole else ''}number above 0.")
@@ -181,7 +193,7 @@ def load_config(path):
         _positive(config[name]["minutes"], f"{name}.minutes")
     for name, default in DEFAULTS.items():
         if isinstance(default, int):
-            _positive(config[name], name, whole=name == "retry_attempts")
+            _positive(config[name], name, whole=name in ("retry_attempts", "keep_days"))
     allowed = set(SEVERITY) - {"endpoint_closed", "endpoint_close_failed", "daily_summary", "test"}
     if not isinstance(config["close_on"], list) or not all(isinstance(k, str) and k in allowed for k in config["close_on"]):
         raise ValueError(f"close_on must be a list of alerts from: {', '.join(sorted(allowed))}.")
@@ -201,18 +213,24 @@ def load_config(path):
     return config
 
 
-def check_separation(config, uid=None):
-    """Refuse to run as the server's user, or with a state folder others could read or change."""
+def check_separation(config, uid=None, known=False):
+    """Refuse to run as the server's user, or with a state folder others could read or change. known says the watcher
+    has read this log before: then a missing log is for it to report, not a reason to refuse."""
     uid = os.geteuid() if uid is None else uid
-    audit = Path(config["audit_log"]).expanduser()
+    check_state_dir(config, uid)
     try:
-        owner = os.stat(audit).st_uid
+        info = os.lstat(Path(config["audit_log"]).expanduser())
     except OSError:
+        if known:
+            return
         raise ValueError("The audit log can't be read; start serve-http with --audit-log first.") from None
-    if owner == uid:
+    if stat.S_ISLNK(info.st_mode):
+        if known:
+            return
+        raise ValueError("audit_log must name the file itself, not a link to it.")
+    if info.st_uid == uid:
         raise PermissionError("Run the watcher as a different OS user from the server: this user owns the "
                               "audit log, so it could change the evidence.")
-    check_state_dir(config, uid)
 
 
 def check_state_dir(config, uid=None):
@@ -225,12 +243,40 @@ def check_state_dir(config, uid=None):
                               "and others (chmod 700).")
 
 
-def _append(path, line):
-    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
-    try:
-        os.write(fd, (json.dumps(line, ensure_ascii=True, sort_keys=True) + "\n").encode("ascii"))
-    finally:
-        os.close(fd)
+class DayFiles:
+    """Lines kept in the state folder, one file for each UTC day they arrived (name-YYYY-MM-DD.jsonl). Each holds up to
+    day_megabytes, and only the newest keep_days stay: whoever controls the audit file can't fill the disk."""
+
+    def __init__(self, folder, name, config, clock=_now):
+        self.folder, self.name, self.clock = Path(folder), name, clock
+        self.limit, self.keep = int(config["day_megabytes"] * 1024 * 1024), config["keep_days"]
+
+    def files(self, since=""):
+        """Oldest first, from the day since on."""
+        days = "[0-9]" * 4 + "-" + "[0-9]" * 2 + "-" + "[0-9]" * 2
+        return [path for path in sorted(self.folder.glob(f"{self.name}-{days}.jsonl")) if path.stem[-10:] >= since]
+
+    def add(self, data):
+        """Append complete lines; returns whether all of them fitted."""
+        path = self.folder / f"{self.name}-{self.clock():%Y-%m-%d}.jsonl"
+        new = not path.exists()
+        with open(path, "ab", opener=lambda name, flags: os.open(name, flags, 0o600)) as handle:
+            room = max(0, self.limit - os.fstat(handle.fileno()).st_size)
+            handle.write(data if len(data) <= room else data[:data.rfind(b"\n", 0, room) + 1])
+        if new:
+            for old in self.files()[:-self.keep]:
+                if old != path:
+                    old.unlink()
+        return len(data) <= room
+
+    def record(self, line):
+        return self.add((json.dumps(line, ensure_ascii=True, sort_keys=True) + "\n").encode("ascii"))
+
+    def lines(self, since=""):
+        for path in self.files(since):
+            with open(path, "rb") as handle:
+                for raw in handle:
+                    yield raw.rstrip(b"\n")
 
 
 def _run(runner, command, timeout, payload=None, env=None):
@@ -251,7 +297,7 @@ class Notifier:
     The command gets the alert as JSON on stdin, and GIZMO_ALERT_KIND, GIZMO_ALERT_SEVERITY and
     GIZMO_ALERT_TEXT in its environment. The first alert of a kind goes out at once; more of that kind
     within group_minutes are held back and sent as one grouped alert when the window ends. It names up to HELD_DETAILS
-    different ones; alerts.jsonl has them all. An alert that fails retry_attempts times joins late, at most one message
+    different ones; the alerts files have them all. An alert that fails retry_attempts times joins late, at most one message
     per kind, which is tried every retry_later_minutes and as soon as any other delivery works."""
 
     def __init__(self, config, folder, clock=_now, runner=subprocess.run):
@@ -260,7 +306,7 @@ class Notifier:
         self.attempts, self.retry = config["retry_attempts"], timedelta(seconds=config["retry_seconds"])
         self.later = timedelta(minutes=config["retry_later_minutes"])
         self.timeout = config["command_timeout_seconds"]
-        self.log = Path(folder) / "deliveries.jsonl"
+        self.log = DayFiles(folder, "deliveries", config, clock)
         self.clock, self.runner = clock, runner
         self.windows = {}  # kind -> [window start, alerts held back, up to HELD_DETAILS different ones, whether more]
         self.queue = []  # [message, attempts made, next attempt]
@@ -306,7 +352,7 @@ class Notifier:
     @staticmethod
     def _combined(kind, opening, count, named, more, now):
         text = " ".join([opening, *dict.fromkeys(item["text"] for item in named),
-                         *(["There are others: see alerts.jsonl."] if more else [])])
+                         *(["There are others: see the alerts files."] if more else [])])
         return {"kind": kind, "severity": SEVERITY.get(kind, "warning"), "ts": _stamp(now), "text": text,
                 "details": {"alerts": [item["details"] for item in named]}, "grouped": count}
 
@@ -367,7 +413,7 @@ class Notifier:
         ok, _, result = _run(self.runner, self.command, self.timeout, json.dumps(message).encode(),
                              {"GIZMO_ALERT_KIND": message["kind"], "GIZMO_ALERT_SEVERITY": message["severity"],
                               "GIZMO_ALERT_TEXT": message["text"]})
-        _append(self.log, {"ts": _stamp(self.clock()), "kind": message["kind"], "delivered": ok, **record, **result})
+        self.log.record({"ts": _stamp(self.clock()), "kind": message["kind"], "delivered": ok, **record, **result})
         return ok
 
 
@@ -382,7 +428,8 @@ class Watcher:
         self.audit = Path(config["audit_log"]).expanduser()
         self.folder = Path(config["state_dir"]).expanduser()
         self.folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-        self.copy, self.alerts = self.folder / "audit-copy.jsonl", self.folder / "alerts.jsonl"
+        self.copy, self.alerts, self.closes = (DayFiles(self.folder, name, config, clock)
+                                               for name in ("audit-copy", "alerts", "closes"))
         self.state_path = self.folder / "state.json"
         self.notifier = Notifier(config, self.folder, clock, runner)
         self.state = self._load()
@@ -399,6 +446,7 @@ class Watcher:
         self.closed_at = _time(self.state.get("closed_at"))
         self.hasher = None  # SHA-256 of everything read so far; rebuilt from the file after a restart
         self.next_verify = clock()
+        self.behind = False  # whether the last pass left lines unread
         try:
             for name, entries in self.state.get("bursts", {}).items():
                 self.windows[name].extend([_time(at), int(amount)] for at, amount in entries if _time(at))
@@ -434,11 +482,11 @@ class Watcher:
 
     # Alerts -------------------------------------------------------------------------------------
 
-    def alert(self, kind, **details):
+    def alert(self, kind, text=None, **details):
         now = self.clock()
         message = {"kind": kind, "severity": SEVERITY[kind], "ts": _stamp(now),
-                   "text": TEXT[kind].format(**details), "details": details}
-        _append(self.alerts, message)
+                   "text": text or TEXT[kind].format(**details), "details": details}
+        self.alerts.record(message)
         self.notifier.send(message, group=kind not in ("daily_summary", "test"))
         close = self.config.get("close_command")
         recent = self.closed_at and now - self.closed_at < timedelta(minutes=self.config["close_again_minutes"])
@@ -448,7 +496,7 @@ class Watcher:
             ok, _, result = _run(self.runner, close, self.config["command_timeout_seconds"])
             if ok:
                 self.closed_at = now
-            _append(self.folder / "closes.jsonl", {"ts": _stamp(now), "trigger": kind, **result})
+            self.closes.record({"ts": _stamp(now), "trigger": kind, **result})
             self.alert("endpoint_closed" if ok else "endpoint_close_failed", trigger=kind)
         return message
 
@@ -536,19 +584,36 @@ class Watcher:
             self.hasher = current
         return changed
 
+    def knows_log(self):
+        return "offset" in self.state
+
+    def refused(self):
+        """The log it knew now belongs to the watcher's own user, so this run ends here; say so first."""
+        if not self.unreadable:
+            self.unreadable = True
+            self.alert("audit_log_unreadable")
+        self.notifier.tick()
+        self._save()
+
+    def _own(self, info):
+        """Whether the opened file is one of the watcher's own, which it would keep feeding."""
+        return any(os.path.samestat(info, path.stat()) for path in self.folder.iterdir())
+
     def _tampered(self, kind):
         # Whether or not the server runs: whoever can change the file can also write a stop line first.
         self.alert(kind)
-        _append(self.copy, {"watcher": kind, "ts": _stamp(self.clock())})
+        self.copy.record({"watcher": kind, "ts": _stamp(self.clock())})
 
     def poll(self):
         """Copy and check whatever the audit file gained since the last poll."""
         try:
-            # Not blocking, and only a regular file: the server's user could leave a pipe here that never answers.
-            fd = os.open(self.audit, os.O_RDONLY | os.O_NONBLOCK)
-            if not stat.S_ISREG(os.fstat(fd).st_mode):
+            # Not blocking, and only a regular file: the server's user could leave a pipe here that never answers,
+            # or a link to a file of the watcher's own.
+            fd = os.open(self.audit, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or (info.st_ino != self.state.get("inode") and self._own(info)):
                 os.close(fd)
-                raise OSError("not a regular file")
+                raise OSError("not a regular file of the server's")
             handle = os.fdopen(fd, "rb")
         except FileNotFoundError:
             if self.state.get("inode") is not None:
@@ -574,7 +639,7 @@ class Watcher:
             offset = self.state.get("offset", 0)
             # Lines already there when the watcher first sees a file are history: copied and used for
             # whether the server runs, but not checked. A file that was replaced, cut short or changed is read
-            # again from its start, skipping lines older than the last pass: the copy has them as they were.
+            # again from its start, skipping lines the copy already has; any other counts as new, whatever its time.
             # history is "all" or "old" until the file is read to its end.
             since = _time(self.state.get("polled_at"))
             history = self.state.get("history") or ("all" if self.state.get("inode") is None else None)
@@ -593,24 +658,26 @@ class Watcher:
             self.state["inode"] = info.st_ino
             data = self._read_range(handle, offset, min(info.st_size - offset, MAX_PASS_BYTES))
             caught_up = offset + len(data) >= info.st_size
+            self.behind = not caught_up
             complete = data[:data.rfind(b"\n") + 1]
             if not complete and len(data) == MAX_PASS_BYTES:
                 complete = data  # no server line is this long: take it as a malformed one and move on
             if complete:
                 malformed, kept, fresh = 0, [], []
-                for raw in complete.rstrip(b"\n").split(b"\n"):
+                lines = complete.rstrip(b"\n").split(b"\n")
+                known = set(lines).intersection(self.copy.lines()) if history == "old" else ()
+                for raw in lines:
+                    if raw in known:
+                        continue
                     line, sound = _checked(raw)
                     malformed += not sound
-                    written = _time(line.get("ts")) if line else None
-                    old = history == "old" and since and written and written < since - CLOCK_SLACK
-                    if not (old and sound):
-                        kept.append(raw + b"\n")
-                    if line is not None and not old:  # a stop among old lines is not the server's latest word
+                    kept.append(raw + b"\n")
+                    if line is not None:
                         fresh.append(line)
                 if kept:
-                    with open(self.copy, "ab", opener=lambda path, flags: os.open(path, flags, 0o600)) as copy:
-                        copy.write(b"".join(kept))
                     self._heard()
+                    if not self.copy.add(b"".join(kept)):
+                        self._copy_full()
                 for line in fresh:
                     if history != "all":
                         self.observe(line, since)
@@ -624,6 +691,12 @@ class Watcher:
             if caught_up:  # until then, unread lines may be older than this pass
                 self.state["polled_at"] = self.clock().isoformat()
         self._save()
+
+    def _copy_full(self):
+        today, full = self.clock().strftime("%Y-%m-%d"), self.state.get("copy_full", [])
+        if today not in full:
+            self.state["copy_full"] = [*full, today][-self.config["keep_days"]:]
+            self.alert("audit_copy_full", megabytes=self.config["day_megabytes"])
 
     def _silence(self):
         minutes = self.config["silence_minutes"]
@@ -657,45 +730,60 @@ class Watcher:
 
     # The daily summary --------------------------------------------------------------------------
 
-    def summary(self, day):
-        """Counts for one UTC day from the watcher's own copy."""
-        calls, rejections, other = defaultdict(Counter), Counter(), 0
-        try:
-            raw_lines = self.copy.read_text(encoding="ascii", errors="replace").splitlines()
-        except OSError:
-            raw_lines = []
-        for raw in raw_lines:
+    def summaries(self, days):
+        """Counts for each of these UTC days from the watcher's own copy, and how many lines each had."""
+        found = {day: [defaultdict(Counter), Counter(), 0, 0] for day in days}
+        for raw in self.copy.lines(min(days)):  # a day's lines can arrive later than that day
             line, _ = _checked(raw)
-            if line is None or not line.get("ts", "").startswith(day):
+            entry = found.get(line.get("ts", "")[:10]) if line else None
+            if entry is None:
                 continue
+            calls, rejections = entry[:2]
+            entry[3] += 1
             if line.get("unverified_left_out"):
                 rejections["not_logged"] += line["unverified_left_out"]
             if line.get("event") == "remote_other_path":
-                other += 1 + line.get("other_left_out", 0)
+                entry[2] += 1 + line.get("other_left_out", 0)
             if line.get("event") != "remote_request":
                 continue
             if line.get("outcome") in ("unauthorized", "forbidden"):
-                rejections[line.get("reason") or "unknown"] += 1
+                rejections[_name(rejections, line.get("reason"))] += 1
             elif line.get("client_id") is not None and line.get("method") == "tools/call":
-                calls[line["client_id"]][line.get("tool") or "unknown"] += 1
-        by_client = {client: dict(sorted(tools.items())) for client, tools in sorted(calls.items())}
-        return {"day": day, "accepted": sum(sum(t.values()) for t in calls.values()),
-                "accepted_by_client_and_tool": by_client, "rejected": sum(rejections.values()),
-                "rejected_by_reason": dict(sorted(rejections.items())), "other_paths": other}
+                tools = calls[_name(calls, line["client_id"])]
+                tools[_name(tools, line.get("tool"))] += 1
+        full = set(self.state.get("copy_full", []))
+        return [({"day": day, "accepted": sum(sum(t.values()) for t in calls.values()),
+                  "accepted_by_client_and_tool": {client: dict(sorted(t.items())) for client, t in sorted(calls.items())},
+                  "rejected": sum(rejections.values()), "rejected_by_reason": dict(sorted(rejections.items())),
+                  "other_paths": other, **({"incomplete": True} if day in full else {})}, lines)
+                for day, (calls, rejections, other, lines) in found.items()]
+
+    def summary(self, day):
+        return self.summaries([day])[0][0]
 
     def _daily(self):
-        today = self.clock().strftime("%Y-%m-%d")
-        last = self.state.get("summarized_through")
-        if last is None:
-            self.state["summarized_through"] = today
+        """One message after each UTC day. After days off it covers every day missed that had lines, and yesterday."""
+        today = self.clock().date()
+        try:
+            last = date.fromisoformat(self.state.get("summarized_through"))
+        except (TypeError, ValueError):
+            last = None
+        if last is None or last > today:
+            self.state["summarized_through"] = today.isoformat()
             self._save()
             return
-        if today > last:
-            yesterday = (self.clock() - timedelta(days=1)).strftime("%Y-%m-%d")
-            result = self.summary(yesterday)
-            self.alert("daily_summary", **result)
-            self.state["summarized_through"] = today
-            self._save()
+        if today == last or self.behind:  # a backlog may still hold lines of those days
+            return
+        last = max(last, today - timedelta(days=self.config["keep_days"]))
+        days = [(last + timedelta(days=n)).isoformat() for n in range((today - last).days)]
+        results = self.summaries(days)
+        results = [result for result, lines in results[:-1] if lines] + [results[-1][0]]
+        text = " ".join(TEXT["daily_summary"].format(**result)
+                        + (" The copy filled up that day, so there were more." if "incomplete" in result else "")
+                        for result in results)
+        self.alert("daily_summary", text=text, **(results[0] if len(results) == 1 else {"days": results}))
+        self.state["summarized_through"] = today.isoformat()
+        self._save()
 
     def step(self):
         """One pass: the file, the silence check, the tunnel, the summary and pending deliveries."""
@@ -732,8 +820,14 @@ def main(argv=None):
         if args.command == "summary":
             print(json.dumps(Watcher(config).summary(args.day or _now().strftime("%Y-%m-%d"))))
             return
-        check_separation(config)
+        check_state_dir(config)
         watcher = Watcher(config)
+        try:
+            check_separation(config, known=watcher.knows_log())
+        except PermissionError:
+            if watcher.knows_log():
+                watcher.refused()
+            raise
         while True:
             watcher.step()
             if args.once:

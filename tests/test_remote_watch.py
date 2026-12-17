@@ -252,6 +252,11 @@ class WatchCase(unittest.TestCase):
             for line in lines:
                 handle.write(json.dumps({"v": 1, "ts": self.now[0].strftime("%Y-%m-%dT%H:%M:%SZ"), **line}) + "\n")
 
+    def saved(self, name, binary=False):
+        """Everything the watcher kept under this name, over all days."""
+        data = b"".join(path.read_bytes() for path in sorted((self.base / "watch").glob(f"{name}-*.jsonl")))
+        return data if binary else data.decode()
+
     def advance(self, **delta):
         self.now[0] += timedelta(**delta)
 
@@ -290,7 +295,7 @@ class WatcherAlertTests(WatchCase):
         self.normal_day()
         self.assertEqual(self.kinds(), [])
         self.assertGreater(len([c for c in self.runner.calls if c["command"] == ["fixture-tunnel"]]), 5)
-        self.assertFalse((self.base / "watch" / "alerts.jsonl").exists())
+        self.assertEqual(self.saved("alerts"), "")
 
     def test_each_alert_fires_once(self):
         cases = {
@@ -352,7 +357,7 @@ class WatcherAlertTests(WatchCase):
         self.watcher()
         self.write({"event": "start"}, accepted(), accepted())
         self.watch.step()
-        copy = (self.base / "watch" / "audit-copy.jsonl").read_text()
+        copy = self.saved("audit-copy")
         text = self.audit.read_text()
         self.audit.write_text(text.splitlines(keepends=True)[0])  # same file, cut short
         self.watch.step()
@@ -370,7 +375,7 @@ class WatcherAlertTests(WatchCase):
         self.advance(minutes=20)
         self.watch.step()
         self.assertEqual(self.runner.sent()[-1]["grouped"], 1)
-        self.assertTrue((self.base / "watch" / "audit-copy.jsonl").read_text().startswith(copy))
+        self.assertTrue(self.saved("audit-copy").startswith(copy))
 
     def test_a_change_in_what_the_tunnel_publishes_alerts(self):
         self.runner.results["fixture-tunnel"] = [(0, b"route A\n"), (0, b"route A\n"), (0, b"route B\n"), (1, b"")]
@@ -472,7 +477,7 @@ class RestartAndEdgeTests(WatchCase):
         self.watch.step()
         self.advance(seconds=61)
         self.restart()
-        records = [json.loads(line) for line in (self.base / "watch" / "deliveries.jsonl").read_text().splitlines()]
+        records = [json.loads(line) for line in self.saved("deliveries").splitlines()]
         self.assertEqual([(r["attempt"], r["delivered"]) for r in records], [(1, False), (2, True)])
 
     def test_grouping_survives_a_restart(self):
@@ -590,7 +595,8 @@ class RestartAndEdgeTests(WatchCase):
     def test_bad_settings_are_refused_with_a_plain_message(self):
         path = self.base / "bad.json"
         for bad in ({"expected_network": ["192.0.2.0/24"]}, {"close_comand": ["fixture-close"]},
-                    {"reads": {"cuont": 5}}, {"retry_later_minutes": 0}, {"group_minutes": "15"}, {"poll_seconds": 0}, {"silence_minutes": True}, {"retry_attempts": 1.5},
+                    {"reads": {"cuont": 5}}, {"retry_later_minutes": 0},
+                    {"keep_days": 1.5}, {"day_megabytes": 0}, {"group_minutes": "15"}, {"poll_seconds": 0}, {"silence_minutes": True}, {"retry_attempts": 1.5},
                     {"reads": {"count": "many", "minutes": 10}}, {"withdrawals": 5}, {"rejections": {"count": 3, "minutes": -1}},
                     {"close_on": "tunnel_changed"}, {"close_on": ["endpoint_closed"]}, {"close_on": [["tunnel_changed"]]}):
             path.write_text(json.dumps({"audit_log": str(self.audit), "state_dir": str(self.base / "watch"),
@@ -619,6 +625,115 @@ class RestartAndEdgeTests(WatchCase):
         self.write(rejected("wrong_subject"))
         self.watch.step()
         self.assertEqual(self.kinds(), ["token_wrong_identity"])
+
+
+class MissingLogTests(WatchCase):
+    """The watcher's command when the log is gone or not the server's: these run main() as a scheduler would."""
+
+    def once(self):
+        """One run --once as another user than the one that owns the files here."""
+        real = os.getuid()
+        owner = unittest.mock.patch.object(watch, "check_state_dir")  # the state folder is this user's
+        errors = io.StringIO()
+        with owner, unittest.mock.patch.object(watch.os, "geteuid", lambda: self.uid or real + 1), \
+                unittest.mock.patch.object(watch, "Watcher", lambda config: self.make(config)), \
+                contextlib.redirect_stderr(errors):
+            try:
+                watch.main(["--config", str(self.base / "watch.json"), "run", "--once"])
+            except SystemExit:
+                return errors.getvalue()
+        return None
+
+    def setUp(self):
+        super().setUp()
+        self.uid = None
+        real = watch.Watcher
+        self.make = lambda config: real(config, clock=lambda: self.now[0], runner=self.runner)
+
+    def test_a_removed_log_is_reported_by_single_passes_and_restarts(self):
+        self.watcher()
+        self.write({"event": "start"})
+        self.assertIsNone(self.once())
+        self.audit.unlink()
+        for _ in range(3):
+            self.assertIsNone(self.once())
+            self.advance(minutes=1)
+        self.assertEqual(self.kinds(), ["audit_log_rewritten", "audit_log_unreadable"])
+
+    def test_a_closed_folder_is_reported(self):
+        self.watcher()
+        folder = self.base / "server"
+        folder.mkdir()
+        self.audit = folder / "audit.jsonl"
+        self.write({"event": "start"})
+        self.watcher()
+        folder.chmod(0)
+        self.addCleanup(folder.chmod, 0o700)
+        self.runner.calls.clear()
+        self.assertIsNone(self.once())
+        self.assertEqual(self.kinds(), ["audit_log_unreadable"])
+
+    def test_a_log_never_read_is_a_setup_mistake(self):
+        self.watcher()
+        (self.base / "watch" / "state.json").unlink()
+        self.audit.unlink()
+        self.assertIn("start serve-http", self.once())
+        self.audit.symlink_to(self.base / "watch.json")
+        self.assertIn("not a link", self.once())
+
+    def test_a_log_that_now_belongs_to_the_watcher_is_reported_before_it_refuses(self):
+        self.watcher()
+        self.write({"event": "start"})
+        self.assertIsNone(self.once())
+        self.uid = os.getuid()
+        for _ in range(3):
+            self.assertIn("different OS user", self.once())
+        self.assertEqual(self.kinds(), ["audit_log_unreadable"])
+
+
+class KeptFilesTests(WatchCase):
+    def test_a_link_to_the_watchers_own_copy_is_not_read(self):
+        for link in (os.symlink, os.link):
+            with self.subTest(link=link.__name__):
+                self.setUp()
+                self.watcher()
+                self.write({"event": "start"}, accepted())
+                self.watch.step()
+                [copy] = (self.base / "watch").glob("audit-copy-*.jsonl")
+                self.audit.unlink()
+                link(copy, self.audit)
+                for _ in range(6):
+                    self.advance(minutes=1)
+                    self.watch.step()
+                self.assertEqual(self.kinds(), ["audit_log_unreadable"])
+                self.assertEqual(len(self.saved("audit-copy").splitlines()), 2)
+
+    def test_a_full_copy_is_reported_and_lines_are_still_checked(self):
+        self.watcher(day_megabytes=0.01)
+        for _ in range(3):
+            self.write({"event": "start"}, *[accepted()] * 100)
+            self.watch.step()
+        self.write(rejected("wrong_subject"))
+        self.watch.step()
+        self.assertEqual(self.kinds(), ["audit_copy_full", "read_burst", "token_wrong_identity"])
+        kept = self.saved("audit-copy")
+        self.assertLessEqual(len(kept), 0.01 * 1024 * 1024)
+        self.assertTrue(all(json.loads(line) for line in kept.splitlines()))
+        self.advance(days=1)
+        self.write(accepted())
+        self.watch.step()
+        self.assertTrue(self.runner.sent()[-1]["details"]["incomplete"])
+        self.assertGreater(len(self.saved("audit-copy")), len(kept))
+
+    def test_only_the_newest_days_are_kept(self):
+        self.watcher(keep_days=3, silence_minutes=30 * 24 * 60)
+        for _ in range(6):
+            self.write(accepted(), rejected("wrong_subject"))
+            self.watch.step()
+            self.advance(days=1)
+        for name in ("audit-copy", "alerts", "deliveries"):
+            days = sorted(path.stem[-10:] for path in (self.base / "watch").glob(f"{name}-*.jsonl"))
+            self.assertEqual(days, ["2026-03-05", "2026-03-06", "2026-03-07"], name)
 
 
 class ReplacedFileTests(WatchCase):
@@ -666,12 +781,32 @@ class ReplacedFileTests(WatchCase):
                 self.assertEqual(self.audit.stat().st_ino, inode)
                 self.watcher(silence_minutes=3)
                 self.assertEqual(self.kinds(), [kind, "token_wrong_identity"])
-                copy = (self.base / "watch" / "audit-copy.jsonl").read_text()
-                self.assertEqual((copy.count('"stop"'), copy.count("wrong_subject")), (0, 1))
+                copy = self.saved("audit-copy")
+                self.assertEqual((copy.count('"stop"'), copy.count("wrong_subject")), (1, 1))
                 for _ in range(5):
                     self.advance(minutes=1)
                     self.watch.step()
                 self.assertEqual(self.kinds()[2:], ["audit_log_stopped"])
+
+    def test_backdated_lines_in_a_changed_file_are_checked_and_copied(self):
+        for in_place in (False, True):
+            with self.subTest(in_place=in_place):
+                self.setUp()
+                self.watcher(expected_networks=["192.0.2.0/24"])
+                self.write({"event": "start"}, accepted(remote_addr=INSIDE), accepted(remote_addr=INSIDE))
+                old = self.now[0].strftime("%Y-%m-%dT%H:%M:%SZ")
+                self.watch.step()
+                self.advance(hours=3)
+                self.watch.step()
+                text = self.audit.read_text()
+                self.audit.write_text("") if in_place else self.replace()
+                self.write(accepted("withdraw_record", remote_addr=OUTSIDE, ts=old))
+                with open(self.audit, "a") as handle:
+                    handle.write(text)
+                self.watch.step()
+                self.assertEqual(self.kinds(), ["audit_log_rewritten", "unexpected_network"])
+                self.assertEqual(self.saved("audit-copy").count(OUTSIDE), 1)
+                self.assertEqual(self.watch.summary("2026-03-02")["accepted"], 3)
 
     def test_an_old_stop_line_does_not_end_the_silence_check(self):
         self.watcher(silence_minutes=3)
@@ -685,7 +820,7 @@ class ReplacedFileTests(WatchCase):
         for _ in range(6):
             self.advance(minutes=1)
             self.watch.step()
-        self.assertEqual(self.kinds(), ["audit_log_rewritten", "audit_log_stopped"])
+        self.assertEqual(self.kinds(), ["audit_log_rewritten", "server_stopped"])
 
     def test_lines_kept_by_a_shortened_file_count_once_in_the_summary(self):
         self.watcher()
@@ -774,7 +909,7 @@ class HostileFileTests(WatchCase):
                 for _ in range(3):
                     self.watcher(**self.settings)
                 self.assertEqual(self.kinds(), ["audit_log_malformed"])
-                self.assertEqual((self.base / "watch" / "audit-copy.jsonl").read_bytes(), self.audit.read_bytes())
+                self.assertEqual(self.saved("audit-copy", binary=True), self.audit.read_bytes())
 
     def test_an_odd_field_does_not_hide_the_rest_of_its_line(self):
         self.start()
@@ -843,7 +978,7 @@ class HostileFileTests(WatchCase):
             for _ in range(10):
                 self.watcher(**self.settings)
             self.assertNotIn("withdrawal_burst", self.kinds())
-            self.assertEqual((self.base / "watch" / "audit-copy.jsonl").read_bytes(), self.audit.read_bytes())
+            self.assertEqual(self.saved("audit-copy", binary=True), self.audit.read_bytes())
             self.raw(b"x" * 5000)  # a line that never ends
             for _ in range(10):
                 self.watch.step()
@@ -888,7 +1023,7 @@ class DeliveryTests(WatchCase):
         self.watch.step()
         grouped = self.runner.sent()[-1]
         self.assertEqual((grouped["grouped"], len(grouped["details"]["alerts"])), (20, watch.HELD_DETAILS))
-        self.assertIn("alerts.jsonl", grouped["text"])
+        self.assertIn("alerts files", grouped["text"])
 
     def test_repeated_alerts_are_grouped(self):
         self.watcher(group_minutes=15)
@@ -901,7 +1036,7 @@ class DeliveryTests(WatchCase):
         self.watch.step()
         grouped = self.runner.sent()[-1]
         self.assertEqual((grouped["kind"], grouped["grouped"]), ("token_wrong_identity", 2))
-        self.assertEqual(len((self.base / "watch" / "alerts.jsonl").read_text().splitlines()), 3)
+        self.assertEqual(len(self.saved("alerts").splitlines()), 3)
 
     def test_failed_delivery_is_retried_and_recorded(self):
         self.runner.results["fixture-notify"] = [(1, b""), (1, b""), (0, b"")]
@@ -911,7 +1046,7 @@ class DeliveryTests(WatchCase):
         for _ in range(3):
             self.advance(seconds=61)
             self.watch.step()
-        records = [json.loads(line) for line in (self.base / "watch" / "deliveries.jsonl").read_text().splitlines()]
+        records = [json.loads(line) for line in self.saved("deliveries").splitlines()]
         self.assertEqual([(r["attempt"], r["delivered"]) for r in records], [(1, False), (2, False), (3, True)])
         self.runner.results["fixture-notify"] = [(1, b"")]
         self.write(rejected("bad_signature"), *[rejected("wrong_client")])
@@ -920,7 +1055,7 @@ class DeliveryTests(WatchCase):
         for _ in range(4):
             self.advance(seconds=61)
             self.watch.step()
-        records = [json.loads(line) for line in (self.base / "watch" / "deliveries.jsonl").read_text().splitlines()]
+        records = [json.loads(line) for line in self.saved("deliveries").splitlines()]
         self.assertEqual([r.get("attempt") for r in records[3:]], [1, 2, 3])
         self.assertNotIn(True, [r["delivered"] for r in records[3:]])
 
@@ -935,8 +1070,7 @@ class DeliveryTests(WatchCase):
         for _ in range(180):  # three hours, as run --once would pass them
             self.advance(minutes=1)
             self.watcher(retry_attempts=2, group_minutes=1)
-        log = self.base / "watch" / "deliveries.jsonl"
-        late = [r for r in map(json.loads, log.read_text().splitlines()) if r.get("late")]
+        late = [r for r in map(json.loads, self.saved("deliveries").splitlines()) if r.get("late")]
         self.assertLess(len(late), 25)  # one try per retry_later_minutes, whatever is waiting
         self.assertEqual({r["kind"] for r in late},  # each gets its turn
                          {"token_wrong_identity", "withdrawal_burst", "audit_log_malformed"})
@@ -950,7 +1084,7 @@ class DeliveryTests(WatchCase):
         self.assertEqual(sent["token_wrong_identity"]["grouped"], 8)
         self.assertEqual(sent["token_wrong_identity"]["severity"], "critical")
         self.assertIn("2026-03-02T09:02:00Z", sent["token_wrong_identity"]["text"])
-        self.assertIn("alerts.jsonl", sent["token_wrong_identity"]["text"])
+        self.assertIn("alerts files", sent["token_wrong_identity"]["text"])
 
     def test_late_alerts_follow_the_next_delivery_that_works(self):
         self.runner.results["fixture-notify"] = [(1, b""), (0, b"")]
@@ -996,6 +1130,46 @@ class DeliveryTests(WatchCase):
         self.watch.step()
         self.assertEqual(self.kinds(), ["daily_summary"])
 
+    def test_days_missed_while_the_watcher_was_off_are_summarized_together(self):
+        self.watcher(silence_minutes=30 * 24 * 60)
+        self.write({"event": "start"}, accepted())
+        self.watch.step()
+        self.advance(days=1)
+        self.write(accepted(), accepted("discover"))  # read only when the watcher is back
+        self.advance(days=4)
+        self.watcher(silence_minutes=30 * 24 * 60)
+        [message] = self.runner.sent()
+        self.assertEqual([(day["day"], day["accepted"]) for day in message["details"]["days"]],
+                         [("2026-03-02", 1), ("2026-03-03", 2), ("2026-03-06", 0)])
+        for day in ("2026-03-02", "2026-03-03", "2026-03-06"):
+            self.assertIn(f"on {day}:", message["text"])
+        self.advance(days=1)
+        self.watch.step()
+        self.assertEqual(self.runner.sent()[-1]["details"]["day"], "2026-03-07")
+        self.assertEqual(len(self.runner.sent()), 2)
+
+    def test_summary_waits_for_a_backlog_and_survives_odd_dates(self):
+        self.watcher(silence_minutes=30 * 24 * 60)
+        self.write({"event": "start"}, *[accepted()] * 40)
+        self.advance(days=1)
+        with unittest.mock.patch.object(watch, "MAX_PASS_BYTES", 2000):
+            self.watch.step()
+            self.assertEqual(self.kinds(), [])
+            for _ in range(10):
+                self.watch.step()
+        self.assertEqual([m["details"]["accepted"] for m in self.runner.sent()], [40])
+        for saved in ("soon", 7, "2099-01-01"):
+            self.watch.state["summarized_through"] = saved
+            self.watch.step()
+            self.assertEqual(self.watch.state["summarized_through"], "2026-03-03")
+
+    def test_summary_names_a_limited_number_of_clients(self):
+        self.watcher()
+        self.write(*[accepted(client_id=f"fixture-{n}") for n in range(80)])
+        self.watch.step()
+        calls = self.watch.summary("2026-03-02")["accepted_by_client_and_tool"]
+        self.assertEqual((len(calls), calls["other"]), (51, {"get_context": 30}))
+
     def test_test_alert_command_delivers_a_sample(self):
         received = self.base / "received.json"
         notify = [sys.executable, "-c", "import os, sys; open(sys.argv[1], 'w').write(os.environ['GIZMO_ALERT_KIND'] "
@@ -1013,7 +1187,7 @@ class DeliveryTests(WatchCase):
                                       "alert_command": [sys.executable, "-c", "raise SystemExit(3)"]}))
         failed = subprocess.run(command, capture_output=True, text=True, timeout=60)
         self.assertEqual(failed.returncode, 1)
-        records = (self.base / "watch" / "deliveries.jsonl").read_text().splitlines()
+        records = self.saved("deliveries").splitlines()
         self.assertEqual(json.loads(records[-1])["exit"], 3)
 
     def test_watcher_refuses_to_run_as_the_servers_user(self):
