@@ -161,6 +161,9 @@ class PostgresSnapshot(Snapshot):
         self._partial_files.update(self._fetch_files(' AND path = ANY(%s)', (wanted,)))
 
     def exists(self, path):
+        if path not in self._changes and path in self._partial_files:
+            self._assert_cache_current()
+            return True  # already fetched
         # A prefix listing of the path itself fetches only its own rows.
         return path in self.paths(path)
 

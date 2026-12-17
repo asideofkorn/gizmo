@@ -1,6 +1,7 @@
 """Local, workspace-scoped capability layer shared by CLI and MCP."""
 import base64
 from datetime import date, datetime, timezone
+import functools
 import hashlib
 import json
 from pathlib import Path
@@ -1365,9 +1366,22 @@ class Core:
 
         def found(source):
             return source in ids or re.match(r"https?://\S+$", source) or re.match(r"external:\S", source)
+
+        @functools.cache
+        def recipe_ref(source):
+            if "@" not in source:
+                return False
+            if domain == "recipes":
+                return True  # validated against the subject below
+            recipe, _, revision_id = source.partition("@")
+            try:
+                recipe_domain.validate_ref(state, rev, recipe, revision_id)
+                return True
+            except ValueError:
+                return False
         # Task and inventory IDs cost a tree listing and table reads, so collect them only when a
-        # source is not already an input, record, URL or external reference.
-        if not all(found(source) for source in sources):
+        # source is not already an input, record, URL, external reference or recipe reference.
+        if not all(found(source) or recipe_ref(source) for source in sources):
             try:
                 tasks = task_domain.rows(state, rev)
                 ids |= set(tasks) | {row["source_id"] for row in tasks.values()}
@@ -1382,17 +1396,8 @@ class Core:
         for source in sources:
             if source in withdrawn or source in state.get("withdrawn_records", {}):
                 raise ValueError(f"Source {source} was withdrawn; it cannot support a new record.")
-            if found(source):
+            if found(source) or recipe_ref(source):
                 continue
-            if "@" in source and domain != "recipes":
-                recipe, _, revision_id = source.partition("@")
-                try:
-                    recipe_domain.validate_ref(state, rev, recipe, revision_id)
-                    continue
-                except ValueError:
-                    pass
-            if "@" in source and domain == "recipes":
-                continue  # validated against the subject below
             handle = entity_domain.canonical(state, source)
             if handle:
                 cited = [s for s in entity_domain.active(state).get(handle, {}).get("sources", []) if s in ids]
