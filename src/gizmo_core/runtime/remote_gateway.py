@@ -119,8 +119,8 @@ REMOTE_DESCRIPTIONS = {
     "capture_image": (("original bytes up to 20 MiB. Send the original file as uploaded: don't resize, compress or "
                        "convert it first.",
                        "original bytes. A request over this connection carries at most 256 KiB, so only images up to "
-                       "about 180 KB fit; for a larger original, tell the user to save it through a local Gizmo "
-                       "connection rather than shrinking it."),
+                       "about 180 KB fit; for a larger original, give the user a link with create_upload_link "
+                       "rather than shrinking it."),
                       ("Prefer path (an absolute local path, such as a chat upload): the local relay reads the "
                        "file and sends its bytes, so they never pass through you. Otherwise supply inline "
                        "standard base64.",
@@ -894,6 +894,18 @@ def build_verifier(args):
     return JWTVerifier(jwks_url=args.jwks_url, **common)
 
 
+def client_names(pairs, allowed):
+    """--client-name CLIENT_ID=NAME pairs: the app name an upload link records for a verified OAuth client."""
+    names = {}
+    for pair in pairs:
+        client, separator, name = pair.partition("=")
+        if not separator or client not in allowed or not name.strip() or len(name) > 80 \
+                or any(ord(c) < 32 for c in name):
+            raise ValueError("--client-name takes CLIENT_ID=NAME for one of the --allowed-client IDs.")
+        names[client] = name.strip()
+    return names
+
+
 def server_config(app, host, port):
     """How serve runs uvicorn. proxy_headers must stay off: uvicorn would replace the connection's address
     with whatever X-Forwarded-For says, and _caller trusts the header only on a connection from this host."""
@@ -908,6 +920,8 @@ def serve(args):
     host = require_loopback(args.host)
     _check_url(args.resource_url, "--resource-url", path=MCP_PATH)
     _check_url(args.issuer, "--issuer")
+    import upload_tools
+    upload_tools.CLIENT_NAMES.update(client_names(getattr(args, "client_name", None) or [], args.allowed_client))
     verifier = build_verifier(args)
     audit_log = getattr(args, "audit_log", None)
     if audit_log and not Path(audit_log).expanduser().parent.is_dir():
