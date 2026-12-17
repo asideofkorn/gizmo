@@ -68,6 +68,8 @@ class Snapshot(dict):
         self._listing = None
         self._fetched = {}
         self.receipt_edits = {}
+        # The receipts loaded with this state, so a receipt lookup against it needs no second load.
+        self.receipts = None
 
     def source_revision(self, path):
         """Pin a committed file to the revision that last changed it in this snapshot."""
@@ -232,7 +234,16 @@ class Store:
             doc = _document(self._blob(revision, self.state_path), self.state_path, revision)
         except FileNotFoundError:
             doc = {"data": {}, "receipts": {}}
-        return revision, previous, Snapshot(self, revision, doc["data"]), doc["receipts"]
+        state = Snapshot(self, revision, doc["data"])
+        state.receipts = doc["receipts"]
+        return revision, previous, state, doc["receipts"]
+
+    def _loaded(self, state):
+        """(tip, receipts) as loaded with state when it carries them, else freshly loaded."""
+        if state is not None and state.receipts is not None:
+            return state._revision, state.receipts
+        tip, _, _, receipts = self._load()
+        return tip, receipts
 
     def read(self):
         request_metrics.count("state_reads")
@@ -266,16 +277,17 @@ class Store:
                     return {"operation_id": key, "revision": candidate, "result": record["result"]}
         raise Conflict("Original operation publication is missing from the workspace history.")
 
-    def receipt(self, operation_id):
-        tip, _, _, receipts = self._load()
+    def receipt(self, operation_id, state=None):
+        """state: a snapshot this store loaded; its receipts are used instead of loading again."""
+        tip, receipts = self._loaded(state)
         if operation_id in receipts:
             return self._receipt(operation_id, receipts[operation_id], tip, receipts)
         return None
 
-    def receipts(self, operation_ids):
+    def receipts(self, operation_ids, state=None):
         """Find many receipts' publications with one history walk and one state read, as receipt() would.
         Unknown IDs are left out."""
-        tip, _, _, receipts = self._load()
+        tip, receipts = self._loaded(state)
         wanted = {key: receipts[key] for key in operation_ids if key in receipts}
         # Withdrawn and imported legacy receipts keep their own lookup.
         plain = {key: record for key, record in wanted.items()

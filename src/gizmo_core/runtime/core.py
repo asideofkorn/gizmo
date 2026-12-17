@@ -1112,14 +1112,15 @@ class Core:
         ranked.sort(key=lambda item: (-item[0], item[1]["source_id"]))
         if hits is not None and hasattr(state, "prefetch"):
             state.prefetch([row["path"] for _, row, _, _ in ranked[:limit]])
-        # Find the returned inputs' publications together rather than walking history for each.
-        published = (self.store.receipts([row["operation_id"] for _, row, _, _ in ranked[:limit]])
+        # Find the returned inputs' publications together rather than walking history for each, using
+        # the receipts loaded with state: inside a write, loading them again reads the whole state twice.
+        published = (self.store.receipts([row["operation_id"] for _, row, _, _ in ranked[:limit]], state)
                      if hasattr(self.store, "receipts") else {})
         matches = []
         for score, row, content, words in ranked[:limit]:
             if content is None:
                 content = input_capture.input_body(state, row)
-            receipt = published.get(row["operation_id"]) or self.store.receipt(row["operation_id"])
+            receipt = published.get(row["operation_id"]) or self.store.receipt(row["operation_id"], state)
             result = input_capture.describe({**row, "revision": receipt["revision"]}, content)
             if exact:
                 if result["capture_kind"] == "original_media":

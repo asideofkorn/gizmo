@@ -9,8 +9,8 @@ import fixtures
 import request_metrics
 from store import Store
 
-GIT_BUDGET = 24  # Every Git subprocess one task capture starts, including the input receipt that pins its revision.
-BLOB_BUDGET = 4  # The cited input and three state documents: loaded, reloaded and at the input's receipt.
+GIT_BUDGET = 18  # Every Git subprocess one task capture starts, including the input receipt that pins its revision.
+BLOB_BUDGET = 3  # The cited input and two state documents: loaded and at the input's receipt.
 
 
 class CaptureTaskWorkTests(unittest.TestCase):
@@ -67,6 +67,8 @@ class CaptureTaskWorkTests(unittest.TestCase):
             self.assertEqual(receipt["result"]["source_id"], self.source)
             self.assertEqual(listings, [], operation_id)
             self.assertEqual(logs, [], operation_id)
+            # The input's receipt comes from the state the write already loaded, not a second full load.
+            self.assertEqual(counts["state_loads"], 1, operation_id)
             self.assertLessEqual(counts["git_calls"], GIT_BUDGET, operation_id)
             self.assertLessEqual(counts["blob_reads"], BLOB_BUDGET, operation_id)
         with self.assertRaisesRegex(ValueError, "already has a task at this locator"):

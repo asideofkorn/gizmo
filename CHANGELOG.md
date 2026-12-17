@@ -14,6 +14,8 @@ storage compatibility and rollback so the notes remain useful across jumps.
 
 ## Unreleased
 
+- **`capture_task` citing an input loads the workspace state once.** To check the input's revision, a task capture looked up the input's receipt, which loaded the whole workspace state a second time inside the write: on PostgreSQL every record and receipt row, on Git the state document again. That cost grew with the workspace. A receipt lookup now uses the receipts loaded with the state it is given. Results and stored records are unchanged.
+
 - **Claim saves no longer slow down with every input a domain cites.** On PostgreSQL, each claim write (`capture_claim`, `correct_claim`, `submit_evolution_result`, domain review) re-checks every input its domain cites, and each check reloaded the withdrawal list and path bindings of every source on new connections. In a domain citing about 125 inputs, one save took 35–40 s, and since a save is refused when another one lands while it validates, two clients saving to evolution at the same time kept refusing each other. These checks now share one read-only database snapshot per write, closed before the write commits, so the lists load once: in a fictional workspace of that size a save went from 17 s to 0.2 s. A write is still refused when its evolution revision is stale, or when Core changed during validation, including a withdrawal. Stored records are unchanged.
 
 - **`local.gizmo.mcp.plist` parses in Python.** A comment contained `--`, which XML forbids; `plutil` and launchd accepted it, but `plistlib` refused the file. The service itself is unchanged. Upgrade note: deploys don't replace installed service files; the installed copy changes the next time `ops/install.sh mcp` runs.

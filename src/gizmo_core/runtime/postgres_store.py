@@ -474,7 +474,9 @@ class PostgresStore:
                 raise Conflict('Workspace changed while loading; retry.')
         if self.scope == 'evolution' and (type(state.get('evolution_format',1)) is not int or state.get('evolution_format',1) not in range(1,6)):
             raise Conflict('Unsupported evolution workspace format.')
-        return revision, revision, PostgresSnapshot(self,revision,state,seq), receipts
+        snapshot = PostgresSnapshot(self,revision,state,seq)
+        snapshot.receipts = receipts
+        return revision, revision, snapshot, receipts
 
     @staticmethod
     def _input_terms_entry(state, row):
@@ -644,8 +646,9 @@ class PostgresStore:
             result = _redact(result,denied)
         return {'operation_id':key, 'revision':revision, 'result':result}
 
-    def receipt(self, operation_id):
-        _,_,_,receipts = self._load()
+    def receipt(self, operation_id, state=None):
+        """state: a snapshot this store loaded; its receipts are used instead of reloading every row."""
+        receipts = state.receipts if state is not None and state.receipts is not None else self._load()[3]
         record = receipts.get(operation_id)
         return self._receipt(operation_id,record,receipts) if record else None
 
