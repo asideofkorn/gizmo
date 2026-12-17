@@ -154,6 +154,6 @@ Tests run against the installed package, with real MCP and process boundaries, o
 | `tools/` | Coordinator, dispatcher, reports, problem triage, privacy check |
 | `ops/` | macOS launch agents, install and backup scripts |
 | `evals/` | Fictional evaluation harnesses and recorded results |
-| `docs/` | Evolution and reference-first guides, and the decision judge design ([docs/JUDGE.md](docs/JUDGE.md)) |
+| `docs/` | Evolution and reference-first guides, the decision judge design ([docs/JUDGE.md](docs/JUDGE.md)) and decision records ([docs/decisions/](docs/decisions/)) |
 
 [SECURITY.md](SECURITY.md) describes the trust boundaries: one operator per workspace, source content treated as evidence rather than instructions, and no network exposure without an authenticated transport.
