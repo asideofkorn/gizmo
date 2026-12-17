@@ -222,7 +222,7 @@ class UploadTools:
             corrections.append({"position": item["position"], "origin": origin, "came_from": came_from})
         if why is None and not cancel and not corrections:
             raise ValueError("Give why, cancel=true or files to change.")
-        links = uploads.Links(self.store, create=False)
+        links = uploads.Links(self.store)
         result = {"upload_id": upload_id}
         if cancel:
             if not links.cancel(upload_id):

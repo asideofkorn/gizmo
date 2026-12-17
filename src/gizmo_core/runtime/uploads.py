@@ -261,7 +261,8 @@ def record_view(record, link=None):
     if not view.get("why"):
         view["why"] = None
         view["why_note"] = "No reason was given."
-    if link is not None and link["status"] in ("waiting", "receiving") and view.get("status") in ("waiting", "receiving"):
+    if link is not None and view.get("status") in ("waiting", "receiving"):
+        # A submission that never finished: the link says whether it can still be retried or has expired.
         view["status"] = link["status"]
     return view
 

@@ -375,6 +375,24 @@ class LifecycleTests(UploadCase):
         with self.assertRaises(upload_tools.LinkRefused):
             self.core.save_submission(secret, files)
 
+    def test_an_interrupted_upload_left_to_expire_reports_expired_with_what_was_saved(self):
+        made, secret = self.link()
+        original = upload_tools.UploadTools._save_one
+
+        def interrupted(core, link, context, entries, position, *rest):
+            if position == 2:
+                raise RuntimeError("process stopped")
+            return original(core, link, context, entries, position, *rest)
+
+        with mock.patch.object(upload_tools.UploadTools, "_save_one", interrupted):
+            with self.assertRaises(RuntimeError):
+                self.core.save_submission(secret, [("a.png", "image/png", png()), ("b.jpg", "image/jpeg", jpeg())])
+        self.clock[0] += 8 * 86400
+        record = self.core.get_upload(made["upload_id"])
+        self.assertEqual((record["status"], record["saved"]), ("expired", 1))
+        with self.assertRaisesRegex(ValueError, "No upload with this ID"):
+            self.core.update_upload("op-why-unknown", "upload-0123456789abcdef", why="fictional")
+
 
 class GetUploadTests(UploadCase):
     def test_wait_returns_as_soon_as_the_upload_finishes(self):
