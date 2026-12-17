@@ -167,6 +167,20 @@ class AuditLineTests(AuditCase):
             os.umask(previous)
         self.assertEqual(os.stat(self.audit_path).st_mode & 0o777, 0o640)
 
+    def test_a_file_made_again_after_a_move_is_group_readable_too(self):
+        audit = remote.AuditFile(self.audit_path)
+        previous = os.umask(0o077)
+        try:
+            audit.write({"event": "start"})
+            os.rename(self.audit_path, self.audit_path.with_name("moved.jsonl"))
+            audit.write({"event": "heartbeat"})
+        finally:
+            os.umask(previous)
+        self.assertEqual(os.stat(self.audit_path).st_mode & 0o777, 0o640)
+        os.chmod(self.audit_path, 0o600)  # an operator's own change to a file in use stays
+        audit.write({"event": "heartbeat"})
+        self.assertEqual(os.stat(self.audit_path).st_mode & 0o777, 0o600)
+
     async def test_a_flood_of_junk_does_not_hide_a_genuine_token_for_someone_else(self):
         self.build(unverified_log=remote.RateLimiter(limit=2), identity_log=remote.RateLimiter(limit=2))
         intruder = fixtures.signed(fixtures.okta_claims(sub="fixture-someone-else"))
@@ -505,6 +519,25 @@ class RestartAndEdgeTests(WatchCase):
         self.watch.step()
         self.assertEqual(closes(), 3)
 
+    def test_a_failing_close_command_runs_once_a_pass(self):
+        self.runner.results["fixture-close"] = [(1, b"")]
+        closes = lambda: len([c for c in self.runner.calls if c["command"][0] == "fixture-close"])
+        settings = {"close_command": ["fixture-close"]}
+        self.watcher(**settings)
+        self.write(*[rejected("wrong_subject")] * 60)
+        self.watch.step()
+        self.assertEqual(closes(), 1)
+        self.restart(**settings)  # its first pass tries again for the alerts that came after the failure
+        self.assertEqual(closes(), 2)
+        for _ in range(3):  # and then not until the next serious alert
+            self.watch.step()
+        self.assertEqual(closes(), 2)
+        self.runner.results["fixture-close"] = [(1, b""), (0, b"")]
+        self.write(*[rejected("wrong_subject")] * 60)
+        for _ in range(3):
+            self.watch.step()
+        self.assertEqual(closes(), 4)
+
     def sleeping(self):
         """A watcher whose computer can sleep: wall time moves, awake time doesn't."""
         self.up = [1000.0]
@@ -596,6 +629,8 @@ class RestartAndEdgeTests(WatchCase):
         path = self.base / "bad.json"
         for bad in ({"expected_network": ["192.0.2.0/24"]}, {"close_comand": ["fixture-close"]},
                     {"reads": {"cuont": 5}}, {"retry_later_minutes": 0},
+                    {"keep_days": 900000}, {"expected_networks": [1]}, {"expected_networks": ""},
+                    {"expected_networks": "192.0.2.0/24"}, {"expected_networks": False},
                     {"keep_days": 1.5}, {"day_megabytes": 0}, {"group_minutes": "15"}, {"poll_seconds": 0}, {"silence_minutes": True}, {"retry_attempts": 1.5},
                     {"reads": {"count": "many", "minutes": 10}}, {"withdrawals": 5}, {"rejections": {"count": 3, "minutes": -1}},
                     {"close_on": "tunnel_changed"}, {"close_on": ["endpoint_closed"]}, {"close_on": [["tunnel_changed"]]}):
@@ -832,6 +867,26 @@ class ReplacedFileTests(WatchCase):
         self.audit.write_text("".join(text.splitlines(keepends=True)[:3]))
         self.watch.step()
         self.assertEqual(self.watch.summary("2026-03-02")["accepted"], 4)
+
+    def test_the_servers_lines_are_never_taken_for_old_ones(self):
+        self.watcher()
+        server = remote.AuditFile(self.audit, clock=lambda: self.now[0])
+        at = self.now[0]
+        server.write(rejected("wrong_subject"))
+        self.watch.step()
+        self.advance(minutes=20)
+        self.replace()
+        now, self.now[0] = self.now[0], at
+        server.write(rejected("wrong_subject"))  # the same second and the same content
+        self.now[0] = now
+        self.watch.step()
+        self.assertEqual(self.kinds().count("token_wrong_identity"), 2)
+
+    def test_the_longest_keep_days_survives_midnight(self):
+        self.watcher(keep_days=watch.MAX_KEEP_DAYS)
+        self.advance(days=1)
+        self.watch.step()
+        self.assertEqual(self.kinds(), ["daily_summary"])
 
     def test_old_lines_in_a_replaced_file_are_not_checked_again(self):
         self.watcher(withdrawals={"count": 3, "minutes": 60})
