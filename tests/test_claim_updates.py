@@ -263,6 +263,18 @@ class ClaimUpdateTests(unittest.TestCase):
         self.assertIn(self.source, current['sources'])  # listed as history
         self.assertNotIn(self.source['source_id'], [e['source_id'] for e in current['evidence']])
 
+    def test_a_claim_citing_sixteen_sources_can_still_be_corrected(self):
+        claim = self.loan(boot=False)
+        for index in range(15):
+            self.update(claim, {f'mark_{index}': 'seen'})
+        approval = self.owner()
+        self.correct(claim, {**VALUE, 'shelf': 'Mine'}, **approval)
+        current = self.read(claim)
+        self.assertEqual(len(current['sources']), 16)
+        self.assertEqual(current['sources'][-1], approval['approval_sources'][0])
+        self.assertNotIn(self.source, current['sources'])  # the oldest gave way; version 1 still cites it
+        self.assertEqual(self.row(claim)['versions'][0]['sources'], [self.source])
+
     def test_correction_replays_and_may_leave_the_contract(self):
         claim = self.loan(); approval = self.owner(); rev = self.rev()
         args = ('same-fix', claim, 'shelved', 'The user says it is just shelved', rev)

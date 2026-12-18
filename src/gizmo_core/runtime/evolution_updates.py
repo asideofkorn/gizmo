@@ -97,8 +97,12 @@ def apply(engine, state, claim_id, sources, reason, changes, value, as_of, recor
     else:
         updates |= {field: copy.deepcopy(entry) for field in fields}
     ordered = [item for _, item in sorted(updates.items(), key=lambda pair: (pair[1]['version'], pair[0]))]
-    merged = gathered([claim['sources'], sources] if correction else [base, *(item['sources'] for item in ordered)],
-                      'sources')
+    if correction:
+        # Earlier sources no longer support the value, so the oldest give way at the limit; versions keep them all.
+        earlier = [source for source in claim['sources'] if source not in sources]
+        merged = gathered([earlier[max(0, len(earlier) + len(sources) - MAX_SOURCES):], sources], 'sources')
+    else:
+        merged = gathered([base, *(item['sources'] for item in ordered)], 'sources')
     level = approval_levels.EXPLICIT if approval == approval_levels.EXPLICIT else approval_levels.level(claim)
     stamp = approval_levels.stamp(level)
     if level == approval_levels.EXPLICIT:
