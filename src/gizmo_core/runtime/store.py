@@ -67,6 +67,7 @@ class Snapshot(dict):
         self._changes = {}
         self._listing = None
         self._fetched = {}
+        self._missing = set()
         self.receipt_edits = {}
 
     def source_revision(self, path):
@@ -102,6 +103,8 @@ class Snapshot(dict):
             return self._changes[path] is not None
         if self._listing is not None:
             return path in self._listing
+        if path in self._fetched or path in self._missing:
+            return path in self._fetched
         return self._store._git("cat-file", "-e", f"{self._revision}:{path}", check=False).returncode == 0
 
     def read_bytes(self, path):
@@ -119,7 +122,10 @@ class Snapshot(dict):
         # A newline would end the batch line early, so such a path keeps its single-file read.
         wanted = sorted({_path(p) for p in paths if p not in self._changes and p not in self._fetched and "\n" not in p})
         if wanted:
-            self._fetched.update(self._store._blobs(self._revision, wanted))
+            found = self._store._blobs(self._revision, wanted)
+            self._fetched.update(found)
+            # The batch also answers which of them are absent, so exists() needs no further call.
+            self._missing.update(p for p in wanted if p not in found)
 
     def read_json(self, path):
         return json.loads(self.read_bytes(path))

@@ -13,10 +13,16 @@ sys.path.insert(0, str(_HERE if (_HERE / "recipes.py").is_file() else _HERE.pare
 import recipes
 
 
+def table_paths():
+    return [f"personal/recipes/{name}.json" for name in recipes.TABLES]
+
+
 def _tables(snapshot):
-    paths = set(snapshot.paths("personal/recipes"))
+    # Check only the four table files: listing the folder or the tree grows with the workspace.
     required = {name: f"personal/recipes/{name}.json" for name in recipes.TABLES}
-    if not paths.intersection(required.values()):
+    snapshot.prefetch(required.values())
+    paths = {path for path in required.values() if snapshot.exists(path)}
+    if not paths:
         return None
     state = {}
     for name, path in required.items():
