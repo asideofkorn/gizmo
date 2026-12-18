@@ -26,6 +26,7 @@ from postgres_store import PostgresStore
 import evolution_identity
 from test_evolution_batch import SealedBatchTests
 from test_evolution_repair import RepairTests
+import test_claim_updates
 from store import Conflict
 
 
@@ -59,6 +60,28 @@ class PostgreSQLFixture:
         self.git_guard = patch("subprocess.run", side_effect=runtime_without_git)
         self.git_guard.start()
         self.addCleanup(self.git_guard.stop)
+
+
+class PostgresClaimUpdateTests(PostgreSQLFixture, test_claim_updates.ClaimUpdateTests):
+    def test_erasing_an_updates_source_erases_the_claim(self):
+        claim = self.loan(); source = self.note('Private fixture note.')
+        self.agent.update_claim('erased-update', claim, [source], 'Private fixture reason', self.rev(),
+                                changes={'stage':'private-stage'})
+        self.withdraw(source)
+        self.core.store.purge_withdrawn()
+        self.assertNotIn(claim, self.e.store.read()[1].get('claims', {}))
+        with self.e.store._connect() as conn:
+            for table in ('gizmo_pg_records', 'gizmo_pg_record_versions', 'gizmo_pg_claim_versions'):
+                kept = conn.execute(f'SELECT payload::text FROM {table} WHERE workspace=%s', (self.e.store.workspace,)).fetchall()
+                self.assertNotIn('private-stage', str(kept), table)
+
+    def test_undoing_a_repair_over_an_erased_version_is_refused(self):
+        claim = self.loan(); source, other = self.note('Ready.'), self.note('Replacement.')
+        self.update(claim, {'stage':'ready'}, source)
+        repair = self.repair(claim, other, {**test_claim_updates.VALUE, 'title':'Replaced'})
+        self.withdraw(source); self.core.store.purge_withdrawn()
+        with self.assertRaisesRegex(ValueError, 'erased'):
+            self.e.rollback_claim_repair(self.op(), repair, 'Undo', self.rev())
 
 
 class PostgresEvolutionTests(PostgreSQLFixture, EvolutionTests):

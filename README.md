@@ -20,7 +20,7 @@ Every tool call is checked against the connection's permission level:
 | Level | Flags | Adds |
 | --- | --- | --- |
 | Read | none | Discovery and reads |
-| Write | `--write` | Saves, corrections, previews |
+| Write | `--write` | Saves, corrections, claim updates, previews |
 | Apply | `--write --apply` | Applying previews the user confirmed (for example a catalog add) |
 | Operator | `--write --execute` | Evolution review: approving domain changes, user corrections and repairs |
 | Worker | `--evolution-worker-id ID` | Claiming and completing one kind of evolution job; nothing else |

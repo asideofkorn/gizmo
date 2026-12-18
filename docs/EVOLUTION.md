@@ -16,6 +16,23 @@ Qualification requires the People example and a small second domain using the sa
 
 Evolution uses a separate Git ref in the personal workspace. Existing observations and the SQLite reference profile retain their own stores. Use `discover_evolution` for its revision and registered contracts, `capture_claim` for source-bound provisional facts, and `query_domain` for projected claims. Exact source IDs, revisions and bounded locators are required. Explicit corrections need a reviewer connection (`--write --execute`); autonomous workers cannot promote contracts.
 
+### Updating a saved claim
+
+When a claim's value moves on, such as a stage, a rating or a date last checked, `update_claim` changes
+it on an ordinary save connection (`--write`) in any domain. It changes only the fields it names (or the
+whole value of a single-value claim), cites a saved input or record that shows the change, and keeps the
+claim's ID, its other fields, their sources, its authors and every earlier version. `query_domain` shows
+each updated field's source, reason, version and `as_of` day under `field_updates`; a field updated again
+drops the earlier update's source. An update must fit the active contract if the claim did, and it starts
+no drafting work of its own.
+
+An update records the change, not whose say-so it rests on, and never marks a claim as the user's.
+A claim that holds the user's correction (`protected`) is refused and still changes only through
+`correct_claim`. [DR-027](decisions/DR-027-say-so-levels.md) sets out how that will change.
+
+A claim depends on every source it cites, an update's included: withdrawing one hides the claim, and the
+PostgreSQL purge erases it, as for any claim. Save it again from what remains if it should stay.
+
 Connect a scoped worker through MCP (this starts tools, not model inference):
 
 ```sh

@@ -333,7 +333,8 @@ class CorrectionTests(Workspace):
         entity = self.core.capture_entity("e1", "Maple Lane", [self.source], self.rev(), kind="place")
         handle = entity["result"]["entity_id"]
         for record_id, tool in ((task["result"]["task_id"], "update_task"), (handle, "correct_entity"),
-                                (self.source, "version_of_source_id"), ("no-such-record", "get_context")):
+                                (self.source, "version_of_source_id"), ("cl-" + "0" * 24, "update_claim"),
+                                ("no-such-record", "get_context")):
             with self.assertRaisesRegex(ValueError, tool):
                 self.core.correct_record("c9", record_id, "Fix", self.rev(), text="Other")
 

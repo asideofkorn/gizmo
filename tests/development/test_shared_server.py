@@ -419,6 +419,7 @@ class ApplyProfileTests(unittest.TestCase):
                   "rollback_domain", "requeue_evolution_work", "close_evolution_batch"}
         apply_tools = self.tools(can_execute=True, can_review=False)
         self.assertIn("execute_operation", apply_tools)
+        self.assertIn("update_claim", apply_tools)
         self.assertFalse(review & apply_tools)
         self.assertTrue(review <= self.tools(can_execute=True))  # --execute keeps operator review
         self.assertNotIn("execute_operation", self.tools(can_execute=False))

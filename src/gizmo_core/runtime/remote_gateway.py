@@ -112,6 +112,8 @@ def withheld_tools():
 # change to the local wording fails the tests instead of leaving stale advice for hosted assistants.
 REMOTE_INSTRUCTIONS = (
     ("For a whole file, such as a contacts export, use capture_file once. ", ""),
+    ("When a claim's value changes, such as a stage or a rating, use update_claim instead of capturing a second "
+     "claim. ", ""),
     ("Evolution mutations use their own evolution revision, not the Core revision. ", ""),
     (" capture_claim may nominate a genuine contract gap; promotion is a separate reviewed operation.", ""),
 )
