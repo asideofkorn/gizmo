@@ -9,8 +9,6 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from test_evolution import legacy_correction
-
 HERE=Path(__file__).resolve().parent
 sys.path.insert(0,str(HERE))
 spec=importlib.util.spec_from_file_location('knowledge_experiment_test_target',HERE/'experiment.py')
@@ -203,6 +201,7 @@ class ExperimentTests(unittest.TestCase):
         shared=module.engine(run/'shared',m,batch,writable=True,can_execute=True)
         claim=shared.query_domain('support')['provisional'][0]
         # Archive-backed sources can't cite the user's words: a correction stored as before approval levels.
+        from test_evolution import legacy_correction
         legacy_correction(shared,'fixture-correction',claim['claim_id'],{'report':'corrected','tags':['one','one']},'Fixture correction')
         _,stored=shared.store.read();expected=shared._claims(stored,'support')
         compact=module.compact_known_claims(shared,['support'])
@@ -520,6 +519,7 @@ class ExperimentTests(unittest.TestCase):
         bound={'source_id':'sample-a','revision':self.entry['revision'],'locator':'line 1'}
         saved=target.capture_claim('synthetic-copy','support','Fictional account','unsafe_copy',excerpt,[bound],target.discover_evolution()['revision'])
         reviewer=module.engine(run/'candidate',m,b,writable=True,can_execute=True)
+        from test_evolution import legacy_correction
         legacy_correction(reviewer,'synthetic-correction',saved['result']['claim_id'],'short summary','Synthetic correction')
         audit=module.retention_audit(run/'candidate',[dict(self.entry,text=excerpt)])
         self.assertEqual(audit['exact_long_copy_source_ids'],['sample-a'])

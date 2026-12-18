@@ -29,8 +29,12 @@ def owner_word(core, words='Fixture agent: Should I change it? Fictional owner: 
         content=words, author='Fictional owner', captured='2026-12-05', coverage='full', tags=['fixture'],
         expected_revision=core.discover()['revision'])
     if person is None:
+        # The person has a source of their own, so withdrawing one exchange leaves the handle in place.
+        about = core.capture_input(operation_id=f'owner-about-{count}', title='Fictional owner', input_type='observation',
+            content='Fictional owner keeps this workspace.', author='Fictional owner', captured='2026-12-05',
+            coverage='full', tags=['fixture'], expected_revision=core.discover()['revision'])
         person = core.capture_entity(operation_id=f'owner-{count}', label='Fictional owner', kind='person',
-            sources=[saved['result']['source_id']], expected_revision=core.discover()['revision'])['result']['entity_id']
+            sources=[about['result']['source_id']], expected_revision=core.discover()['revision'])['result']['entity_id']
     return {'approved_by': person, 'approval_sources': [
         {'source_id': saved['result']['source_id'], 'revision': saved['revision'], 'locator': 'line 1'}]}
 
