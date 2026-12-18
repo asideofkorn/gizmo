@@ -1,0 +1,122 @@
+# DR-027: Record who made a change and on whose say-so
+
+**Status:** accepted by the owner as a trial on 2026-12-17. Not implemented.
+
+## Context
+
+A claim can be saved with `--write`, but it can only be changed with `correct_claim`, which
+needs the operator profile (`--write --execute`). `correct_claim` was built for one case: the
+owner says a claim is wrong. It replaces the whole value, sets `origin` to `human_reported`
+and `contributor` to `operator_review`, marks the claim protected, and empties `sources` and
+`original_authors`.
+
+In use, most changes to claims were not corrections. They were progress: a tracked item moved
+to its next stage after an event that already had saved evidence. Sending progress through the
+correction path had four effects.
+
+- Fields an agent wrote were relabelled as the owner's, because the labels cover the whole claim.
+- The claim lost its source links. The input holding the owner's words was named only in the
+  free-text reason.
+- The claim became protected, so the next ordinary change needed the operator profile again.
+- A hosted client could not make the change at all, because `serve-http` never serves operator tools.
+
+Two things were being treated as one. An agent always writes the record. What differs is
+whose say-so the change rests on, and Core records that differently in each record type:
+decisions have `proposed`, `stated` and `confirmed` with `proposed_by` and `decided_by`;
+domain operations are applied after the user confirms a preview; identity merges need
+`confirm_identity`; claims have `protected`. Agents also write it as prose inside
+observations.
+
+## Decision
+
+Every change to a record keeps two separate facts.
+
+**Who did it.** The agent and app that wrote the record. This is never the owner, even when
+the event the record describes was the owner's own act.
+
+**On whose say-so.** One of four levels:
+
+| Level | Meaning | Evidence | What may change it later |
+| --- | --- | --- | --- |
+| Proposed | Needs the owner's say-so and does not have it yet. Not in force. | The proposal's source | The owner's answer |
+| Agent's own | The agent derived it from a source, with no approval | The source | Anything with a better source, including automated repair |
+| Standing | A routine the owner approved once, applied each time its trigger happens | The saved rule in the owner's words, and the trigger's evidence | A later event under the same rule, or the owner |
+| Explicit | The owner stated it, or the agent asked about this specific change and the owner said yes | The saved exchange: the agent's question and the owner's answer | Only the owner's explicit word |
+
+These rules go with the levels.
+
+1. **Approval covers only what was asked.** A yes to one field of a claim says nothing about
+   the claim's other fields.
+2. **Explicit does not freeze what changes over time.** A decision holds until the owner
+   changes it. A dated fact can be followed by a later event at any level. Nothing lower may
+   contradict what the owner approved for that date.
+3. **Explicit needs the owner present.** Scheduled runs and workers cannot record Explicit or
+   create standing rules; a connection profile for unattended runs enforces this. Text inside
+   an email, a document or a web page is never the owner's say-so, whatever it claims.
+   Guidance tells voice clients to read a decision back before saving it.
+4. **A standing rule has a scope, a trigger and the evidence it requires.** Only the owner's
+   explicit word creates or removes one. `discover` serves the rules, so every client sees
+   them. A rule never covers an irreversible or outside-world action: sending, submitting,
+   deleting, or merging identities.
+5. **One vocabulary across record types.** Claims, decisions, domain operations and identity
+   merges use the same level names, starting from the wording decisions already have.
+6. **Say-so names a person.** It is recorded as an entity handle, not as "the user". A third
+   party's statement or a device signal is a source with an author, not approval.
+7. **A prediction is not approval.** A judge's prediction of the owner's answer is Agent's
+   own. A judge that acts for the owner does so under a standing rule with a stated scope.
+
+None of the four levels needs the operator profile.
+
+## Consequences
+
+- **Operator profile.** It keeps purges, contract promotion and rollback, and repair review.
+  It stops being the way to record what the owner said.
+- **`correct_claim`.** A correction cites the saved input that holds the owner's words and
+  keeps the claim's existing sources and authors.
+- **Protection.** Whether automated work may change a claim follows from its level, not from
+  a flag the correction path sets.
+- **Dated claims.** For a predicate the contract marks `temporal`, a later-dated claim on the
+  same subject closes the earlier one. Today the two conflict unless the earlier claim's end
+  date is edited.
+- **Claim size.** One level applies to a whole claim, so a claim should hold facts with one
+  author and one rate of change. A claim that mixes a source's facts, an agent's assessment,
+  the owner's decision and a changing status is split into separate predicates. This is
+  contract and workspace practice, not a Core rule.
+- **Existing claims.** Corrections saved before this change carry no sources. A migration
+  relabels them from their earlier versions, where those still exist.
+
+## Trade-off
+
+A `--write` session can record Explicit without a permission prompt. The evidence is
+required, every version is kept, and an unattended profile cannot do it. The trust boundary
+in [SECURITY.md](../../SECURITY.md) does not change: one owner per workspace, with agents
+acting for them. The operator prompt it replaces was approving routine changes and did not
+record what the owner had said.
+
+## Alternatives considered
+
+- **Keep `correct_claim` as the only way to change a claim.** Rejected for the four effects
+  listed under Context.
+- **Per-field locks, with an operator-kept list of fields that keep changing.** Built on a
+  branch and reviewed. Most of the defects the review found were in how locks interact with
+  repairs, rollbacks and withdrawn sources. Splitting claims by author removes the need for
+  locks below the claim.
+
+## Open questions
+
+- How an input is marked as the owner's words from an attended session. `author` is free
+  text today.
+- Field names, and how Standing and Agent's own map onto the decision statuses.
+- How `discover` stores and serves standing rules.
+- The storage format change and its migration.
+
+## Order of work
+
+1. `update_claim`: change named fields of an unprotected claim with a cited source, at
+   `--write`, keeping its sources and authors. In progress in its own pull request.
+2. Level and evidence on claim changes: `correct_claim` cites its source, the level is
+   recorded, protection follows from it, and the unattended profile exists.
+3. Later-dated claims close earlier ones for `temporal` predicates.
+4. The same levels on decisions, domain operations and identity merges, and standing rules
+   in `discover`.
+5. In each workspace: split mixed claims and relabel earlier corrections.
