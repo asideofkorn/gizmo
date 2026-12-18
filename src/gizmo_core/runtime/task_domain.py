@@ -19,9 +19,13 @@ def _normalize(text):
 
 
 def _observations(state):
-    if OBSERVATIONS not in state.paths(OBSERVATIONS):
+    # Read the one file rather than listing the whole tree, which grows with the workspace.
+    # A file this connection may not read was left out of listings, so it counts as absent too.
+    try:
+        raw = state.read_bytes(OBSERVATIONS)
+    except (FileNotFoundError, PermissionError):
         return {}
-    document = json.loads(state.read_bytes(OBSERVATIONS))
+    document = json.loads(raw)
     if (not isinstance(document, dict) or document.get("schema_version") != 1
             or not isinstance(document.get("records"), list)):
         raise ValueError("Unsupported inventory observation format.")
