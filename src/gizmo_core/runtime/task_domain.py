@@ -3,9 +3,13 @@ from datetime import date, datetime, timezone
 import hashlib
 import json
 import re
+import unicodedata
 
 OBSERVATIONS = "personal/inventory/observations.json"
 STATUS = {"open", "completed"}
+TYPOGRAPHY = str.maketrans({**dict.fromkeys("‘’‚‛′", "'"),
+                            **dict.fromkeys("“”„‟″", '"'),
+                            **dict.fromkeys("‐‑‒–—―−", "-")})
 
 
 def _id(source_id, locator=None):
@@ -15,6 +19,8 @@ def _id(source_id, locator=None):
 
 
 def _normalize(text):
+    # Apps retype curly quotes, dashes and ellipses as ASCII, so compare those as the same words.
+    text = unicodedata.normalize("NFKC", text).translate(TYPOGRAPHY)
     return " ".join(text.casefold().split())
 
 
@@ -157,12 +163,15 @@ def capture(core, state, revision, op, source_id, source_revision, title, contex
     return row
 
 
-def _quoted(text, **evidence):
+def _quoted(text, source_id=None, **evidence):
     quoted = {}
     for field, value in evidence.items():
         if value is not None:
             if _normalize(value) not in _normalize(text):
-                raise ValueError(f"The {field} text does not appear in the pinned source. Quote its exact words.")
+                source = "the pinned source" if source_id is None else f"this task's source {source_id}"
+                target = {"priority_evidence": "priority", "due_evidence": "due_date"}[field]
+                raise ValueError(f"The {field} text does not appear in {source}. Quote its exact words, "
+                                 f"or omit {target} if that source does not state it.")
             quoted[field] = value
     return quoted
 
@@ -200,7 +209,7 @@ def update(core, state, revision, op, task_id, reason, changes, clear):
             raise ValueError(f"Supply {evidence} together with {field}.")
     quoted = {}
     if "priority_evidence" in changes or "due_evidence" in changes:
-        quoted = _quoted(_source_text(core, state, row), priority_evidence=changes.get("priority_evidence"),
+        quoted = _quoted(_source_text(core, state, row), row["source_id"], priority_evidence=changes.get("priority_evidence"),
                          due_evidence=changes.get("due_evidence"))
     updated = {**row, **{k: v for k, v in changes.items() if k not in quoted}, **quoted}
     for field in clear:

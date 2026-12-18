@@ -354,6 +354,23 @@ class CorrectionTests(Workspace):
         with self.assertRaisesRegex(ValueError, "Supply at least one"):
             self.core.update_task("u2", task_id, "Nothing", self.rev())
 
+    def test_task_update_evidence_ignores_typographic_punctuation(self):
+        _, receipt = self.capture("typeset", content="[00:10] Speaker A: Sweep the porch — it’s due "
+                                                     "“next Friday”, 2026‑12‑11.\n")
+        source = receipt["result"]["source_id"]
+        task = self.core.capture_task("t2", source, receipt["revision"], "Sweep the porch", self.rev())
+        task_id = task["result"]["task_id"]
+        # Apps often retype curly quotes, dashes and non-breaking hyphens as plain ASCII.
+        dated = self.core.update_task("u3", task_id, "Source states the date.", self.rev(), due_date="2026-12-11",
+                                      due_evidence="porch - it's due \"next Friday\", 2026-12-11")
+        self.assertEqual(dated["result"]["due_date"], "2026-12-11")
+        with self.assertRaisesRegex(ValueError, "does not appear") as refused:
+            self.core.update_task("u4", task_id, "Guess", self.rev(), priority="high",
+                                  priority_evidence="urgent")
+        # update_task takes no source ID, so the refusal names the source the words must come from.
+        self.assertIn(source, str(refused.exception))
+        self.assertIn("omit priority", str(refused.exception))
+
 
 class RecordWithdrawalTests(Workspace):
     """G10: withdraw derived records and tasks, alone or with their input, and purge them."""
