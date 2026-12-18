@@ -1616,6 +1616,9 @@ class Core:
                     "with capture_input and version_of_source_id set to this ID, or withdraw it with withdraw_input.")
         if record_id in state.get("withdrawn_inputs", {}):
             return "That input was withdrawn."
+        if re.fullmatch(r"cl-[0-9a-f]{24}", record_id):
+            return ("That is a claim ID, which correct_record does not change. On a local connection, "
+                    "update_claim changes its fields, citing the saved source that shows the change.")
         return ("Supply the ID of a saved record in this workspace: the source_id of an observation, decision, "
                 "feedback, outcome or proposal, as returned when it was saved or by get_context.")
 

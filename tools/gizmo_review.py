@@ -55,7 +55,8 @@ DAILY_CAP = 10
 PYTHON = "/opt/homebrew/bin/python3.12"
 HELD = ("src/gizmo_core/runtime/postgres_schema.sql", ".github/*", "ops/*", "tools/gizmo_deploy.py",
         "tools/gizmo_review.py", "tools/privacy_check.py", "tools/privacy-allow.json",
-        "src/gizmo_core/runtime/gateway.py", "src/gizmo_core/runtime/evolution.py", "PROMOTION.md",
+        "src/gizmo_core/runtime/gateway.py", "src/gizmo_core/runtime/evolution.py",
+        "src/gizmo_core/runtime/evolution_updates.py", "PROMOTION.md",
         "AGENTS.md", "SECURITY.md", "LICENSE")
 SETTINGS = {"disableAllHooks": True, "autoMemoryEnabled": False, "claudeMdExcludes": ["**"],
             "enabledPlugins": {}, "disableWorkflows": True}

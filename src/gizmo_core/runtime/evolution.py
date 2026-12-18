@@ -24,7 +24,7 @@ import evolution_evidence
 
 READ_TOOLS = ('discover_evolution', 'query_domain', 'get_evolution_worker_skill', 'list_claim_repairs', 'get_evolution_batch',
               'get_extraction_coverage')
-WRITE_TOOLS = ('capture_claim', 'nominate_domain', 'enqueue_evolution_work', 'enqueue_identity_reconciliation',
+WRITE_TOOLS = ('capture_claim', 'update_claim', 'nominate_domain', 'enqueue_evolution_work', 'enqueue_identity_reconciliation',
                'enqueue_evolution_batch')
 REVIEW_TOOLS = ('bootstrap_domain', 'correct_claim', 'review_domain_change', 'rollback_domain', 'requeue_evolution_work', 'request_claim_repair', 'rollback_claim_repair', 'close_evolution_batch')
 WORKER_TOOLS = ('list_evolution_work', 'claim_evolution_work', 'get_evolution_work',
@@ -927,6 +927,25 @@ class Evolution:
             return {'claim_id':claim_id,'version':1,'nomination':candidate}
         return self._write(operation_id, payload, expected_revision, apply)
 
+    def update_claim(self, operation_id: str, claim_id: str, sources: list[dict[str, str]], reason: str,
+                     expected_revision: str, changes: dict[str, Any] | None = None, value: Any = None,
+                     as_of: str | None = None) -> dict[str, Any]:
+        """Change a saved claim when something moved on, such as a stage, a rating or a date last checked,
+        instead of capturing a second claim. Works in any domain. changes={field: new value} replaces only
+        those fields (a nested field is replaced whole); for a claim that is a single value, pass value.
+        sources cite the saved input or record that shows the change, as {source_id, revision, locator}:
+        save the user's words with capture_input first. as_of is the YYYY-MM-DD day it became true, if known.
+        The claim keeps its ID, its other fields, their sources, its authors and its history. A claim that
+        holds the user's correction (protected) is refused. Uses the evolution revision.
+        """
+        import evolution_updates
+        if self.worker_id: raise PermissionError('Workers contribute through their fenced assignments.')
+        evolution_updates.checked(sources, reason, changes, value, as_of)
+        payload = {'method':'update','claim_id':claim_id,'sources':sources,'reason':reason,'changes':changes,
+                   'value':value,'as_of':as_of}
+        return self._write(operation_id, payload, expected_revision, lambda state, _: evolution_updates.apply(
+            self, state, claim_id, sources, reason, changes, value, as_of, now()))
+
     def correct_claim(self, operation_id: str, claim_id: str, value: Any, reason: str,
                       expected_revision: str) -> dict[str, Any]:
         text(reason)
@@ -937,7 +956,9 @@ class Evolution:
             if any(v['canonical'] is None for v in self._entity_status({'subject':self._latest(row)['subject'],'value':value}).values()):
                 raise ValueError('Unknown entity handle in correction.')
             previous = row['versions'][-1]
-            retained = {key: value for key, value in previous.items() if key != 'date_evidence'}
+            # What updates recorded about each field's sources does not describe the user's correction.
+            retained = {key: value for key, value in previous.items()
+                        if key not in ('date_evidence', 'field_updates', 'base_sources')}
             row['versions'].append({**copy.deepcopy(retained), 'version':previous['version']+1, 'value':copy.deepcopy(value),
                 'origin':'human_reported', 'protected':True, 'reason':reason, 'recorded_at':now(),
                 'contributor':'operator_review', 'capture_method':'explicit_correction', 'sources':[], 'original_authors':[],

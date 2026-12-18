@@ -41,6 +41,9 @@ def request(engine,state,claim_id,reason,sources=None,candidate_id=None):
     if not row:raise ValueError('Unknown repair claim.')
     claim=engine._latest(row)
     if claim.get('protected'):raise ValueError('Protected user corrections cannot be automatically repaired.')
+    # A worker sees the whole claim, so it must still stand on its own evidence, not only on the repair's.
+    if any(s['availability']!='available' for s in engine._evidence(claim)):
+        raise ValueError("The claim's own evidence is withdrawn or changed; it cannot be repaired.")
     sources=copy.deepcopy(sources if sources is not None else claim['sources'])
     if any(s['availability']!='available' for s in engine._sources(sources)):
         raise ValueError('Repair requires available authorized source evidence.')
@@ -74,8 +77,11 @@ def request(engine,state,claim_id,reason,sources=None,candidate_id=None):
 def current(engine,state,case):
     if fingerprint(engine,state,case['claim_id'],case['sources'])!=case['fingerprint']:
         raise ValueError('Repair claim, entities or source evidence changed; request a new repair.')
-    if engine._latest(state['claims'][case['claim_id']]).get('protected'):
+    claim=engine._latest(state['claims'][case['claim_id']])
+    if claim.get('protected'):
         raise ValueError('Protected user corrections cannot be overwritten.')
+    if any(s['availability']!='available' for s in engine._evidence(claim)):
+        raise ValueError('Repair claim evidence is unavailable.')
     if any(s['availability']!='available' for s in engine._sources(case['sources'])):
         raise ValueError('Repair source is unavailable.')
     if case['status']=='awaiting_review' and case['proposal']['action']=='replace':
@@ -195,6 +201,7 @@ def rollback(engine,state,repair_id,reason):
     if latest['version']!=case['applied_version'] or latest.get('repair_id')!=repair_id or latest.get('protected'):
         raise ValueError('Later claim writes prevent rollback; reconcile explicitly.')
     previous=copy.deepcopy(row['versions'][-2])
+    if 'value' not in previous:raise ValueError('The version before the repair was erased; reconcile explicitly.')
     scoped(engine,previous['sources'],previous['sources'])
     if any(v['canonical'] is None for v in engine._entity_status(engine._latest({**row,'versions':[previous]})).values()):
         raise ValueError('Previous claim references unavailable entities.')
