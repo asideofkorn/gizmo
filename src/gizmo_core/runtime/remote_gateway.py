@@ -5,8 +5,9 @@ proxy. Every MCP request carries a bearer token, checked one of two ways. Signat
 verifies a signed JWT access token locally against the issuer's published keys: no secret and no call
 per token. Introspection mode (--introspection-url) asks the authorization server about each token
 (RFC 7662), for providers whose access tokens are opaque. A token's scope selects an existing profile: gizmo.read the read profile,
-gizmo.write the --write --apply profile. Operator review, worker, evolution write, administrative and
-path-based file tools are never served. Only POST is accepted.
+gizmo.write the --write --apply profile. Operator review, worker, administrative and
+path-based file tools are never served; of the evolution writes, only update_claim and correct_claim
+are. Only POST is accepted.
 
 Abuse limits: in introspection mode, tokens the server has never accepted share one introspection
 budget, so made-up tokens can't flood the authorization server; accepted tokens are re-checked once a
@@ -101,10 +102,14 @@ def _reject(reason):
     return None
 
 
+# Evolution writes the write scope serves: changing a claim's value, with the user's approval when it needs it.
+REMOTE_CLAIM_TOOLS = {"update_claim", "correct_claim"}
+
+
 def withheld_tools():
-    """Tools no remote scope serves: operator review, workers, evolution writes, administration and
+    """Tools no remote scope serves: operator review, workers, other evolution writes, administration and
     path-based files."""
-    return (set(evolution.REVIEW_TOOLS) | set(evolution.WORKER_TOOLS) | set(evolution.WRITE_TOOLS)
+    return (set(evolution.REVIEW_TOOLS) | set(evolution.WORKER_TOOLS) | set(evolution.WRITE_TOOLS) - REMOTE_CLAIM_TOOLS
             | set(gateway.WORK_TOOLS) | ADMIN_TOOLS | PATH_FILE_TOOLS)
 
 
@@ -112,9 +117,6 @@ def withheld_tools():
 # change to the local wording fails the tests instead of leaving stale advice for hosted assistants.
 REMOTE_INSTRUCTIONS = (
     ("For a whole file, such as a contacts export, use capture_file once. ", ""),
-    ("When a claim's value changes, such as a stage or a rating, use update_claim instead of capturing a second "
-     "claim. ", ""),
-    ("Evolution mutations use their own evolution revision, not the Core revision. ", ""),
     (" capture_claim may nominate a genuine contract gap; promotion is a separate reviewed operation.", ""),
 )
 REMOTE_DESCRIPTIONS = {
