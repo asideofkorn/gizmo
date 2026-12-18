@@ -415,11 +415,11 @@ class ApplyProfileTests(unittest.TestCase):
         return {tool.name for tool in asyncio.run(server.list_tools())}
 
     def test_apply_executes_confirmed_proposals_without_review_tools(self):
-        review = {"review_domain_change", "correct_claim", "request_claim_repair", "bootstrap_domain",
+        review = {"review_domain_change", "request_claim_repair", "bootstrap_domain",
                   "rollback_domain", "requeue_evolution_work", "close_evolution_batch"}
         apply_tools = self.tools(can_execute=True, can_review=False)
         self.assertIn("execute_operation", apply_tools)
-        self.assertIn("update_claim", apply_tools)
+        self.assertLessEqual({"update_claim", "correct_claim"}, apply_tools)
         self.assertFalse(review & apply_tools)
         self.assertTrue(review <= self.tools(can_execute=True))  # --execute keeps operator review
         self.assertNotIn("execute_operation", self.tools(can_execute=False))
