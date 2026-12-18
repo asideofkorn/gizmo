@@ -158,9 +158,15 @@ class PostgresSnapshot(Snapshot):
             return
         for p in wanted:
             _path(p)
-        self._partial_files.update(self._fetch_files(' AND path = ANY(%s)', (wanted,)))
+        found = self._fetch_files(' AND path = ANY(%s)', (wanted,))
+        self._partial_files.update(found)
+        self._missing.update(p for p in wanted if p not in found)
 
     def exists(self, path):
+        _path(path)
+        if self._file_cache is None and path not in self._changes and (path in self._partial_files or path in self._missing):
+            self._assert_cache_current()
+            return path in self._partial_files
         # A prefix listing of the path itself fetches only its own rows.
         return path in self.paths(path)
 

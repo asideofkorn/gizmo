@@ -258,6 +258,8 @@ class Core:
         if state.get("inputs"):
             domains.add("inputs")
         operations = {}
+        # One read for every file the domain checks below need; none of them lists the tree.
+        state.prefetch(["AGENTS.md", "personal/inventory/items.json", *recipe_domain.table_paths()])
         if self._inventory_active(state):
             domains.add("inventory")
             if self.writable:
@@ -321,8 +323,7 @@ class Core:
 
     @staticmethod
     def _inventory_active(state):
-        return ("personal/inventory/items.json" in state.paths("personal/inventory")
-                and "AGENTS.md" in state.paths("AGENTS.md")
+        return (state.exists("personal/inventory/items.json") and state.exists("AGENTS.md")
                 and b"personal/inventory/AGENTS.md" in state.read_bytes("AGENTS.md"))
 
     def get_context(self, query: str, domain: str = "all", limit: int = 20, offset: int = 0) -> dict[str, Any]:
