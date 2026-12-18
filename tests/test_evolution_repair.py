@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 from core import Core
 from evolution import Evolution
+from test_evolution import owner_word
 import gateway
 import worker_skills
 from mcp import ClientSession, StdioServerParameters
@@ -131,14 +132,14 @@ class RepairTests(unittest.TestCase):
 
     def test_source_and_version_changes_prevent_application_and_withhold_context(self):
         proposal,_=self.propose(self.request())
-        self.owner.correct_claim(self.op(),self.claim,'explicit user value','User correction',self.rev())
+        self.owner.correct_claim(self.op(),self.claim,'explicit user value','User correction',self.rev(),**owner_word(self.core))
         attempt=self.lease(self.reviewer,proposal['next_work_id'])
         ctx=self.reviewer.get_evolution_work(proposal['next_work_id'],attempt)
         self.assertNotIn('claim',ctx['inputs']);self.assertNotIn('proposal',ctx['inputs'])
         with self.assertRaises(ValueError):self.reviewer.submit_evolution_result(self.op(),proposal['next_work_id'],attempt,
             {'decision':'approve','reason':'stale','evidence':[self.bounds]})
         self.assertTrue(self.latest()['protected']);self.assertEqual(self.latest()['value'],'explicit user value')
-        with self.assertRaisesRegex(ValueError,'Protected'):self.request()
+        with self.assertRaisesRegex(ValueError,'user approved'):self.request()
 
     def test_unavailable_source_blocks_without_exposing_retained_proposal(self):
         proposal,_=self.propose(self.request());attempt=self.lease(self.reviewer,proposal['next_work_id'])
@@ -202,7 +203,7 @@ class RepairTests(unittest.TestCase):
         self.assertEqual(self.latest()['version'],3)
         # New repair, then a human correction: rollback must not erase the latter.
         case=self.request();proposal,_=self.propose(case);self.review(proposal)
-        self.owner.correct_claim(self.op(),self.claim,'User final value','Explicit correction',self.rev())
+        self.owner.correct_claim(self.op(),self.claim,'User final value','Explicit correction',self.rev(),**owner_word(self.core))
         with self.assertRaises(ValueError):self.owner.rollback_claim_repair(self.op(),case['repair_id'],'unsafe rollback',self.rev())
         self.assertEqual(self.latest()['value'],'User final value')
 

@@ -170,7 +170,7 @@ class ContextTests(unittest.TestCase):
 
     def test_compact_query_default_parity_source_withdrawal_and_no_store_mutation(self):
         self.boot();ordinary=self.claim('employer','Example Labs');protected=self.claim('employer','Reported Studio')
-        self.e.correct_claim(self.op(),protected,'Corrected Studio','Explicit fictional correction',self.rev())
+        self.e.correct_claim(self.op(),protected,'Corrected Studio','Explicit fictional correction',self.rev(),**baseline.owner_word(self.core))
         before_revision,before=self.e.store.read();before=copy.deepcopy(before)
         core_revision,core_before=self.core.store.read();core_before=copy.deepcopy(core_before)
         full=self.e.query_domain('people');explicit=self.e.query_domain('people',evidence_format='full')
@@ -201,7 +201,7 @@ class ContextTests(unittest.TestCase):
         value={'organization':'Sample Studio','role':'advisor'}
         structured=self.claim('employer',value)
         value={**value,'role':'reviewed advisor'}
-        self.e.correct_claim(self.op(),structured,value,'Explicit fictional user correction',self.rev())
+        self.e.correct_claim(self.op(),structured,value,'Explicit fictional user correction',self.rev(),**baseline.owner_word(self.core))
         guarded=copy.deepcopy(baseline.NEW)
         guarded['migrations']['employer']['wrap_scalars_only']=True
         _,before=self.e.store.read();before_claims=copy.deepcopy(before['claims'])

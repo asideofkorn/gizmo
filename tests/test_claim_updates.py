@@ -1,9 +1,10 @@
-"""Field updates to a saved claim (DR-027, step 1). Fictional sources only."""
+"""Field updates and corrections to a saved claim, with approval levels (DR-027, steps 1 and 2). Fictional sources only."""
 import copy
 import json
 import unittest
 
 import test_evolution
+from test_evolution import owner_word
 from evolution import Evolution
 from store import Conflict
 
@@ -82,21 +83,199 @@ class ClaimUpdateTests(unittest.TestCase):
         self.withdraw(ready)
         self.assertEqual(self.read(claim)['value']['stage'], 'lent')
 
-    def test_a_claim_with_the_users_correction_is_refused(self):
+    def owner(self, words='Fixture agent: Is the shelf Mine? Fictional owner: Yes.'):
+        if not hasattr(self, 'person'):
+            approval = owner_word(self.core, words)
+            self.person = approval['approved_by']
+            return approval
+        return owner_word(self.core, words, self.person)
+
+    def correct(self, claim, value, engine=None, **approval):
+        approval = approval or self.owner()
+        return (engine or self.agent).correct_claim(self.op(), claim, value, 'The user picked the shelf', self.rev(),
+                                                    **approval)['result']
+
+    def approve(self, claim, changes, engine=None, approval=None, source=None):
+        return self.update(claim, changes, source, engine, approval='explicit', **(approval or self.owner()))
+
+    def legacy(self, claim):
+        """A correction as correct_claim saved it before approval levels: protected, without sources."""
+        def apply(state, _):
+            row = state['claims'][claim]; previous = row['versions'][-1]
+            kept = {k: v for k, v in previous.items() if k not in ('approval', 'approved_by', 'approval_sources',
+                                                                 'field_updates', 'base_sources')}
+            row['versions'].append({**copy.deepcopy(kept), 'version': previous['version'] + 1,
+                'value': {**VALUE, 'shelf': 'Mine'}, 'origin': 'human_reported', 'protected': True,
+                'reason': 'Shelf', 'contributor': 'operator_review', 'capture_method': 'explicit_correction',
+                'sources': [], 'original_authors': [], 'basis': {'kind': 'explicit_user_correction', 'reason': 'Shelf'}})
+            return {}
+        self.e._write(self.op(), {'method': 'fixture-legacy-correction', 'claim_id': claim}, self.rev(), apply,
+                      review=True)
+
+    def test_new_claims_and_updates_are_the_agents_own(self):
         claim = self.loan()
-        self.e.correct_claim(self.op(), claim, {**VALUE, 'shelf': 'Mine'}, 'The user picked the shelf', self.rev())
+        self.assertEqual((self.read(claim)['approval'], self.row(claim)['versions'][0]['approval']), ('none', 'none'))
+        self.assertEqual(self.update(claim, {'stage': 'ready'})['approval'], 'none')
+        current = self.read(claim)
+        self.assertEqual((current['approval'], current['authority'], current['protected']),
+                         ('none', 'provisional_claim', False))
+        self.assertNotIn('approved_by', current)
+        self.assertEqual(current['field_updates']['stage']['approval'], 'none')
+
+    def test_correction_cites_the_users_words_and_keeps_sources_and_authors(self):
+        claim = self.loan(); self.update(claim, {'stage': 'ready'}, ready := self.note('Ready.', author='Library desk'))
+        before = self.read(claim); approval = self.owner()
+        result = self.correct(claim, {**VALUE, 'stage': 'ready', 'shelf': 'Mine'}, **approval)
+        self.assertEqual((result['version'], result['changed_fields'], result['approval']), (3, ['shelf'], 'explicit'))
+        current = self.read(claim); words = approval['approval_sources'][0]
+        self.assertEqual(current['value']['shelf'], 'Mine')
+        self.assertEqual(current['sources'], [self.source, ready, words])
+        self.assertEqual(current['original_authors'], ['Fictional owner', 'Fixture source', 'Library desk'])
+        self.assertEqual((current['approval'], current['approved_by'], current['approval_sources']),
+                         ('explicit', approval['approved_by'], [words]))
+        # Who wrote it is still the agent's connection; the claim is not relabelled as the user's report.
+        self.assertEqual((current['origin'], current['contributor'], current['capture_method']),
+                         (before['origin'], 'local-client', 'correction'))
+        self.assertEqual((current['authority'], current['protected']), ('owner_approved', True))
+        # Approval covers only the field it changed.
+        self.assertEqual(current['field_updates']['shelf']['approval'], 'explicit')
+        self.assertEqual(current['field_updates']['stage']['approval'], 'none')
+        self.assertEqual(current['base_sources'], [self.source])
+        self.assertNotIn('basis', current)
+
+    def test_an_agents_own_change_to_an_approved_claim_is_refused_with_what_to_cite(self):
+        claim = self.loan(); self.correct(claim, {**VALUE, 'shelf': 'Mine'})
         before = self.row(claim)
-        with self.assertRaisesRegex(PermissionError, 'correct_claim'):
+        with self.assertRaisesRegex(PermissionError, 'approval_sources'):
             self.update(claim, {'stage': 'ready'})
         self.assertEqual(self.row(claim), before)
 
-    def test_a_correction_after_updates_drops_their_field_records(self):
-        claim = self.loan(); self.update(claim, {'stage': 'ready'})
-        self.e.correct_claim(self.op(), claim, {**VALUE, 'stage': 'ready', 'shelf': 'Mine'}, 'Shelf', self.rev())
+    def test_an_approved_claim_changes_at_write_access_with_the_users_word(self):
+        claim = self.loan(); first = self.owner(); self.correct(claim, {**VALUE, 'shelf': 'Mine'}, **first)
+        second = self.owner('Fixture agent: It came in, mark it ready? Fictional owner: Yes.')
+        result = self.approve(claim, {'stage': 'ready'}, approval=second)
+        self.assertEqual((result['version'], result['approval']), (3, 'explicit'))
         current = self.read(claim)
-        self.assertNotIn('field_updates', current)
-        self.assertNotIn('base_sources', current)
-        self.assertEqual(current['sources'], [])
+        self.assertEqual(current['value'], {**VALUE, 'shelf': 'Mine', 'stage': 'ready'})
+        self.assertEqual(current['approval_sources'], first['approval_sources'] + second['approval_sources'])
+        # Once the user replaces the field again, the earlier word no longer supports the claim.
+        third = self.owner('Fixture agent: Back to A1? Fictional owner: Yes.')
+        self.correct(claim, {**VALUE, 'stage': 'ready'}, **third)
+        self.assertEqual(self.read(claim)['approval_sources'], second['approval_sources'] + third['approval_sources'])
+
+    def test_an_agents_own_claim_takes_the_users_word_for_one_field(self):
+        claim = self.loan()
+        self.approve(claim, {'stage': 'ready'})
+        current = self.read(claim)
+        self.assertEqual((current['approval'], current['field_updates']['stage']['approval']), ('explicit', 'explicit'))
+
+    def test_explicit_approval_without_valid_evidence_is_refused(self):
+        claim = self.loan(); self.correct(claim, {**VALUE, 'shelf': 'Mine'}); before = self.row(claim)
+        good = self.owner(); gone = self.owner(); self.withdraw(gone['approval_sources'][0])
+        link = self.core.capture_input(operation_id='fixture-link', title='Fictional link', input_type='observation',
+            content='https://example.invalid/shelf', author='Fictional owner', captured=None, coverage='reference',
+            tags=['fixture'], expected_revision=self.core.discover()['revision'])
+        record = self.core.capture_observation(operation_id='fixture-note', domain='library', subject='Tidal Atlas',
+            text='The owner wants it on the Mine shelf.', sources=[self.source['source_id']],
+            expected_revision=self.core.discover()['revision'])['result']
+        cite = lambda source_id, revision: [{'source_id': source_id, 'revision': revision, 'locator': 'line 1'}]
+        cases = {
+            'no evidence': dict(approved_by=good['approved_by']),
+            'no person': dict(approval_sources=good['approval_sources']),
+            'the user as text': dict(good, approved_by='the user'),
+            'unknown person': dict(good, approved_by='ent-' + '0' * 16),
+            'withdrawn words': gone,
+            'a link alone': dict(good, approval_sources=cite(link['result']['source_id'], link['revision'])),
+            'a record, not words': dict(good, approval_sources=cite(record['source_id'], self.core.discover()['revision'])),
+        }
+        for label, approval in cases.items():
+            with self.subTest(label), self.assertRaises(ValueError):
+                self.approve(claim, {'stage': 'ready'}, approval=approval)
+        for level in ('proposed', 'standing'):
+            with self.subTest(level), self.assertRaisesRegex(ValueError, 'explicit'):
+                self.update(claim, {'stage': 'ready'}, approval=level, **good)
+        with self.assertRaises(ValueError):
+            self.update(claim, {'stage': 'ready'}, approval='none', **good)
+        with self.assertRaisesRegex(ValueError, 'approval_sources'):
+            self.agent.correct_claim(self.op(), claim, {**VALUE, 'stage': 'ready'}, 'No word', self.rev())
+        self.assertEqual(self.row(claim), before)
+
+    def test_a_correction_saved_before_approval_levels_reads_as_explicit(self):
+        claim = self.loan(); self.legacy(claim)
+        current = self.read(claim)
+        self.assertNotIn('approval', self.row(claim)['versions'][-1])
+        self.assertEqual((current['approval'], current['authority']), ('explicit', 'owner_approved'))
+        with self.assertRaisesRegex(PermissionError, 'approval_sources'):
+            self.update(claim, {'stage': 'ready'})
+        with self.assertRaisesRegex(ValueError, 'approved'):
+            self.e.request_claim_repair(self.op(), claim, 'Fictional doubt', self.rev(), [self.source])
+        approval = self.owner()
+        self.approve(claim, {'stage': 'ready'}, approval=approval)
+        current = self.read(claim)
+        self.assertEqual(current['value'], {**VALUE, 'shelf': 'Mine', 'stage': 'ready'})
+        self.assertEqual((current['approval'], current['approval_sources']), ('explicit', approval['approval_sources']))
+        self.assertEqual(current['origin'], 'human_reported')  # kept from the older correction, not rewritten
+        self.assertNotIn('basis', current)
+
+    def test_automated_work_cannot_change_or_outrank_an_approved_claim(self):
+        claim = self.loan(); self.correct(claim, {**VALUE, 'shelf': 'Mine'})
+        with self.assertRaisesRegex(ValueError, 'approved'):
+            self.e.request_claim_repair(self.op(), claim, 'Fictional doubt', self.rev(), [self.source])
+        # A contradicting reconciliation queues no repair for it.
+        self.agent.enqueue_evolution_work(self.op(), 'claim-reconcile', 'library', [self.source], self.rev(), [claim])
+        proposer = self.crew()[0]
+        work = next(w['work_id'] for w in proposer.list_evolution_work()['eligible'] if w['type'] == 'claim-reconcile')
+        _, attempt = self.context(proposer, work)
+        result = proposer.submit_evolution_result(self.op(), work, attempt, {'claim_ids': [claim],
+            'disposition': 'contradicted', 'rationale': 'Fictional contradiction'})['result']
+        self.assertEqual(result['repairs'], [])
+        # An agent's own claim that disagrees does not outrank the approved one.
+        other = self.agent.capture_claim(self.op(), 'library', 'Tidal Atlas', 'loan', {**VALUE, 'shelf': 'B9'},
+                                         [self.source], self.rev())['result']['claim_id']
+        view = self.view()
+        self.assertEqual([c['claim_id'] for c in view['matches']], [claim])
+        self.assertEqual([(c['claim_id'], c['reason']) for c in view['provisional']], [(other, 'cardinality_conflict')])
+
+    def test_unattended_and_worker_connections_cannot_record_explicit_approval(self):
+        claim = self.loan(); approval = self.owner(); before = self.row(claim)
+        unattended = Evolution(self.root, writable=True, unattended=True)
+        for label, call in (
+                ('unattended update', lambda: self.approve(claim, {'stage': 'ready'}, unattended, approval)),
+                ('unattended correction', lambda: self.correct(claim, {**VALUE, 'shelf': 'Mine'}, unattended, **approval)),
+                ('worker correction', lambda: self.correct(claim, {**VALUE, 'shelf': 'Mine'}, self.w, **approval))):
+            with self.subTest(label), self.assertRaises(PermissionError):
+                call()
+        self.assertEqual(self.row(claim), before)
+        # The unattended profile still saves its own changes.
+        self.assertEqual(self.update(claim, {'stage': 'ready'}, engine=unattended)['approval'], 'none')
+
+    def test_withdrawing_the_users_words_hides_the_claim_like_a_withdrawn_source(self):
+        claim = self.loan(); approval = self.owner(); self.correct(claim, {**VALUE, 'shelf': 'Mine'}, **approval)
+        self.withdraw(approval['approval_sources'][0])
+        view = self.view()
+        self.assertEqual(view['matches'] + view['provisional'], [])
+        self.assertEqual([g['claim_id'] for g in view['gaps']], [claim])
+        with self.assertRaisesRegex(ValueError, 'own source'):
+            self.approve(claim, {'stage': 'ready'})
+
+    def test_a_correction_may_replace_what_a_withdrawn_source_said_but_not_keep_it(self):
+        claim = self.loan(); self.withdraw(self.source)
+        with self.assertRaisesRegex(ValueError, 'keeps'):
+            self.correct(claim, {**VALUE, 'shelf': 'Mine'})
+        self.correct(claim, {'title': 'Tidal Atlas, second edition', 'stage': 'lent', 'shelf': 'Mine'})
+        current = self.read(claim)
+        self.assertEqual(current['approval'], 'explicit')
+        self.assertIn(self.source, current['sources'])  # listed as history
+        self.assertNotIn(self.source['source_id'], [e['source_id'] for e in current['evidence']])
+
+    def test_correction_replays_and_may_leave_the_contract(self):
+        claim = self.loan(); approval = self.owner(); rev = self.rev()
+        args = ('same-fix', claim, 'shelved', 'The user says it is just shelved', rev)
+        first = self.agent.correct_claim(*args, **approval)
+        self.assertEqual(self.agent.correct_claim(*args, **approval), first)
+        self.assertEqual(first['result']['changed_fields'], ['*'])
+        self.assertEqual(self.read(claim)['reason'], 'value_type')
+        self.assertEqual(first['result']['nomination']['status'], 'nominated')
 
     def test_update_needs_an_ordinary_save_connection(self):
         claim = self.loan(); source = self.note('Ready.')

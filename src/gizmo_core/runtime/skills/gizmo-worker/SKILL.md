@@ -48,8 +48,8 @@ the exact same request after a lost acknowledgment.
 For `claim-repair`, test the rejection itself against the sources. Return a
 supported replacement, `no_change` if the rejection was mistaken, or `blocked`
 when the source cannot establish a safe answer. Preserve authorship, attribution,
-unknowns and dates; do not repair protected user corrections. Cite only authorized
-source intervals. If the needed line is outside the assignment, report the gap.
+unknowns and dates; never repair a value the user approved (`approval: explicit`).
+Cite only authorized source intervals. If the needed line is outside the assignment, report the gap.
 A better-fitting schema is not a reason to change a fact.
 
 For `repair-review`, use a separate reviewer session and the separately configured

@@ -18,7 +18,7 @@ import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
-from test_evolution import EvolutionTests
+from test_evolution import EvolutionTests, owner_word
 from test_evolution_identity import IdentityEvolutionTests
 from core import Core
 from evolution import Evolution
@@ -74,6 +74,23 @@ class PostgresClaimUpdateTests(PostgreSQLFixture, test_claim_updates.ClaimUpdate
             for table in ('gizmo_pg_records', 'gizmo_pg_record_versions', 'gizmo_pg_claim_versions'):
                 kept = conn.execute(f'SELECT payload::text FROM {table} WHERE workspace=%s', (self.e.store.workspace,)).fetchall()
                 self.assertNotIn('private-stage', str(kept), table)
+
+    def test_claim_version_rows_keep_protection_in_step_with_approval(self):
+        claim = self.loan(); self.update(claim, {'stage':'ready'})
+        approval = self.owner(); self.correct(claim, {**test_claim_updates.VALUE, 'stage':'ready', 'shelf':'Mine'}, **approval)
+        self.legacy(claim)
+        with self.e.store._connect() as conn:
+            rows = conn.execute('SELECT version, protected, payload->>\'approval\' FROM gizmo_pg_claim_versions '
+                                'WHERE workspace=%s AND claim_id=%s ORDER BY version', (self.e.store.workspace, claim)).fetchall()
+        self.assertEqual([tuple(row) for row in rows], [(1, False, 'none'), (2, False, 'none'), (3, True, 'explicit'),
+                                                         (4, True, None)])
+
+    def test_erasing_the_users_words_erases_the_claim(self):
+        claim = self.loan(); approval = self.owner('Fictional owner: the private shelf, yes.')
+        self.correct(claim, {**test_claim_updates.VALUE, 'shelf':'private-shelf'}, **approval)
+        self.withdraw(approval['approval_sources'][0])
+        self.core.store.purge_withdrawn()
+        self.assertNotIn(claim, self.e.store.read()[1].get('claims', {}))
 
     def test_undoing_a_repair_over_an_erased_version_is_refused(self):
         claim = self.loan(); source, other = self.note('Ready.'), self.note('Replacement.')
@@ -136,9 +153,10 @@ class PostgresEvolutionTests(PostgreSQLFixture, EvolutionTests):
     def test_claim_save_loads_source_authorization_once_however_many_inputs_are_cited(self):
         import read_session
         claim, source = self.cite_new_inputs(6)
+        approval = owner_word(self.core)
         for label, save in (
                 ('capture', lambda: self.e.capture_claim('last', 'fiction', 'ledger-x', 'kept', True, [source], self.rev())),
-                ('correct', lambda: self.e.correct_claim('fix', claim, False, 'Fictional correction', self.rev()))):
+                ('correct', lambda: self.e.correct_claim('fix', claim, False, 'Fictional correction', self.rev(), **approval))):
             with self.subTest(label):
                 calls = {'_denied_uncached':0, '_path_bindings_uncached':0, '_open_snapshot':0}
                 def counted(name):
@@ -157,6 +175,7 @@ class PostgresEvolutionTests(PostgreSQLFixture, EvolutionTests):
     def test_withdrawal_during_evidence_checks_refuses_the_claim_save(self):
         import read_session
         claim, _ = self.cite_new_inputs(3)
+        approval = owner_word(self.core)
         revision = self.rev()
         original = Evolution._input_check
         fired = []
@@ -169,13 +188,14 @@ class PostgresEvolutionTests(PostgreSQLFixture, EvolutionTests):
                     'Fixture withdrawal', self.core.store.read()[0])
             return result
         with patch.object(Evolution, '_input_check', race), self.assertRaisesRegex(Conflict, 'Source changed'):
-            self.e.correct_claim('fix-midway', claim, False, 'Fictional correction', revision)
+            self.e.correct_claim('fix-midway', claim, False, 'Fictional correction', revision, **approval)
         self.assertTrue(fired)
         self.assertEqual(self.rev(), revision)
         self.assertIsNone(self.e._core_pin)
 
     def test_evidence_snapshot_is_closed_before_publication(self):
         claim, _ = self.cite_new_inputs(2)
+        approval = owner_word(self.core)
         opened, at_commit = [], []
         original_open, original_fence = PostgresStore._open_snapshot, PostgresStore._lease_fence
         def opening(store):
@@ -187,7 +207,7 @@ class PostgresEvolutionTests(PostgreSQLFixture, EvolutionTests):
             return original_fence(store, *args)
         revision = self.rev()
         with patch.object(PostgresStore, '_open_snapshot', opening), patch.object(PostgresStore, '_lease_fence', fence):
-            self.e.correct_claim('fix-closed', claim, False, 'Fictional correction', revision)
+            self.e.correct_claim('fix-closed', claim, False, 'Fictional correction', revision, **approval)
         self.assertEqual(at_commit, [True])
 
 

@@ -39,12 +39,12 @@ class RetrievalIntegrityTests(unittest.TestCase):
         self.core.store.transact('changed',{},None,lambda s,r:s.write_bytes(path,b'changed source'))
         self.assertEqual(self.read()['matches'],[])
         self.assertEqual(self.read()['gaps'][0]['sources'][0]['availability'],'changed')
-        self.e.correct_claim(self.op(),first,'User corrected studio','Explicit fictional user correction',self.rev())
+        self.e.correct_claim(self.op(),first,'User corrected studio','Explicit fictional user correction',self.rev(),**fixtures.owner_word(self.core))
         self.core.withdraw_input('withdraw',self.source['source_id'],'Fictional withdrawal',self.core.store.read()[0])
         result=self.read()
         self.assertEqual(result['matches'][0]['value'],'User corrected studio')
         self.assertTrue(result['matches'][0]['protected'])
-        self.assertEqual(result['matches'][0]['authority'],'user_correction')
+        self.assertEqual((result['matches'][0]['authority'],result['matches'][0]['approval']),('owner_approved','explicit'))
 
     def test_request_reuse_work_counts_and_concurrent_publication_fence(self):
         import read_session
