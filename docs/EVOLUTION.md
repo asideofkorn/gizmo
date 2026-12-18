@@ -53,14 +53,17 @@ is who wrote it: always an agent or app, never the user. `approval` is whose say
   `explicit` approval with cited words; an agent's own change is refused with a message saying what to
   cite. For a fact that changes over time without the user's word, capture a separate claim with its own
   dates (step 3 will let a later-dated claim close an earlier one for `temporal` predicates).
-- **Approval covers what it changed.** `field_updates` records each field's `approval` (and its
-  `approved_by` and `approval_sources`). One level applies to the whole claim, so a claim the user approved
-  in part is held as a whole; split facts that change at different rates into separate predicates.
+- **Approval covers what the user said.** `update_claim` with `approval='explicit'` covers only the
+  fields it changes; `correct_claim` covers the whole value the user stated. `field_updates` records each
+  field's `approval` (with `approved_by` and `approval_sources`). One level applies to the whole claim, so a
+  claim the user approved in part is held as a whole; split facts that change at different rates into
+  separate predicates.
 - **A correction keeps history.** It keeps the claim's `sources` (adding the user's words), its
   `original_authors`, `origin` and earlier versions, records `capture_method: correction`, and asks for a
-  model review of the contract, which it need not fit. A source whose fields have all been replaced stays
-  listed but no longer supports the claim, so withdrawing it leaves the correction in place; for the same
-  reason a correction may replace what a withdrawn source said, but not keep any of it.
+  model review of the contract, which it need not fit. The earlier sources stay listed but no longer
+  support the corrected value: withdrawing one leaves the correction in place, and a claim whose source was
+  withdrawn can still be corrected. In general a claim depends only on the sources that still support one
+  of its fields, and on the user's words if it rests on them.
 - **Automated work.** Repairs, workers, batch reconciliation and `query_domain`'s conflict handling may
   change or outrank the agent's own claims, never one at `explicit`: a contradicted approved claim gets no
   repair, and a disagreeing claim is shown as a `cardinality_conflict` beside it. `query_domain` shows

@@ -189,7 +189,8 @@ class ContextTests(unittest.TestCase):
             reason='Fictional withdrawal',expected_revision=self.core.store.read()[0])
         full=self.e.query_domain('people');compact=self.e.query_domain('people',evidence_format='compact_v1')
         self.assertEqual(reconstruct_query(compact),full)
-        self.assertEqual(compact['evidence_metadata'],{})
+        # Only the user's saved words, which the correction rests on, are still cited.
+        self.assertEqual([m['title'] for m in compact['evidence_metadata'].values()],['Fictional exchange'])
         self.assertNotIn(ordinary,[c['claim_id'] for c in compact['matches']+compact['provisional']])
         self.assertNotIn('Example Labs',json.dumps(compact))
         self.assertTrue(any(g['claim_id']==ordinary for g in compact['gaps']))

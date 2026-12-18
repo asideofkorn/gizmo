@@ -35,6 +35,23 @@ def owner_word(core, words='Fixture agent: Should I change it? Fictional owner: 
         {'source_id': saved['result']['source_id'], 'revision': saved['revision'], 'locator': 'line 1'}]}
 
 
+def legacy_correction(engine, operation_id, claim_id, value, reason):
+    """Save a correction as correct_claim did before approval levels: protected, without sources or approval.
+    Stored claims in this form must keep working; engine needs the operator profile."""
+    def apply(state, _):
+        row = state['claims'][claim_id]; previous = row['versions'][-1]
+        kept = {k: v for k, v in previous.items() if k not in ('approval', 'approved_by', 'approval_sources',
+                                                             'field_updates', 'base_sources', 'date_evidence')}
+        row['versions'].append({**copy.deepcopy(kept), 'version': previous['version'] + 1, 'value': copy.deepcopy(value),
+            'origin': 'human_reported', 'protected': True, 'reason': reason, 'contributor': 'operator_review',
+            'capture_method': 'explicit_correction', 'sources': [], 'original_authors': [],
+            'basis': {'kind': 'explicit_user_correction', 'reason': reason}})
+        return {'claim_id': claim_id, 'version': previous['version'] + 1, 'protected': True}
+    return engine._write(operation_id, {'method': 'fixture-legacy-correction', 'claim_id': claim_id, 'value': value,
+                                        'reason': reason}, engine.discover_evolution(include_details=False)['revision'],
+                         apply, review=True)
+
+
 class EvolutionTests(unittest.TestCase):
     def setUp(self):
         temp = TemporaryDirectory(); self.addCleanup(temp.cleanup)

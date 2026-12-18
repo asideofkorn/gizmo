@@ -53,7 +53,7 @@ def apply(engine, state, claim_id, sources, reason, changes, value, as_of, recor
                               + approval_levels.CITE + ' For a change over time without their word, capture a '
                               'separate claim with its own dates.')
     approval_levels.verified(engine, approval, approved_by, approval_sources)
-    # A correction may replace what a withdrawn source said; what it keeps is checked once it is built.
+    # A correction rests on the user's words alone, so it may replace what a withdrawn source said.
     if not correction and not available(engine._evidence(claim)):
         raise ValueError("This claim's own source is withdrawn or changed, so it cannot be changed.")
     before = claim['value']
@@ -89,9 +89,16 @@ def apply(engine, state, claim_id, sources, reason, changes, value, as_of, recor
              'sources': copy.deepcopy(sources), 'approval': approval}
     if approval == approval_levels.EXPLICIT:
         entry |= {'approved_by': approved_by, 'approval_sources': copy.deepcopy(approval_sources)}
-    updates |= {field: copy.deepcopy(entry) for field in fields}
+    if correction:
+        # The user stated the whole value, so their words back every field of it, changed or not. The claim
+        # still lists its earlier sources; they no longer support it (see evolution_approval.supporting).
+        covered = sorted(after) if isinstance(after, dict) else [WHOLE]
+        updates = {field: copy.deepcopy(entry) for field in covered}
+    else:
+        updates |= {field: copy.deepcopy(entry) for field in fields}
     ordered = [item for _, item in sorted(updates.items(), key=lambda pair: (pair[1]['version'], pair[0]))]
-    merged = gathered([base, *(item['sources'] for item in ordered)], 'sources')
+    merged = gathered([claim['sources'], sources] if correction else [base, *(item['sources'] for item in ordered)],
+                      'sources')
     level = approval_levels.EXPLICIT if approval == approval_levels.EXPLICIT else approval_levels.level(claim)
     stamp = approval_levels.stamp(level)
     if level == approval_levels.EXPLICIT:
@@ -105,9 +112,6 @@ def apply(engine, state, claim_id, sources, reason, changes, value, as_of, recor
                'original_authors': sorted(authors | set(claim['original_authors'])),
                'contributor': engine.worker_id or 'local-client',
                'capture_method': CORRECTION if correction else UPDATE, 'recorded_at': recorded_at, **stamp}
-    if correction and not available(engine._evidence(version)):
-        raise ValueError('Fields this correction keeps rest on a withdrawn or changed source. Correct those fields '
-                         'too, or capture a new claim.')
     row['versions'].append(version)
     nomination = (engine._nominate(state, claim['domain'], 'A correction requires a model review.') if correction
                   else renominate(engine, state, claim['domain']))

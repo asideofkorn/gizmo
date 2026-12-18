@@ -4,7 +4,7 @@ import json
 import unittest
 
 import test_evolution
-from test_evolution import owner_word
+from test_evolution import legacy_correction, owner_word
 from evolution import Evolution
 from store import Conflict
 
@@ -99,18 +99,7 @@ class ClaimUpdateTests(unittest.TestCase):
         return self.update(claim, changes, source, engine, approval='explicit', **(approval or self.owner()))
 
     def legacy(self, claim):
-        """A correction as correct_claim saved it before approval levels: protected, without sources."""
-        def apply(state, _):
-            row = state['claims'][claim]; previous = row['versions'][-1]
-            kept = {k: v for k, v in previous.items() if k not in ('approval', 'approved_by', 'approval_sources',
-                                                                 'field_updates', 'base_sources')}
-            row['versions'].append({**copy.deepcopy(kept), 'version': previous['version'] + 1,
-                'value': {**VALUE, 'shelf': 'Mine'}, 'origin': 'human_reported', 'protected': True,
-                'reason': 'Shelf', 'contributor': 'operator_review', 'capture_method': 'explicit_correction',
-                'sources': [], 'original_authors': [], 'basis': {'kind': 'explicit_user_correction', 'reason': 'Shelf'}})
-            return {}
-        self.e._write(self.op(), {'method': 'fixture-legacy-correction', 'claim_id': claim}, self.rev(), apply,
-                      review=True)
+        legacy_correction(self.e, self.op(), claim, {**VALUE, 'shelf': 'Mine'}, 'Shelf')
 
     def test_new_claims_and_updates_are_the_agents_own(self):
         claim = self.loan()
@@ -137,11 +126,19 @@ class ClaimUpdateTests(unittest.TestCase):
         self.assertEqual((current['origin'], current['contributor'], current['capture_method']),
                          (before['origin'], 'local-client', 'correction'))
         self.assertEqual((current['authority'], current['protected']), ('owner_approved', True))
-        # Approval covers only the field it changed.
-        self.assertEqual(current['field_updates']['shelf']['approval'], 'explicit')
-        self.assertEqual(current['field_updates']['stage']['approval'], 'none')
-        self.assertEqual(current['base_sources'], [self.source])
+        # The user stated the whole value, so their words back every field; earlier sources stay listed.
+        self.assertEqual({f: u['approval'] for f, u in current['field_updates'].items()},
+                         dict.fromkeys(VALUE, 'explicit'))
+        self.assertEqual([e['source_id'] for e in current['evidence']], [words['source_id']])
         self.assertNotIn('basis', current)
+
+    def test_approving_one_field_covers_only_that_field(self):
+        claim = self.loan(); approval = self.owner()
+        self.approve(claim, {'stage': 'ready'}, approval=approval, source=approval['approval_sources'][0])
+        current = self.read(claim)
+        self.assertEqual({f: u['approval'] for f, u in current['field_updates'].items()}, {'stage': 'explicit'})
+        # The other fields still rest on the claim's first source.
+        self.assertIn(self.source['source_id'], [e['source_id'] for e in current['evidence']])
 
     def test_an_agents_own_change_to_an_approved_claim_is_refused_with_what_to_cite(self):
         claim = self.loan(); self.correct(claim, {**VALUE, 'shelf': 'Mine'})
@@ -158,10 +155,10 @@ class ClaimUpdateTests(unittest.TestCase):
         current = self.read(claim)
         self.assertEqual(current['value'], {**VALUE, 'shelf': 'Mine', 'stage': 'ready'})
         self.assertEqual(current['approval_sources'], first['approval_sources'] + second['approval_sources'])
-        # Once the user replaces the field again, the earlier word no longer supports the claim.
+        # A later correction states the whole value, so only its words support the claim from then on.
         third = self.owner('Fixture agent: Back to A1? Fictional owner: Yes.')
         self.correct(claim, {**VALUE, 'stage': 'ready'}, **third)
-        self.assertEqual(self.read(claim)['approval_sources'], second['approval_sources'] + third['approval_sources'])
+        self.assertEqual(self.read(claim)['approval_sources'], third['approval_sources'])
 
     def test_an_agents_own_claim_takes_the_users_word_for_one_field(self):
         claim = self.loan()
@@ -258,13 +255,11 @@ class ClaimUpdateTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'own source'):
             self.approve(claim, {'stage': 'ready'})
 
-    def test_a_correction_may_replace_what_a_withdrawn_source_said_but_not_keep_it(self):
+    def test_a_correction_rests_on_the_users_words_alone(self):
         claim = self.loan(); self.withdraw(self.source)
-        with self.assertRaisesRegex(ValueError, 'keeps'):
-            self.correct(claim, {**VALUE, 'shelf': 'Mine'})
-        self.correct(claim, {'title': 'Tidal Atlas, second edition', 'stage': 'lent', 'shelf': 'Mine'})
+        self.correct(claim, {**VALUE, 'shelf': 'Mine'})
         current = self.read(claim)
-        self.assertEqual(current['approval'], 'explicit')
+        self.assertEqual((current['approval'], current['value']['shelf']), ('explicit', 'Mine'))
         self.assertIn(self.source, current['sources'])  # listed as history
         self.assertNotIn(self.source['source_id'], [e['source_id'] for e in current['evidence']])
 
