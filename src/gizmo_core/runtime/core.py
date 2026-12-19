@@ -1617,8 +1617,9 @@ class Core:
         if record_id in state.get("withdrawn_inputs", {}):
             return "That input was withdrawn."
         if re.fullmatch(r"cl-[0-9a-f]{24}", record_id):
-            return ("That is a claim ID, which correct_record does not change. On a local connection, "
-                    "update_claim changes its fields, citing the saved source that shows the change.")
+            return ("That is a claim ID, which correct_record does not change. update_claim changes its fields, "
+                    "citing the saved source that shows the change; correct_claim replaces its value when the user "
+                    "says it is wrong, citing their saved words.")
         return ("Supply the ID of a saved record in this workspace: the source_id of an observation, decision, "
                 "feedback, outcome or proposal, as returned when it was saved or by get_context.")
 

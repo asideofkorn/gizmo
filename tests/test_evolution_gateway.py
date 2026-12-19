@@ -48,6 +48,37 @@ class EvolutionGatewayTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.names(evolution_worker_id='fixture-worker', writable=True)
 
+    def test_write_profiles_correct_claims_and_unattended_cannot_record_the_users_approval(self):
+        from core import Core
+        from test_evolution import owner_word
+        self.assertLessEqual({'update_claim', 'correct_claim'}, self.names(writable=True))
+        self.assertIn('correct_claim', self.names(writable=True, unattended=True))
+        with self.assertRaises(ValueError):
+            self.names(unattended=True)
+        core = Core(self.root, writable=True)
+        saved = core.capture_input(operation_id='fixture-source', title='Fictional source', input_type='observation',
+            content='The fictional reading room opens at nine.', author='Fixture source', captured='2026-12-03',
+            coverage='full', tags=['fixture'], expected_revision=core.discover()['revision'])
+        source = {'source_id': saved['result']['source_id'], 'revision': saved['revision'], 'locator': 'line 1'}
+        approval = owner_word(core)
+
+        def call(server, name, arguments):
+            async def run():
+                return await server.call_tool(name, arguments)
+            return asyncio.run(run())
+        attended, unattended = (gateway.build_server(self.root, True, False, unattended=flag) for flag in (False, True))
+        revision = call(attended, 'discover_evolution', {'include_details': False})[1]['revision']
+        claim = call(attended, 'capture_claim', {'operation_id': 'fixture-claim', 'domain': 'library',
+            'subject': 'Reading room', 'predicate': 'opens_at', 'value': '09:00', 'sources': [source],
+            'expected_revision': revision})[1]['result']['claim_id']
+        fix = {'claim_id': claim, 'value': '10:00', 'reason': 'Fictional owner says ten',
+               'approved_by': approval['approved_by'], 'approval_sources': approval['approval_sources']}
+        revision = call(attended, 'discover_evolution', {'include_details': False})[1]['revision']
+        with self.assertRaisesRegex(Exception, 'user present'):
+            call(unattended, 'correct_claim', {**fix, 'operation_id': 'fixture-fix-1', 'expected_revision': revision})
+        fixed = call(attended, 'correct_claim', {**fix, 'operation_id': 'fixture-fix-2', 'expected_revision': revision})
+        self.assertEqual(fixed[1]['result']['approval'], 'explicit')
+
     def test_stdio_discovery_and_cli_share_separate_revision(self):
         async def check():
             params = StdioServerParameters(command=sys.executable, args=[
