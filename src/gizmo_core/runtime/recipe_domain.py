@@ -79,6 +79,14 @@ def validate_ref(snapshot, revision, subject, recipe_revision_id):
     recipes.resolve_revision(state, recipes.revision_ref(subject, recipe_revision_id))
 
 
+def current_ref(snapshot, recipe_id):
+    """The recipe_id@revision_id reference for a catalog recipe's current revision, or None."""
+    state = _tables(snapshot)
+    row = next((r for r in (state or {}).get("recipes", [])
+                if isinstance(r, dict) and r.get("id") == recipe_id and r.get("kind") == "recipe"), None)
+    return f"{recipe_id}@{row['current_revision_id']}" if row and row.get("current_revision_id") else None
+
+
 def search(snapshot, revision, query):
     """Return active recipe revisions and attributable, revision-specific cooking history."""
     state = _tables(snapshot)

@@ -95,6 +95,17 @@ class RecipeOperationTests(Base):
                 "recipe_id": "lentil-soup", "revision": self.revised(), "correction_reason": "x",
                 "confirmed_at": "2026-12-07T11:00:00Z", "provenance": ["x"]}, self.rev())
 
+    def test_recipe_note_refusal_says_what_to_cite(self):
+        note = self.capture_recipe(op="op-cap-note", content="Lentil soup needs more cumin.")["result"]["source_id"]
+        observe = lambda op, subject, sources: self.core.capture_observation(
+            op, "recipes", subject, "Needs more cumin next time.", sources, self.rev())
+        with self.assertRaisesRegex(ValueError, r"lentil-soup@r1"):
+            observe("op-obs-unpinned", "lentil-soup", [note])
+        with self.assertRaisesRegex(ValueError, r"'Lentil soup' is not a catalog recipe ID.*get_context"):
+            observe("op-obs-name", "Lentil soup", [note])
+        saved = observe("op-obs-pinned", "lentil-soup", [note, "lentil-soup@r1"])
+        self.assertEqual(saved["result"]["subject"], "lentil-soup")
+
 
 if __name__ == "__main__":
     import unittest

@@ -1348,15 +1348,26 @@ class Core:
             self._check_sources(state, rev, sources, domain)
             entity_domain.validate_links(state, details.get("entities"), details.get("relations"))
             if domain == "recipes":
-                references = [s[len(subject) + 1:] for s in sources if s.startswith(subject + "@")]
-                if len(references) != 1:
-                    raise ValueError("Use the bare recipe ID as subject and include exactly one recipe_id@revision_id in sources.")
-                recipe_domain.validate_ref(state, rev, subject, references[0])
+                self._check_recipe_ref(state, rev, subject, sources)
             event = {**row, "base_revision": rev, **provenance.stamp()}
             state.setdefault("events", {})[op] = event
             return event
 
         return self._write(op, row, expected, apply, additive=True)
+
+    def _check_recipe_ref(self, state, rev, subject, sources):
+        """A recipes record names one catalog recipe as subject and pins exactly one of its revisions."""
+        references = [s[len(subject) + 1:] for s in sources if s.startswith(subject + "@")]
+        if len(references) != 1:
+            pinned = recipe_domain.current_ref(state, subject)
+            if pinned is None:
+                raise ValueError(f"{subject!r} is not a catalog recipe ID. In the recipes domain, use a recipe ID "
+                                 "from get_context(domain='recipes') as subject and cite exactly one "
+                                 "recipe_id@revision_id in sources. For a note about something that is not a "
+                                 "catalog recipe, save it in another domain, such as general.")
+            raise ValueError(f"Cite exactly one revision of {subject} in sources: add {pinned!r} (its current "
+                             "revision) alongside the other sources.")
+        recipe_domain.validate_ref(state, rev, subject, references[0])
 
     def _check_sources(self, state, rev, sources, domain):
         """Every source must resolve: a workspace ID, a recipe reference, a URL or external:<id>."""
@@ -1589,10 +1600,7 @@ class Core:
                 raise ValueError("Only outcomes take verification.")
             self._check_sources(state, rev, new["sources"], new["domain"])
             if new["domain"] == "recipes":
-                references = [s[len(new["subject"]) + 1:] for s in new["sources"] if s.startswith(new["subject"] + "@")]
-                if len(references) != 1:
-                    raise ValueError("Use the bare recipe ID as subject and include exactly one recipe_id@revision_id in sources.")
-                recipe_domain.validate_ref(state, rev, new["subject"], references[0])
+                self._check_recipe_ref(state, rev, new["subject"], new["sources"])
             for key in ("saved_by", "app", "session"):
                 new.pop(key, None)
             new.update(source_id=operation_id, supersedes=record_id, correction_reason=reason, base_revision=rev,
