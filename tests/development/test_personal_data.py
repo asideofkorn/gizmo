@@ -164,6 +164,17 @@ class CommitmentTests(Workspace):
                                        due_date="2026-12-05", due_evidence="by 2026-12-05")
         self.assertEqual(dated["result"]["due_date"], "2026-12-05")
 
+    def test_evidence_matches_despite_typographic_punctuation(self):
+        # Apps retype curly quotes and dashes as plain ones; the words are still the source's.
+        _, receipt = self.capture("typed", content="[00:10] Speaker A: It’s due Dec 5–6 — “firm”.\n")
+        source, rev = receipt["result"]["source_id"], receipt["revision"]
+        dated = self.core.capture_task("t1", source, rev, "Hand in", self.rev(), due_date="2026-12-05",
+                                       due_evidence="It's due Dec 5-6 - \"firm\"")
+        self.assertEqual(dated["result"]["due_evidence"], "It's due Dec 5-6 - \"firm\"")
+        with self.assertRaisesRegex(ValueError, "does not appear"):
+            self.core.capture_task("t2", source, rev, "Hand in", self.rev(), locator="[00:10]",
+                                   due_date="2026-12-05", due_evidence="It's due Dec 7")
+
 
 class DecisionTests(Workspace):
     """G4: decisions record who proposed and who decided."""
