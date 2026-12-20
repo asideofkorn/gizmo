@@ -4,6 +4,7 @@ from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
 import unittest
+import uuid
 from unittest.mock import patch
 
 from core import Core
@@ -19,6 +20,40 @@ OLD = {'predicates': {'employer': {'value_type': 'string', 'cardinality': 'one',
 NEW = {'predicates': {'employment': {'value_type': 'object', 'fields': {'organization': 'string', 'role': 'string'},
                                     'required': ['organization'], 'cardinality': 'many', 'temporal': True}},
        'migrations': {'employer': {'predicate': 'employment', 'wrap': 'organization'}}}
+
+
+def owner_word(core, words='Fixture agent: Should I change it? Fictional owner: Yes, change it.', person=None):
+    """The user's explicit approval for a claim change: their saved words and their entity handle (DR-027)."""
+    count = uuid.uuid4().hex[:12]
+    saved = core.capture_input(operation_id=f'owner-word-{count}', title='Fictional exchange', input_type='observation',
+        content=words, author='Fictional owner', captured='2026-12-05', coverage='full', tags=['fixture'],
+        expected_revision=core.discover()['revision'])
+    if person is None:
+        # The person has a source of their own, so withdrawing one exchange leaves the handle in place.
+        about = core.capture_input(operation_id=f'owner-about-{count}', title='Fictional owner', input_type='observation',
+            content='Fictional owner keeps this workspace.', author='Fictional owner', captured='2026-12-05',
+            coverage='full', tags=['fixture'], expected_revision=core.discover()['revision'])
+        person = core.capture_entity(operation_id=f'owner-{count}', label='Fictional owner', kind='person',
+            sources=[about['result']['source_id']], expected_revision=core.discover()['revision'])['result']['entity_id']
+    return {'approved_by': person, 'approval_sources': [
+        {'source_id': saved['result']['source_id'], 'revision': saved['revision'], 'locator': 'line 1'}]}
+
+
+def legacy_correction(engine, operation_id, claim_id, value, reason):
+    """Save a correction as correct_claim did before approval levels: protected, without sources or approval.
+    Stored claims in this form must keep working; engine needs the operator profile."""
+    def apply(state, _):
+        row = state['claims'][claim_id]; previous = row['versions'][-1]
+        kept = {k: v for k, v in previous.items() if k not in ('approval', 'approved_by', 'approval_sources',
+                                                             'field_updates', 'base_sources', 'date_evidence')}
+        row['versions'].append({**copy.deepcopy(kept), 'version': previous['version'] + 1, 'value': copy.deepcopy(value),
+            'origin': 'human_reported', 'protected': True, 'reason': reason, 'contributor': 'operator_review',
+            'capture_method': 'explicit_correction', 'sources': [], 'original_authors': [],
+            'basis': {'kind': 'explicit_user_correction', 'reason': reason}})
+        return {'claim_id': claim_id, 'version': previous['version'] + 1, 'protected': True}
+    return engine._write(operation_id, {'method': 'fixture-legacy-correction', 'claim_id': claim_id, 'value': value,
+                                        'reason': reason}, engine.discover_evolution(include_details=False)['revision'],
+                         apply, review=True)
 
 
 class EvolutionTests(unittest.TestCase):
@@ -72,7 +107,7 @@ class EvolutionTests(unittest.TestCase):
         self.assertEqual(matches[captured]['value'],value)
         self.assertEqual(matches[original]['value'],{'organization':'Example Labs'})
         corrected={**value,'labels':['reviewed','reported','reviewed']}
-        self.e.correct_claim(self.op(),captured,corrected,'User corrected the list while retaining unknown owner',self.rev())
+        self.e.correct_claim(self.op(),captured,corrected,'User corrected the list while retaining unknown owner',self.rev(),**owner_word(self.core))
         later=self.claim('employment',{'organization':'Third Example','assigned_owner':None,'labels':[]})
         self.e.rollback_domain(self.op(),'people',1,'Restore previous view without dropping object claims',self.rev())
         view=self.e.query_domain('people');provisional={c['claim_id']:c for c in view['provisional']}
@@ -251,16 +286,19 @@ class EvolutionTests(unittest.TestCase):
         self.assertNotIn('Sample Studio', str(view))
         self.assertIn(claim, {x['claim_id'] for x in view['gaps']})
 
-    def test_correction_has_own_basis_and_survives_original_source_withdrawal(self):
+    def test_correction_rests_on_the_users_words_and_survives_original_source_withdrawal(self):
         self.boot(); claim=self.claim('employer','Example Labs')
-        self.e.correct_claim(self.op(),claim,'Corrected Organization','User clarified their own role',self.rev())
+        approval=owner_word(self.core)
+        self.e.correct_claim(self.op(),claim,'Corrected Organization','User clarified their own role',self.rev(),**approval)
         self.core.withdraw_input(operation_id='withdraw',source_id=self.source['source_id'],reason='withdraw old source',
                                  expected_revision=self.core.discover()['revision'])
         value=self.e.query_domain('people')['matches'][0]
         self.assertEqual(value['value'],'Corrected Organization')
-        self.assertEqual(value['sources'],[]);self.assertEqual(value['evidence'],[])
-        self.assertEqual(value['original_authors'],[])
-        self.assertEqual(value['basis']['kind'],'explicit_user_correction')
+        # The replaced value's source stays listed as history; only the user's words support the value now.
+        self.assertEqual(value['sources'],[self.source,*approval['approval_sources']])
+        self.assertEqual([e['source_id'] for e in value['evidence']],[approval['approval_sources'][0]['source_id']])
+        self.assertEqual(value['original_authors'],['Fictional owner','Fixture source'])
+        self.assertEqual((value['approval'],value['approved_by']),('explicit',approval['approved_by']))
         self.assertTrue(value['protected'])
 
     def test_invalid_locator_and_reserved_domains_are_rejected(self):
@@ -280,7 +318,7 @@ class EvolutionTests(unittest.TestCase):
         self.assertEqual(next(c for c in current if c['candidate_id']==old['candidate_id'])['status'],'superseded')
         jobs=self.w.list_evolution_work()['eligible'];self.assertEqual(len(jobs),1)
         self.assertNotEqual(jobs[0]['work_id'],old['work_id'])
-        self.e.correct_claim(self.op(),first,{'organization':'Corrected Example'},'user correction',self.rev())
+        self.e.correct_claim(self.op(),first,{'organization':'Corrected Example'},'user correction',self.rev(),**owner_word(self.core))
         _,state=self.e.store.read();self.assertEqual(len(state['claims'][first]['versions']),2)
 
     def test_atomic_source_guard_rejects_withdrawal_between_validation_and_publish(self):
@@ -354,7 +392,7 @@ class EvolutionTests(unittest.TestCase):
 
     def test_new_source_claim_cannot_displace_protected_correction(self):
         self.boot();claim=self.claim('employer','Example Labs')
-        self.e.correct_claim(self.op(),claim,'User Correction','explicit correction',self.rev())
+        self.e.correct_claim(self.op(),claim,'User Correction','explicit correction',self.rev(),**owner_word(self.core))
         conflicting=self.claim('employer','Example Labs')
         view=self.e.query_domain('people')
         self.assertEqual([x['claim_id'] for x in view['matches']],[claim])

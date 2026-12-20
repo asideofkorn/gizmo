@@ -1,6 +1,7 @@
 # DR-027: Record who made a change and on whose say-so
 
-**Status:** accepted by the owner as a trial on 2026-12-17. Not implemented.
+**Status:** accepted by the owner as a trial on 2026-12-17. Steps 1 and 2 are implemented for claims;
+steps 3 to 5 are not.
 
 ## Context
 
@@ -113,9 +114,14 @@ record what the owner had said.
 ## Order of work
 
 1. `update_claim`: change named fields of an unprotected claim with a cited source, at
-   `--write`, keeping its sources and authors. In progress in its own pull request.
+   `--write`, keeping its sources and authors. Implemented.
 2. Level and evidence on claim changes: `correct_claim` cites its source, the level is
-   recorded, protection follows from it, and the unattended profile exists.
+   recorded, protection follows from it, and the unattended profile exists. Implemented: claim
+   versions carry `approval` (`none`, `proposed`, `standing`, `explicit`), `approved_by` and
+   `approval_sources`; `correct_claim` and `update_claim` record `explicit` at `--write`, also over
+   `serve-http`; `--write --unattended` and workers cannot; older protected claims read as
+   `explicit` without a migration. `proposed` and `standing` are defined but refused on claims until
+   step 4. See [EVOLUTION.md](../EVOLUTION.md#approval-who-wrote-a-change-and-on-whose-say-so).
 3. Later-dated claims close earlier ones for `temporal` predicates.
 4. The same levels on decisions, domain operations and identity merges, and standing rules
    in `discover`.

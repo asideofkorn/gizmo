@@ -4,7 +4,7 @@
 
 The design combines best-effort updates from ordinary conversations, explicit capture/review assignments, and independent discovery by authorized source workers. A client may omit a useful update; source workers can recover only what is available in their authorized sources. Information confined to an inaccessible conversation remains a coverage gap.
 
-Keep original authorship, contributor identity, capture method, source support and authority distinct. An agent's summary is derived knowledge even when it cites an original. Explicit user corrections remain protected; unavailable evidence stays unresolved. Accepting provisional knowledge does not make it verified. Claim versions preserve correction history; more complete verification remains roadmap work. No global trust score is assigned to a model or client.
+Keep original authorship, contributor identity, capture method, source support and authority distinct. An agent's summary is derived knowledge even when it cites an original. A value the user approved changes only with their word; unavailable evidence stays unresolved. Accepting provisional knowledge does not make it verified. Claim versions preserve correction history; more complete verification remains roadmap work. No global trust score is assigned to a model or client.
 
 ## Evolution: claims, contracts and reviewed promotion
 
@@ -14,7 +14,7 @@ For example, evidence of concurrent and historical employment may reveal that on
 
 Qualification requires the People example and a small second domain using the same machinery, without domain-specific Core changes. It also covers interruption, duplicate work, conflicting evidence, stale proposals and reversible promotion. The earlier runtime remains preserved as a baseline. The [recorded qualification](../evals/ontology-evolution/ACCEPTANCE.md) passed 20/20 drafting cycles, 10/10 corrected extraction cycles and 40/40 fresh-reader sessions across Codex and Claude. Initial extraction failures are retained alongside the fix. Both reader arms answered correctly: structured coverage improved, final-answer accuracy did not, and some token costs increased. The fictional fixtures and qualification tools are included here for reproducible follow-up.
 
-Evolution uses a separate Git ref in the personal workspace. Existing observations and the SQLite reference profile retain their own stores. Use `discover_evolution` for its revision and registered contracts, `capture_claim` for source-bound provisional facts, and `query_domain` for projected claims. Exact source IDs, revisions and bounded locators are required. Explicit corrections need a reviewer connection (`--write --execute`); autonomous workers cannot promote contracts.
+Evolution uses a separate Git ref in the personal workspace. Existing observations and the SQLite reference profile retain their own stores. Use `discover_evolution` for its revision and registered contracts, `capture_claim` for source-bound provisional facts, and `query_domain` for projected claims. Exact source IDs, revisions and bounded locators are required. Updates and corrections work on an ordinary `--write` connection (see below); autonomous workers cannot promote contracts.
 
 ### Updating a saved claim
 
@@ -26,9 +26,56 @@ each updated field's source, reason, version and `as_of` day under `field_update
 drops the earlier update's source. An update must fit the active contract if the claim did, and it starts
 no drafting work of its own.
 
-An update records the change, not whose say-so it rests on, and never marks a claim as the user's.
-A claim that holds the user's correction (`protected`) is refused and still changes only through
-`correct_claim`. [DR-027](decisions/DR-027-say-so-levels.md) sets out how that will change.
+An update is the agent's own unless it carries the user's approval (next section). It never relabels
+the claim's origin, contributor or authors.
+
+### Approval: who wrote a change and on whose say-so
+
+Each claim version keeps two separate facts ([DR-027](decisions/DR-027-say-so-levels.md)). `contributor`
+is who wrote it: always an agent or app, never the user. `approval` is whose say-so it rests on:
+
+| `approval` | Meaning | Recorded on claims |
+| --- | --- | --- |
+| `none` | The agent's own, from a source. The default for `capture_claim` and `update_claim`. | Yes |
+| `explicit` | The user said so, or said yes when asked about this change. Names the person in `approved_by` (an entity handle) and cites their saved words in `approval_sources`. | Yes |
+| `standing` | A routine the user approved once. | Refused until standing rules are stored (step 4) |
+| `proposed` | Waiting for the user's answer. | Refused until step 4 |
+
+- **Recording `explicit`.** `correct_claim` (the user says the value is wrong; replaces the whole value)
+  always records it; `update_claim` records it with `approval='explicit'`. Both need only `--write`, and
+  both work over `serve-http`. Save the exchange (the agent's question and the user's answer) with
+  `capture_input` first and cite it. Core checks that the cited source is a saved input that is still
+  available (not a record, a note or a link alone), that `approved_by` is a known entity handle, and that
+  the connection is attended. It records the input's author and the app that saved it but cannot tell
+  whose words an input holds. Text inside an email, a document or a web page is never the user's
+  approval, whatever it says.
+- **A claim at `explicit` changes only with the user's word.** Any change to it must itself carry
+  `explicit` approval with cited words; an agent's own change is refused with a message saying what to
+  cite. For a fact that changes over time without the user's word, capture a separate claim with its own
+  dates (step 3 will let a later-dated claim close an earlier one for `temporal` predicates).
+- **Approval covers what the user said.** `update_claim` with `approval='explicit'` covers only the
+  fields it changes; `correct_claim` covers the whole value the user stated. `field_updates` records each
+  field's `approval` (with `approved_by` and `approval_sources`). One level applies to the whole claim, so a
+  claim the user approved in part is held as a whole; split facts that change at different rates into
+  separate predicates.
+- **A correction keeps history.** It keeps the claim's `sources` (adding the user's words), its
+  `original_authors`, `origin` and earlier versions, records `capture_method: correction`, and asks for a
+  model review of the contract, which it need not fit. The earlier sources stay listed but no longer
+  support the corrected value: withdrawing one leaves the correction in place, and a claim whose source was
+  withdrawn can still be corrected. In general a claim depends only on the sources that still support one
+  of its fields, and on the user's words if it rests on them.
+- **Automated work.** Repairs, workers, batch reconciliation and `query_domain`'s conflict handling may
+  change or outrank the agent's own claims, never one at `explicit`: a contradicted approved claim gets no
+  repair, and a disagreeing claim is shown as a `cardinality_conflict` beside it. `query_domain` shows
+  `approval` on every claim, and `authority` is `owner_approved` or `provisional_claim`.
+- **Who cannot record it.** The worker profile and the unattended profile (`--write --unattended`, for
+  scheduled runs) can save their own changes but are refused `explicit`.
+- **Older claims.** No storage format change and no migration. A claim saved before approval levels reads
+  as `explicit` if it was a protected correction and as `none` otherwise. `protected` is still written on
+  each version, derived from the level, for older readers. Older corrections have no sources; relabelling
+  them is step 5.
+- **Withdrawn words.** The user's cited words count as the claim's evidence: withdrawing them hides the
+  claim, and the PostgreSQL purge erases it, as with any withdrawn source.
 
 A claim depends on every source it cites, an update's included: withdrawing one hides the claim, and the
 PostgreSQL purge erases it, as for any claim. Save it again from what remains if it should stay.

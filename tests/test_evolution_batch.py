@@ -8,7 +8,7 @@ import jsonschema
 
 from core import Core
 from evolution import Evolution, contract_checked, digest, projected
-from test_evolution import git
+from test_evolution import git, owner_word
 
 
 RANGE = {'estimate': {'minimum': 3, 'maximum': 5, 'unit': 'hours', 'qualifier': 'about'}}
@@ -177,6 +177,21 @@ class SealedBatchTests(unittest.TestCase):
         self.assertEqual(self.work('domain-draft'), [])
         self.assertEqual(self.work('claim-repair'), [repair['work_id']])
         self.assertEqual(self.view()['next_action'], 'finish_repairs')
+
+    def test_batch_reconciliation_never_repairs_a_claim_the_user_approved(self):
+        claim = self.operator.capture_claim(self.op(), 'learning', 'Workshop 1', 'study_time', RANGE,
+                                            [self.binding(1)], self.revision())['result']['claim_id']
+        writer = Evolution(self.root, writable=True)
+        writer.correct_claim(self.op(), claim, {'estimate': {**RANGE['estimate'], 'qualifier': 'exactly'}},
+                             'Fictional owner says exactly', self.revision(), **owner_word(self.core))
+        batch = self.open([self.root_spec(1, 'claim-reconcile', claim_ids=[claim])])
+        [work] = batch['root_work_ids']
+        result = self.submit(work, self.claim(work), {'claim_ids': [claim], 'disposition': 'contradicted',
+                                                      'rationale': 'Fictional source says about.'})
+        self.assertEqual(result['repairs'], [])
+        view = self.view(batch['batch_id'])
+        self.assertEqual(view['next_action'], 'resolve_blocker_or_close')
+        self.assertEqual(view['repair_statuses'], {})
 
     def test_existing_contract_can_close_batch_without_a_domain_change(self):
         self.operator.bootstrap_domain(self.op(), 'learning', CONTRACT, 'Fixture approval.', self.revision())

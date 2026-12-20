@@ -200,7 +200,9 @@ class ExperimentTests(unittest.TestCase):
         self.advance();run,state,m=module.checked(self.run);batch=m['batches'][0]
         shared=module.engine(run/'shared',m,batch,writable=True,can_execute=True)
         claim=shared.query_domain('support')['provisional'][0]
-        shared.correct_claim('fixture-correction',claim['claim_id'],{'report':'corrected','tags':['one','one']},'Fixture correction',shared.discover_evolution()['revision'])
+        # Archive-backed sources can't cite the user's words: a correction stored as before approval levels.
+        from test_evolution import legacy_correction
+        legacy_correction(shared,'fixture-correction',claim['claim_id'],{'report':'corrected','tags':['one','one']},'Fixture correction')
         _,stored=shared.store.read();expected=shared._claims(stored,'support')
         compact=module.compact_known_claims(shared,['support'])
         self.assertEqual(compact['support']['claims'],expected)
@@ -517,7 +519,8 @@ class ExperimentTests(unittest.TestCase):
         bound={'source_id':'sample-a','revision':self.entry['revision'],'locator':'line 1'}
         saved=target.capture_claim('synthetic-copy','support','Fictional account','unsafe_copy',excerpt,[bound],target.discover_evolution()['revision'])
         reviewer=module.engine(run/'candidate',m,b,writable=True,can_execute=True)
-        reviewer.correct_claim('synthetic-correction',saved['result']['claim_id'],'short summary','Synthetic correction',reviewer.discover_evolution()['revision'])
+        from test_evolution import legacy_correction
+        legacy_correction(reviewer,'synthetic-correction',saved['result']['claim_id'],'short summary','Synthetic correction')
         audit=module.retention_audit(run/'candidate',[dict(self.entry,text=excerpt)])
         self.assertEqual(audit['exact_long_copy_source_ids'],['sample-a'])
         self.assertTrue(audit['semantic_reconstruction_review_required'])

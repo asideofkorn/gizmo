@@ -282,7 +282,7 @@ decision after the pilot.
   candidate and queues repairs for the explicitly identified faulty claims.
   Rejecting a schema without that field does not label all its facts incorrect.
 - A queued `claim-reconcile` result with disposition `contradicted` automatically
-  queues repair proposals for its unprotected claims. The result remains
+  queues repair proposals for its claims the user has not approved. The result remains
   agent-reported until the separate review step; it never edits facts directly.
 
 A normal `--evolution-worker-id proposer` connection can lease `claim-repair`
@@ -297,7 +297,7 @@ A separately configured connection with `--evolution-worker-id reviewer
 claim that work or submit its results, even using the same worker ID. The proposer
 ID cannot review its own proposal. Reviewer approval can apply the exact bounded
 proposal; it does not grant contract promotion, identity merging, general writes
-or access to protected correction APIs. Only the operator configures this flag.
+or `correct_claim`. Only the operator configures this flag.
 Use a separate reviewer session as well: different IDs enforce role separation,
 but cannot attest that two IDs represent different models or independent thought.
 
