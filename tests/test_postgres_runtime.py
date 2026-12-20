@@ -62,6 +62,23 @@ class PostgreSQLFixture:
         self.addCleanup(self.git_guard.stop)
 
 
+class PostgresDatedClaimTests(PostgreSQLFixture, test_claim_updates.DatedClaimTests):
+    def test_erasing_the_later_claims_source_reopens_the_earlier_claim(self):
+        requested = self.dated('requested', '2026-01-05')
+        source = self.note('Private fixture note: ready.')
+        ready = self.dated('private-ready', '2026-02-01', source=source)
+        self.assert_current([ready], [requested])
+        self.withdraw(source)
+        self.core.store.purge_withdrawn()
+        self.assertNotIn(ready, self.e.store.read()[1].get('claims', {}))
+        view = self.assert_current([requested])
+        self.assertFalse({'closed_on', 'closed_by'} & set(view['matches'][0]))
+        with self.e.store._connect() as conn:
+            rows = conn.execute('SELECT version FROM gizmo_pg_claim_versions WHERE workspace=%s AND claim_id=%s',
+                                (self.e.store.workspace, requested)).fetchall()
+        self.assertEqual(len(rows), 1)  # the close was never stored on the earlier claim
+
+
 class PostgresClaimUpdateTests(PostgreSQLFixture, test_claim_updates.ClaimUpdateTests):
     def test_erasing_an_updates_source_erases_the_claim(self):
         claim = self.loan(); source = self.note('Private fixture note.')
