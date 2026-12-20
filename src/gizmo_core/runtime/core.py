@@ -559,7 +559,7 @@ class Core:
 
         This tool stores text. Use reference coverage for a URL alone: content is just that URL, and
         source_url, when given, is the same URL (Core fills it in when omitted). For a note about a link,
-        use user_description coverage. Excerpts, summaries and
+        or several links together, use user_description coverage. Excerpts, summaries and
         transcriptions have different coverage from whole source text or original-media bytes.
         Use version_of_source_id to link enriched or corrected text to an earlier input; give the same
         source_url as that input (none if it has none).
@@ -592,6 +592,9 @@ class Core:
             raise ValueError("Expected normal or sensitive.")
         if coverage == "reference":
             link = input_capture.link_only(content)
+            if link is None and input_capture.kind({"coverage": coverage}, content) == "reference":
+                raise ValueError("Reference coverage takes a single URL. Save each link as its own reference "
+                                 "capture, or save several links together with user_description coverage.")
             if link is None:
                 raise ValueError("Reference coverage takes content that is a single URL and nothing else. "
                                  "For a note about a link, use user_description coverage.")
@@ -633,7 +636,9 @@ class Core:
 
         def apply(state, revision):
             if coverage in {"full", "excerpt", "summary", "transcribed"} and actual == "reference":
-                raise ValueError("A URL alone has reference coverage. Supply retained source text for this coverage.")
+                raise ValueError("A URL alone has reference coverage. Supply retained source text for this coverage, "
+                                 "or save a single URL with reference coverage and several links with "
+                                 "user_description coverage.")
             if version_of_source_id is not None:
                 previous = state.get("inputs", {}).get(version_of_source_id)
                 if previous is None:

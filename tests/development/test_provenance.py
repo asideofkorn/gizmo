@@ -75,6 +75,15 @@ class ProvenanceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "user_description"):
             self.capture(op="op-prov-ref-3", content=f"Fictional route to the gym: {link}", coverage="reference")
 
+    def test_several_links_are_not_sent_back_and_forth_between_coverages(self):
+        links = "- https://fixture.example.invalid/route-a\n- https://fixture.example.invalid/route-b"
+        # Each refusal names the coverage that accepts a list of links, instead of pointing at the other refusal.
+        for coverage in ("full", "reference"):
+            with self.subTest(coverage=coverage), self.assertRaisesRegex(ValueError, "several links.*user_description"):
+                self.capture(op=f"op-prov-links-{coverage}", content=links, coverage=coverage)
+        saved = self.capture(op="op-prov-links", content=links, coverage="user_description")["result"]
+        self.assertEqual(saved["capture_kind"], "reference")
+
     def test_observations_and_corrections_are_stamped(self):
         source = self.capture()["result"]["source_id"]
         token = provenance.CLIENT.set("fictional-app 1.2")
