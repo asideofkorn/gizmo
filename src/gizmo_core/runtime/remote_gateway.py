@@ -118,6 +118,8 @@ def withheld_tools():
 REMOTE_INSTRUCTIONS = (
     ("For a whole file, such as a contacts export, use capture_file once. ", ""),
     (" capture_claim may nominate a genuine contract gap; promotion is a separate reviewed operation.", ""),
+    (" For a predicate the contract marks temporal, capture a later event as a new claim with effective_from "
+     "instead: it closes the earlier one.", ""),
 )
 REMOTE_DESCRIPTIONS = {
     "capture_image": (("original bytes up to 20 MiB. Send the original file as uploaded: don't resize, compress or "
@@ -134,6 +136,9 @@ REMOTE_DESCRIPTIONS = {
                              "those bytes, so skip those.",
                              "Before importing files, look each one up by content_sha256 and skip those already "
                              "saved; this connection can't read local paths."),),
+    "update_claim": (("(capture_claim with effective_from)",
+                      "(capture_claim with effective_from, which this connection can't save; ask the user to "
+                      "save it through a local Gizmo connection)"),),
 }
 
 

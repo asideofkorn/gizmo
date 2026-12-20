@@ -423,3 +423,194 @@ class ClaimUpdateTests(unittest.TestCase):
         self.update(claim, {'shelf': 'B2'}, shelved)
         # The rejected repair's source never becomes the claim's base.
         self.assertEqual(self.read(claim)['sources'], [self.source, ready, shelved])
+
+
+STATUS = {'predicates': {
+    'status': {'value_type': 'string', 'cardinality': 'one', 'temporal': True},
+    'genre': {'value_type': 'string', 'cardinality': 'many', 'temporal': True},
+    'shelf': {'value_type': 'string', 'cardinality': 'one', 'temporal': False}}}
+
+
+class DatedClaimTests(unittest.TestCase):
+    """A later-dated claim closes an earlier open-ended one for a temporal predicate (DR-027, step 3)."""
+    rev, op, process = ClaimUpdateTests.rev, ClaimUpdateTests.op, ClaimUpdateTests.process
+    note, withdraw, owner, crew, context = (getattr(ClaimUpdateTests, name) for name in
+                                            ('note', 'withdraw', 'owner', 'crew', 'context'))
+
+    def setUp(self):
+        ClaimUpdateTests.setUp(self)
+        self.e.bootstrap_domain(self.op(), 'library', STATUS, 'Reviewed fictional contract', self.rev())
+
+    def dated(self, value, start, end=None, predicate='status', source=None, engine=None, **approval):
+        if approval:
+            approval['approval'] = 'explicit'
+        return (engine or self.agent).capture_claim(self.op(), 'library', 'Tidal Atlas', predicate, value,
+            [source or self.source], self.rev(), effective_from=start, effective_to=end, **approval)['result']['claim_id']
+
+    def view(self, **kwargs):
+        return self.agent.query_domain('library', **kwargs)
+
+    def ids(self, rows):
+        return sorted(row['claim_id'] for row in rows)
+
+    def closes(self, view):
+        return {row['claim_id']: (row['closed_on'], row['closed_by']) for row in view['history']}
+
+    def assert_current(self, current, history=(), provisional=()):
+        view = self.view(include_history=True)
+        self.assertEqual(self.ids(view['matches']), sorted(current))
+        self.assertEqual(self.ids(view['history']), sorted(history))
+        self.assertEqual(self.ids(view['provisional']), sorted(provisional))
+        return view
+
+    def test_a_later_dated_claim_closes_an_open_earlier_one(self):
+        requested = self.dated('requested', '2026-01-05'); ready = self.dated('ready', '2026-02-01')
+        view = self.view()
+        self.assertEqual(self.ids(view['matches']), [ready])
+        self.assertEqual((view['provisional'], view['total_counts']['history']), ([], 1))
+        self.assertNotIn('history', view)
+        history = self.assert_current([ready], [requested])
+        earlier = history['history'][0]
+        self.assertEqual((earlier['closed_on'], earlier['closed_by'], earlier['effective_to']),
+                         ('2026-02-01', ready, None))
+        self.assertNotIn('closed_by', history['matches'][0])
+        # What it was on a given day.
+        for day, expected in (('2025-12-31', []), ('2026-01-05', [requested]), ('2026-01-31', [requested]),
+                              ('2026-02-01', [ready]), ('2027-06-01', [ready])):
+            with self.subTest(day):
+                self.assertEqual(self.ids(self.view(at=day)['matches']), expected)
+        # Nothing is stored on the earlier claim: the close is worked out when read.
+        self.assertEqual(len(self.e.store.read()[1]['claims'][requested]['versions']), 1)
+
+    def test_three_claims_close_in_order_whatever_order_they_were_saved_in(self):
+        lent = self.dated('lent', '2026-03-01')
+        requested = self.dated('requested', '2026-01-05')
+        ready = self.dated('ready', '2026-02-01')
+        view = self.assert_current([lent], [requested, ready])
+        self.assertEqual(self.closes(view), {requested: ('2026-02-01', ready), ready: ('2026-03-01', lent)})
+        self.assertEqual(self.ids(self.view(at='2026-02-14')['matches']), [ready])
+
+    def test_real_conflicts_stay_conflicts(self):
+        cases = {
+            'same start date, different values': (('requested', '2026-01-05', None), ('ready', '2026-01-05', None)),
+            'earlier end date runs past the later start': (('requested', '2026-01-05', '2026-02-15'),
+                                                            ('ready', '2026-02-01', None)),
+            'undated beside dated': (('requested', None, None), ('ready', '2026-02-01', None)),
+        }
+        for label, claims in cases.items():
+            with self.subTest(label):
+                self.setUp()
+                ids = [self.dated(*claim) for claim in claims]
+                view = self.assert_current([], [], ids)
+                self.assertEqual({row['reason'] for row in view['provisional']}, {'cardinality_conflict'})
+
+    def test_an_earlier_claim_ended_before_the_later_start_is_neither_closed_nor_in_conflict(self):
+        requested = self.dated('requested', '2026-01-05', '2026-01-20'); ready = self.dated('ready', '2026-02-01')
+        view = self.assert_current([requested, ready])
+        self.assertNotIn('closed_by', next(row for row in view['matches'] if row['claim_id'] == requested))
+
+    def test_predicates_with_many_values_and_non_temporal_predicates_are_unchanged(self):
+        poetry = self.dated('poetry', '2026-01-05', predicate='genre')
+        maps = self.dated('maps', '2026-02-01', predicate='genre')
+        shelf = self.dated('A1', '2026-01-05', predicate='shelf')
+        view = self.assert_current([poetry, maps], [], [shelf])
+        self.assertEqual(view['provisional'][0]['reason'], 'temporal_value')
+
+    def test_an_agents_later_claim_closes_one_the_user_approved(self):
+        requested = self.dated('requested', '2026-01-05', **self.owner())
+        ready = self.dated('ready', '2026-02-01')
+        view = self.assert_current([ready], [requested])
+        self.assertEqual((view['history'][0]['approval'], view['history'][0]['authority']), ('explicit', 'owner_approved'))
+        self.assertEqual(self.ids(self.view(at='2026-01-10')['matches']), [requested])
+
+    def test_an_agents_claim_cannot_contradict_the_approved_dates(self):
+        approved = self.dated('requested', '2026-01-05', '2026-03-31', **self.owner())
+        for label, start in (('same start date', '2026-01-05'), ('inside the approved range', '2026-02-01')):
+            with self.subTest(label), self.assertRaisesRegex(PermissionError, 'later effective_from') as refused:
+                self.dated('ready', start)
+            self.assertIn(approved, str(refused.exception))
+        self.assert_current([approved])
+        # The same value agrees with the approval, and a later date follows it.
+        self.dated('requested', '2026-01-05')
+        after = self.dated('ready', '2026-04-01')
+        self.assertIn(after, self.ids(self.view()['matches']))
+
+    def test_an_owner_approved_claim_closes_or_outranks_anything_earlier(self):
+        agents = self.dated('requested', '2026-01-05')
+        owners = self.dated('ready', '2026-01-05', **self.owner())
+        view = self.assert_current([owners], [], [agents])
+        self.assertEqual(view['provisional'][0]['reason'], 'cardinality_conflict')
+        later = self.dated('lent', '2026-02-01', **self.owner())
+        view = self.assert_current([later], [owners], [agents])
+        self.assertEqual(self.closes(view), {owners: ('2026-02-01', later)})
+
+    def test_withdrawing_the_later_claim_reopens_the_earlier_one(self):
+        requested = self.dated('requested', '2026-01-05')
+        source = self.note('Ready on 1 February.')
+        ready = self.dated('ready', '2026-02-01', source=source)
+        self.assert_current([ready], [requested])
+        self.withdraw(source)
+        view = self.assert_current([requested])
+        current = view['matches'][0]
+        self.assertEqual(current['effective_to'], None)
+        self.assertFalse({'closed_on', 'closed_by'} & set(current))
+        self.assertEqual([gap['claim_id'] for gap in view['gaps']], [ready])
+
+    def test_update_with_a_later_as_of_points_to_a_new_dated_claim(self):
+        requested = self.dated('requested', '2026-01-05')
+        with self.assertRaisesRegex(ValueError, "effective_from='2026-02-01'"):
+            self.agent.update_claim(self.op(), requested, [self.note('Ready.')], 'Moved on', self.rev(),
+                                    value='ready', as_of='2026-02-01')
+        # Fixing what it said for its own dates is still an update.
+        self.agent.update_claim(self.op(), requested, [self.note('It was reserved.')], 'Misread', self.rev(),
+                                value='reserved', as_of='2026-01-05')
+        self.agent.update_claim(self.op(), requested, [self.note('It was on hold.')], 'Misread', self.rev(),
+                                value='on hold')
+        self.assertEqual(self.view()['matches'][0]['value'], 'on hold')
+
+    def test_a_worker_follows_the_same_rule_and_is_held_not_refused(self):
+        approved = self.dated('requested', '2026-01-05', **self.owner())
+        work = self.agent.enqueue_evolution_work(self.op(), 'claim-extract', 'library', [self.source],
+                                                 self.rev())['result']['work_id']
+        attempt = self.w.claim_evolution_work(self.op(), work)['result']['attempt']
+        claim = {'subject': 'Tidal Atlas', 'predicate': 'status', 'sources': [self.source]}
+        same, later = self.w.submit_evolution_result(self.op(), work, attempt, {'claims': [
+            {**claim, 'value': 'ready', 'effective_from': '2026-01-05'},
+            {**claim, 'value': 'lent', 'effective_from': '2026-03-01'}]})['result']['claim_ids']
+        view = self.assert_current([later], [approved], [same])
+        self.assertEqual(self.closes(view), {approved: ('2026-03-01', later)})
+
+    def test_a_repair_and_its_rollback_move_the_close_with_them(self):
+        requested = self.dated('requested', '2026-01-05')
+        undated = self.dated('ready', None)
+        self.assert_current([], [], [requested, undated])
+        proposer, reviewer = self.crew()
+        case = self.e.request_claim_repair(self.op(), undated, 'Missing date', self.rev(), [self.source])['result']
+        _, attempt = self.context(proposer, case['work_id'])
+        replacement = {'subject': 'Tidal Atlas', 'predicate': 'status', 'value': 'ready', 'sources': [self.source],
+                       'effective_from': '2026-02-01'}
+        proposal = proposer.submit_evolution_result(self.op(), case['work_id'], attempt, {
+            'action': 'replace', 'reason': 'Fictional reading', 'replacement': replacement})['result']
+        _, attempt = self.context(reviewer, proposal['next_work_id'])
+        reviewer.submit_evolution_result(self.op(), proposal['next_work_id'], attempt, {
+            'decision': 'approve', 'reason': 'Fictional check', 'evidence': [self.source]})
+        self.assert_current([undated], [requested])
+        self.e.rollback_claim_repair(self.op(), case['repair_id'], 'The date was wrong', self.rev())
+        view = self.assert_current([], [], [requested, undated])
+        self.assertFalse(any('closed_by' in row for row in view['provisional']))
+        # A claim the user approved gets no repair, closed or not.
+        approved = self.dated('lent', '2026-03-01', **self.owner())
+        with self.assertRaisesRegex(ValueError, 'approved'):
+            self.e.request_claim_repair(self.op(), approved, 'Fictional doubt', self.rev(), [self.source])
+
+    def test_history_pages_like_the_other_lists_and_survives_compact_evidence(self):
+        days = ['2026-01-05', '2026-02-01', '2026-03-01', '2026-04-01']
+        ids = [self.dated(f'stage {n}', day) for n, day in enumerate(days)]
+        first = self.view(include_history=True, limit=2)
+        self.assertEqual((len(first['history']), first['total_counts']['history'], first['next_offset']), (2, 3, 2))
+        second = self.view(include_history=True, limit=2, offset=2)
+        self.assertEqual(self.ids(first['history'] + second['history']), sorted(ids[:3]))
+        compact = self.view(include_history=True, evidence_format='compact_v1')
+        self.assertIn('_metadata_ref', compact['history'][0]['evidence'][0])
+        with self.assertRaises(ValueError):
+            self.view(include_history='yes')

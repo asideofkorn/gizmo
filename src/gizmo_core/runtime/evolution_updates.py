@@ -72,6 +72,7 @@ def apply(engine, state, claim_id, sources, reason, changes, value, as_of, recor
     if any(found['canonical'] is None for found in engine._entity_status({'subject': claim['subject'], 'value': after}).values()):
         raise ValueError('Unknown entity handle; resolve or capture the entity before linking it.')
     contract = (engine._active(state, claim['domain']) or {}).get('contract')
+    later_event(claim, contract, as_of)
     # A correction may not fit the contract; it asks for a model review of the contract instead.
     if contract and not correction and projected(claim, contract)[1] is None:
         issue = projected(claim | {'value': after}, contract)[1]
@@ -121,6 +122,23 @@ def apply(engine, state, claim_id, sources, reason, changes, value, as_of, recor
                   else renominate(engine, state, claim['domain']))
     return {'claim_id': claim_id, 'version': number, 'changed_fields': fields, 'approval': level,
             'nomination': nomination}
+
+
+def later_event(claim, contract, as_of):
+    """A dated claim of a temporal predicate keeps its history: a change from a later day is a new claim.
+
+    Updating it in place would rewrite what it said for its earlier dates, while a new dated claim closes it
+    and keeps them (DR-027, step 3), so the two tools would give different answers for the same event.
+    """
+    item, issue = projected(claim, contract)
+    spec = (contract or {}).get('predicates', {}).get(item['predicate'])
+    if (issue or not spec or not spec['temporal'] or spec['cardinality'] != 'one'
+            or not as_of or not claim.get('effective_from') or as_of <= claim['effective_from']):
+        return
+    raise ValueError(f"This claim holds from {claim['effective_from']}, so a change from {as_of} is a later event. "
+                     f"Capture it as a new claim with effective_from='{as_of}' and the same subject and predicate: "
+                     'it closes this claim, which stays readable as history. Use update_claim on a dated claim '
+                     'only to fix what it said for its own dates (without a later as_of).')
 
 
 def gathered(groups, label):

@@ -37,6 +37,10 @@ applied-on date), put the date in the value and leave the effective dates
 empty. When the source gives only an observation date ("status as of Dec 3"),
 keep that date in the value (for example `as_of`); it does not show the fact
 started then. When no date is given, omit them; never infer one.
+For a predicate the contract marks `temporal`, a claim with a later
+`effective_from` closes the earlier open-ended claim on the same subject, so a
+change ("moved to review on May 2") is a new claim from that day; don't end the
+earlier claim yourself. Two values from the same day still conflict.
 
 Keep one proposer session for a bounded batch if useful. Reuse vocabulary and
 operating instructions, not unverified facts from previous jobs. Read fresh
