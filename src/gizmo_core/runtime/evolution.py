@@ -18,6 +18,7 @@ from store import Store, Conflict
 import entity_domain
 import input_capture
 import evolution_approval
+import evolution_succession
 import evolution_batch
 import request_metrics
 import read_session
@@ -262,7 +263,7 @@ def compact_query_evidence(response):
     """Factor only already-authorized query evidence; preserve every field."""
     result=copy.deepcopy(response);metadata_table={}
     inline={'source_id','revision','locator','availability','author'}
-    for group in ('matches','provisional'):
+    for group in ('matches','provisional','history'):
         for claim in result.get(group,[]):
             if 'evidence' not in claim:continue
             records=[]
@@ -608,11 +609,13 @@ class Evolution:
         for (_, predicate), items in groups.items():
             spec = (contract or {})['predicates'][predicate]
             if spec['cardinality'] != 'one': continue
+            if spec['temporal']:
+                for claim_id, (closed_on, closed_by) in evolution_succession.closes(items).items():
+                    next(item for item in items if item['claim_id'] == claim_id).update(
+                        closed_on=closed_on, closed_by=closed_by)
             for index, left in enumerate(items):
                 for right in items[index + 1:]:
-                    overlap = ((left.get('effective_from') or '0001-01-01') <= (right.get('effective_to') or '9999-12-31')
-                               and (right.get('effective_from') or '0001-01-01') <= (left.get('effective_to') or '9999-12-31'))
-                    if overlap and left['value'] != right['value']:
+                    if evolution_succession.overlap(left, right) and left['value'] != right['value']:
                         if evolution_approval.held(left) and not evolution_approval.held(right):
                             conflicted.add(right['claim_id'])
                         elif evolution_approval.held(right) and not evolution_approval.held(left):
@@ -902,7 +905,7 @@ class Evolution:
         return self._write(operation_id, {'method':'bootstrap','domain':domain,'contract':checked,'reason':reason}, expected_revision, apply, review=True)
 
     def _put_claim(self, state, claim_id, domain, subject, predicate, value, sources,
-                   effective_from=None, effective_to=None, origin='agent_derived'):
+                   effective_from=None, effective_to=None, origin='agent_derived', approval=None):
         domain_name(domain); name(predicate); text(subject, 'subject', 300)
         day(effective_from); day(effective_to)
         if effective_from and effective_to and effective_from > effective_to: raise ValueError('Invalid effective interval.')
@@ -916,26 +919,41 @@ class Evolution:
             {'version':1,'value':copy.deepcopy(value),'sources':copy.deepcopy(sources), 'effective_from':effective_from,
              'effective_to':effective_to,'origin':origin,'contributor':self.worker_id or 'local-client',
              'capture_method':'directed' if self.worker_id else 'contribution','recorded_at':now(),
-             **evolution_approval.stamp(evolution_approval.NONE),
+             **(approval or evolution_approval.stamp(evolution_approval.NONE)),
              'original_authors':sorted({e['author'] for e in evidence if e.get('author')})}]}
         state['claims'][claim_id] = claim
         return claim_id
 
     def capture_claim(self, operation_id: str, domain: str, subject: str, predicate: str, value: Any,
                       sources: list[dict[str, str]], expected_revision: str, effective_from: str | None = None,
-                      effective_to: str | None = None, origin: str = 'agent_derived') -> dict[str, Any]:
+                      effective_to: str | None = None, origin: str = 'agent_derived',
+                      approval: Literal['none', 'proposed', 'standing', 'explicit'] = 'none',
+                      approved_by: str | None = None,
+                      approval_sources: list[dict[str, str]] | None = None) -> dict[str, Any]:
         """Capture a source-backed claim. effective_from/effective_to are optional
         calendar-valid YYYY-MM-DD dates (or null), never datetime timestamps.
         The server checks real calendar dates and effective_from <= effective_to.
         Omit unknown dates; preserve meaningful full source timestamps in value
         rather than silently truncating them into effective dates.
+        For a predicate the contract marks temporal, record a later event (a status or role that moved on
+        from a known day) as a new claim with effective_from set to that day: it closes the earlier
+        open-ended claim, which stays readable as history. A claim with a different value for dates the user
+        approved is refused; use a later date, or ask them. approval='explicit' with approved_by and
+        approval_sources records that the user said so, as for update_claim.
         """
         if self.worker_id: raise PermissionError('Workers contribute through their fenced assignments.')
+        evolution_approval.checked(approval, approved_by, approval_sources)
         payload = {'method':'capture','domain':domain,'subject':subject,'predicate':predicate,'value':value,'sources':sources,
                    'effective_from':effective_from,'effective_to':effective_to,'origin':origin}
+        if approval != evolution_approval.NONE:
+            payload |= {'approval':approval,'approved_by':approved_by,'approval_sources':approval_sources}
         claim_id = 'cl-' + digest(operation_id)[:24]
         def apply(state, _):
-            self._put_claim(state, claim_id, domain, subject, predicate, value, sources, effective_from,effective_to,origin)
+            evolution_approval.verified(self, approval, approved_by, approval_sources)
+            stamp = evolution_approval.stamp(approval, approved_by, copy.deepcopy(approval_sources))
+            self._put_claim(state, claim_id, domain, subject, predicate, value, sources, effective_from,effective_to,origin,
+                            stamp)
+            evolution_succession.refuse_approved_dates(self, state, state['claims'][claim_id])
             candidate = self._nominate(state, domain, 'A captured claim exposes a contract gap.')
             return {'claim_id':claim_id,'version':1,'nomination':candidate}
         return self._write(operation_id, payload, expected_revision, apply)
@@ -950,7 +968,10 @@ class Evolution:
         those fields (a nested field is replaced whole); for a claim that is a single value, pass value.
         sources cite the saved input or record that shows the change, as {source_id, revision, locator}.
         as_of is the YYYY-MM-DD day it became true, if known. The claim keeps its ID, its other fields,
-        their sources, its authors and its history. Uses the evolution revision.
+        their sources, its authors and its history. Uses the evolution revision. For a dated claim of a
+        predicate the contract marks temporal, a change from a later day is a new claim instead
+        (capture_claim with effective_from): it closes this one and keeps its dates as history, so an
+        as_of after the claim's effective_from is refused.
         approval='none' (default) records the change as yours. A claim the user approved (approval
         'explicit' in query_domain) changes only with their word: save your question and their answer with
         capture_input, then pass approval='explicit', approved_by=<their entity handle> and
@@ -995,16 +1016,22 @@ class Evolution:
     def query_domain(self, domain: str, subject: str | None = None, predicate: str | None = None,
                      at: str | None = None, query: str | None = None,
                      evidence_format: Literal['full','compact_v1'] = 'full',
-                     include_contract: bool = False, limit: int = 20, offset: int = 0) -> dict[str, Any]:
+                     include_contract: bool = False, limit: int = 20, offset: int = 0,
+                     include_history: bool = False) -> dict[str, Any]:
         """Query current source-checked claims. Optional compact_v1 shares exact evidence
         metadata via the response table/join note; citation bindings stay inline.
         Full (default) retains inline evidence. Contract inspection is opt-in via
         include_contract=True or discover_evolution(include_details=True).
+        For a temporal predicate, a later-dated claim closes an earlier open-ended one: matches show the
+        current claim, and the earlier ones carry closed_on (the first day they no longer hold) and closed_by.
+        Pass at=YYYY-MM-DD for what held on that day, or include_history=True to list closed claims under
+        history (total_counts['history'] always counts them).
         """
         if not isinstance(evidence_format,str) or evidence_format not in ('full','compact_v1'):
             raise ValueError('evidence_format must be full or compact_v1.')
         if type(limit) is not int or not 1 <= limit <= 100 or type(offset) is not int or offset < 0:
             raise ValueError('Use limit 1–100 and a nonnegative offset.')
+        if type(include_history) is not bool: raise ValueError('include_history is true or false.')
         domain_name(domain); day(at)
         revision,state = self.store.read()
         matches,provisional,gaps = self._view(state,domain)
@@ -1022,7 +1049,7 @@ class Evolution:
             'me','of','on','or','our','tell','that','the','their','this','to','was','were','what','when','where','which',
             'who','why','with','you','your','about','know'}
         exact_id = (query or '').strip() if re.fullmatch(r'\S*[0-9a-f]{12,}\S*',(query or '').strip()) else None
-        def selected(item):
+        def selected(item, dated=True):
             searchable=json.dumps({k:item[k] for k in ('claim_id','subject','predicate','value')},ensure_ascii=False).casefold()
             searchable_terms=set(re.findall(r'\w+', searchable))
             matched=sorted(query_terms & searchable_terms)
@@ -1042,11 +1069,13 @@ class Evolution:
             query_selects_subject = subject is None and subject_scope is not None
             query_selects_exact_item = exact_id is not None and subject_scope is None
             return ((predicate is None or predicate == item['predicate'])
-                    and (at is None or ((item.get('effective_from') or '0001-01-01') <= at <= (item.get('effective_to') or '9999-12-31')))
+                    and (not dated or at is None or evolution_succession.holds_on(item, at))
                     and (not query or query_selects_subject or query_selects_exact_item or bool(matched)))
         active = self._active(state,domain)
         result = {'revision':revision,'domain':domain,'contract':self._public_contract(state,active) if include_contract else None, 'version':(active or {}).get('version'),
-                'matches':[x for x in matches if selected(x)], 'provisional':[x for x in provisional if selected(x)], 'gaps':gaps,
+                'matches':[x for x in matches if (at is not None or 'closed_by' not in x) and selected(x)],
+                'history':[x for x in matches if 'closed_by' in x and selected(x, dated=False)],
+                'provisional':[x for x in provisional if selected(x)], 'gaps':gaps,
                 'status':'registered' if active else 'provisional', 'source_check':'current_at_read',
                 'verification_limit':'Schema fit is not independent evidence of claim truth.'}
         if subject_scope is not None:
@@ -1056,15 +1085,18 @@ class Evolution:
                               entity_domain.canonical(core_state, subject_refs[gap['claim_id']]) == entity_id]
         # Compute source validity and whole-domain conflict groups BEFORE ranking/limiting.
         # A narrow question must never turn one side of a conflict into an accepted fact.
-        totals = {key: len(result[key]) for key in ('matches', 'provisional', 'gaps')}
-        for key in ('matches', 'provisional'):
+        totals = {key: len(result[key]) for key in ('matches', 'provisional', 'gaps', 'history')}
+        if not include_history:
+            result.pop('history')
+        for key in ('matches', 'provisional', 'history'):
+            if key not in result: continue
             result[key].sort(key=lambda row: (-len(row.get('matched_terms', [])), row['claim_id']))
             for row in result[key]:
                 row['relevance'] = {'method': 'lexical_terms', 'matched': len(row.get('matched_terms', [])),
                                     'query_terms': len(query_terms)}
-        for key in ('matches', 'provisional', 'gaps'):
-            result[key] = result[key][offset:offset + limit]
-        more = any(total > offset + limit for total in totals.values())
+        for key in ('matches', 'provisional', 'gaps', 'history'):
+            if key in result: result[key] = result[key][offset:offset + limit]
+        more = any(total > offset + limit for key, total in totals.items() if key in result)
         result.update(retrieval_status='candidates' if totals['matches'] + totals['provisional'] else 'no_match_in_scope',
                       answer_sufficiency='not_assessed', total_counts=totals, offset=offset, limit=limit,
                       truncated=more or offset > 0, next_offset=offset + limit if more else None,
