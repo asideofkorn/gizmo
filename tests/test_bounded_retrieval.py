@@ -23,8 +23,10 @@ class BoundedRetrievalTests(unittest.TestCase):
         self.assertEqual(result['coverage'],'excerpt');self.assertEqual(result['author'],'Fictional author')
         self.assertEqual(result['locator'],'lines 201-202');self.assertTrue(result['more_before']);self.assertTrue(result['more_after'])
         with self.assertRaises(ValueError):reader.get_input_passage(saved['result']['source_id'],'0'*40,201,202)
-        for start,end in ((0,2),(3,2),(1,250),(299,301)):
+        for start,end in ((0,2),(3,2),(1,301),(299,301)):
             with self.assertRaises(ValueError):reader.get_input_passage(saved['result']['source_id'],saved['revision'],start,end)
+        longer=reader.get_input_passage(saved['result']['source_id'],saved['revision'],1,250)
+        self.assertEqual(longer['locator'],'lines 1-200');self.assertEqual(longer['truncated']['next_start_line'],201)
         self.core.withdraw_input('withdraw',saved['result']['source_id'],'fixture',self.core.store.read()[0])
         self.assertEqual(reader.get_input_passage(saved['result']['source_id'],saved['revision'],201,202)['status'],'withdrawn')
 
