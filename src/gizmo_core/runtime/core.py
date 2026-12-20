@@ -1156,9 +1156,9 @@ class Core:
     def get_input_passage(self, source_id: str, revision: str, start_line: int, end_line: int,
                           historical: bool = False) -> dict[str, Any]:
         """Expand up to 200 exact source lines per call, at most 20,000 characters, with coverage and attribution.
-        start_line and end_line are 1-based and inclusive, anywhere in the source; read longer spans in
-        successive calls. A range over 20,000 characters returns the whole lines that fit, with
-        truncated.next_start_line to continue from. Pass the source's own revision, expansion.revision in its get_context match,
+        start_line and end_line are 1-based and inclusive, anywhere in the source. A range over 200 lines
+        returns its first 200, and a range over 20,000 characters returns the whole lines that fit, each with
+        truncated.next_start_line to continue from in a successive call. Pass the source's own revision, expansion.revision in its get_context match,
         not the workspace revision a response reports at its top level. Withdrawn sources are never served.
         PostgreSQL permits explicitly historical reads; these are not current claim evidence.
         An image's bytes come from get_image_original; a PDF's text expands here when it was saved with the
@@ -1170,9 +1170,6 @@ class Core:
             raise ValueError("Source lines are 1-based: start_line must be 1 or more.")
         if end_line < start_line:
             raise ValueError("end_line must be at or after start_line; both are inclusive.")
-        if end_line - start_line >= 200:
-            raise ValueError("A passage covers at most 200 lines per call (end_line - start_line + 1 <= 200). "
-                             "Any lines of the source can be read: request longer spans in successive calls.")
         workspace_revision, state = self.store.read()
         if source_id in state.get("withdrawn_inputs", {}):
             return {"source_id": source_id, "status": "withdrawn", "workspace_revision": workspace_revision}
@@ -1210,20 +1207,23 @@ class Core:
         if len(lines[start_line - 1]) > 20000:
             raise ValueError("The line at start_line alone exceeds 20,000 characters, so this passage tool cannot "
                              "serve it; read the input by its source_id with get_context(domain=\"inputs\").")
-        # Callers see line counts, not line lengths: serve the whole lines that fit the budget and say where to resume.
+        # Serve the first 200 lines of a longer range, and of those the whole lines that fit the character
+        # budget (callers see line counts, not line lengths), and say where to resume.
         requested_end, size = end_line, -1
-        for number in range(start_line, requested_end + 1):
+        end_line = min(end_line, start_line + 199)
+        reason = {"reason": "line_budget", "max_lines": 200} if end_line < requested_end else None
+        for number in range(start_line, end_line + 1):
             size += len(lines[number - 1]) + 1
             if size > 20000:
                 end_line = number - 1
+                reason = {"reason": "character_budget", "max_characters": 20000}
                 break
         selected = "\n".join(lines[start_line - 1:end_line])
         passage = {**metadata, "status": "historical" if historical else "available", "workspace_revision": workspace_revision,
                    "content": selected, "locator": f"lines {start_line}-{end_line}",
                    "more_before": start_line > 1, "more_after": end_line < len(lines), "total_lines": len(lines)}
-        if end_line < requested_end:
-            passage["truncated"] = {"requested_end_line": requested_end, "next_start_line": end_line + 1,
-                                    "reason": "character_budget", "max_characters": 20000}
+        if reason:
+            passage["truncated"] = {"requested_end_line": requested_end, "next_start_line": end_line + 1, **reason}
         return passage
 
     def withdraw_input(self, operation_id: str, source_id: str, reason: str,
