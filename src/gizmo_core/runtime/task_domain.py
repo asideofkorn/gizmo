@@ -14,8 +14,15 @@ def _id(source_id, locator=None):
     return "task-" + hashlib.sha256(key.encode()).hexdigest()
 
 
+# Apps retype typographic quotes and dashes as plain ones; the quoted words are unchanged.
+PUNCTUATION = str.maketrans({"‘": "'", "’": "'", "‚": "'", "‛": "'", "′": "'",
+                             "“": '"', "”": '"', "„": '"', "‟": '"', "″": '"',
+                             "‐": "-", "‑": "-", "‒": "-", "–": "-", "—": "-",
+                             "―": "-", "−": "-", "…": "..."})
+
+
 def _normalize(text):
-    return " ".join(text.casefold().split())
+    return " ".join(text.translate(PUNCTUATION).casefold().split())
 
 
 def _observations(state):
