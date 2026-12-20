@@ -1,7 +1,7 @@
 # DR-027: Record who made a change and on whose say-so
 
-**Status:** accepted by the owner as a trial on 2026-12-17. Steps 1 and 2 are implemented for claims;
-steps 3 to 5 are not.
+**Status:** accepted by the owner as a trial on 2026-12-17. Steps 1 to 3 are implemented for claims;
+steps 4 and 5 are not.
 
 ## Context
 
@@ -122,7 +122,14 @@ record what the owner had said.
    `serve-http`; `--write --unattended` and workers cannot; older protected claims read as
    `explicit` without a migration. `proposed` and `standing` are defined but refused on claims until
    step 4. See [EVOLUTION.md](../EVOLUTION.md#approval-who-wrote-a-change-and-on-whose-say-so).
-3. Later-dated claims close earlier ones for `temporal` predicates.
+3. Later-dated claims close earlier ones for `temporal` predicates. Implemented: for a `temporal`
+   predicate with cardinality one, an open-ended dated claim ends when the next later-dated claim on the
+   same subject starts. The close is worked out when read, never stored, so withdrawing or rolling back the
+   later claim reopens the earlier one. Same-date values, an explicit end that overlaps, and undated claims
+   beside dated ones still conflict. A later claim at any level may close an approved one; `capture_claim`
+   refuses a lower-level claim that contradicts the approved dates, and automated work is shown as a
+   conflict beside it. `query_domain` shows the current claim, answers `at`, and lists closed claims with
+   `include_history`. See [EVOLUTION.md](../EVOLUTION.md#dated-claims-a-later-claim-closes-an-earlier-one).
 4. The same levels on decisions, domain operations and identity merges, and standing rules
    in `discover`.
 5. In each workspace: split mixed claims and relabel earlier corrections.
