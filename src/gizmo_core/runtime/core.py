@@ -797,7 +797,8 @@ class Core:
         bytes only. HEIC/HEIF is checked structurally (container and image extents), not decoded.
         The source URL and revision identify provenance; Core never fetches the URL.
         Retrieve the original by its source ID. Keep interpretations in separately
-        sourced observations. A version link must match an existing source URL.
+        sourced observations. A version (version_of_source_id) gives the earlier input's source_url, or none
+        when it has none.
         captured is a YYYY-MM-DD date, or an RFC 3339 timestamp with offset when the original shows the time.
         Leave it null when the original date is unknown; ingested records the import date.
         filename is the name to show (the chat's, else the file's own); original_filename and source_folder
@@ -863,8 +864,12 @@ class Core:
         def apply(state, _revision):
             if version_of_source_id is not None:
                 previous = state.get("inputs", {}).get(version_of_source_id)
-                if not previous or not source_url or previous.get("source-url") != source_url:
-                    raise ValueError("A new image version must link to an existing input with the same source URL.")
+                if previous is None:
+                    raise ValueError("version_of_source_id names no current input. Link to the source ID of a "
+                                     "saved, unwithdrawn input.")
+                if previous.get("source-url") != source_url:
+                    raise ValueError("A new image version must give the same source_url as the earlier input, or "
+                                     "none when the earlier input has none.")
                 if previous.get("original_image", {}).get("sha256") == original["sha256"]:
                     raise ValueError("These original bytes are already retained. Report the existing version.")
             # Publish bytes first. Until the store commits their metadata, no reader can
