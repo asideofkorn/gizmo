@@ -26,6 +26,8 @@ COLLECTIONS = {
     'jobs':'job', 'work_items':'job', 'batches':'batch', 'source_registry':'source',
     'withdrawn_inputs':'withdrawal', 'withdrawn_records':'withdrawal',
     'identity_judgements':'identity', 'identity_decisions':'identity', 'proposals':'proposal',
+    # Added without a schema change: a record each, so withdrawal and purging act on one rule or proposal.
+    'standing_rules':'extension', 'claim_proposals':'extension',
 }
 
 
@@ -46,7 +48,7 @@ def _refs(value):
         for key, item in value.items():
             if key in ('source_id', 'input_id') and isinstance(item, str):
                 found.add(item)
-            elif key in ('sources', 'source_ids') and isinstance(item, list):
+            elif key in ('sources', 'source_ids', 'approval_sources') and isinstance(item, list):
                 found.update(v for v in item if isinstance(v, str))
             found.update(_refs(item))
     elif isinstance(value, list):
@@ -597,6 +599,14 @@ class PostgresStore:
                                 'AND seq<=%s ORDER BY collection,record_id,seq DESC) history WHERE payload IS NOT NULL',
                                 (self.workspace,self.scope,row[0])).fetchall()
             return PostgresSnapshot(self,revision,self._filter(self._inflate(rows), self._denied(conn)),row[0])
+
+    def changed_paths(self, older, newer):
+        """Files published after one revision of this scope and up to another."""
+        with self._connect() as conn:
+            seqs = dict(conn.execute('SELECT revision,seq FROM gizmo_pg_revisions WHERE workspace=%s AND scope=%s '
+                                     'AND revision=ANY(%s)', (self.workspace,self.scope,[older,newer])).fetchall())
+            return {path for path, in conn.execute('SELECT DISTINCT path FROM gizmo_pg_files WHERE workspace=%s AND seq>%s '
+                                                   'AND seq<=%s', (self.workspace,seqs[older],seqs[newer])).fetchall()}
 
     def _ancestor(self, older, newer):
         return read_session.memo('ancestry',(str(self.root),self.workspace,self.scope,older,newer),lambda:self._ancestor_uncached(older,newer))
