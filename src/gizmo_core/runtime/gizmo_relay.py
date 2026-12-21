@@ -8,6 +8,11 @@ a deploy, the relay reconnects and replays the app's own `initialize` request an
 working without a restart. A call that was in flight when the connection dropped gets a
 retryable JSON-RPC error; Gizmo writes are idempotent by operation ID, so a retry applies once.
 
+A new server may offer other tools than the app listed. After each reconnection the relay lists the tools
+itself and, when they differ from what the app last saw, sends the app `notifications/tools/list_changed`,
+so an open session can fetch the new list. The server's own list never changes while it runs, so the relay,
+not the server, declares `tools.listChanged` in the initialize response.
+
 Standard library only: it lives outside the release folders, and apps keep it running across deploys.
 
 Self-update: when this script's file is replaced (a deploy installs a new relay), the relay restarts
@@ -32,7 +37,10 @@ import threading
 import time
 
 REINIT_PREFIX = "gizmo-relay-reinit-"
-RESUME_ENV = "GIZMO_RELAY_RESUME"  # handed to the restarted relay: the app's initialize and counters
+TOOLS_PREFIX = "gizmo-relay-tools-"
+RESUME_ENV = "GIZMO_RELAY_RESUME"  # handed to the restarted relay: the app's initialize, tool digest and counters
+UNKNOWN_TOOLS = "unknown"  # the app may have listed tools through a relay that kept no digest; equals no digest
+TOOLS_CHANGED = json.dumps({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}).encode()
 CHECK_SECONDS = 1.0
 SETTLE_SECONDS = 1.0  # a replaced file must stay unchanged this long before the relay restarts into it
 LAST_LINES = b'if __name__ == "__main__":\n    main()'  # a complete relay file ends with these lines
@@ -170,6 +178,16 @@ def _parse(line):
     return message if isinstance(message, dict) else None
 
 
+def tools_digest(reply):
+    """Digest of a tools/list reply, whatever the order of its tools and keys; None if it isn't a list of tools."""
+    result = reply.get("result")
+    tools = result.get("tools") if isinstance(result, dict) else None
+    if not isinstance(tools, list):
+        return None
+    rows = sorted(json.dumps(tool, sort_keys=True) for tool in tools)
+    return hashlib.sha256("\n".join(rows).encode()).hexdigest()
+
+
 def _signature(path):
     """Identity of the file at path (inode, size, modification time), or None if it can't be read."""
     try:
@@ -196,7 +214,8 @@ class Relay:
         self.init_line = None
         self.initialized_line = None
         self.pending = set()
-        self.calls = {}  # request key -> tool name, for results the relay rewrites
+        self.calls = {}  # request key -> tool or method name, for results the relay reads or rewrites
+        self.tools = None  # digest of the tool list the app last fetched or was told about; None before the first
         self.reinits = 0
         self.closed = False
         # Self-update: the file this relay runs from, and the command line that started it.
@@ -209,6 +228,8 @@ class Relay:
             self.init_line = resume["init"].encode() if resume.get("init") else None
             self.initialized_line = resume["initialized"].encode() if resume.get("initialized") else None
             self.reinits = int(resume.get("reinits") or 0)
+            # An older relay hands over no digest: treat the app's list as out of date, once.
+            self.tools = resume.get("tools", UNKNOWN_TOOLS if self.initialized_line else None)
 
     # -- output to the app -------------------------------------------------
     def emit(self, line):
@@ -250,7 +271,21 @@ class Relay:
             self.emit(line)  # e.g. a log notification sent during startup
         if self.initialized_line is not None:
             sock.sendall(self.initialized_line)
+            if self.tools is not None:  # pump_server reads the reply, so the app's calls don't wait for it
+                sock.sendall(json.dumps({"jsonrpc": "2.0", "id": f"{TOOLS_PREFIX}{self.reinits}",
+                                         "method": "tools/list", "params": {}}).encode() + b"\n")
         return reader
+
+    def _tools_listed(self, reply, asked_by_app):
+        """Remember the tool list the app now has, or tell the app when the relay's own look found another one."""
+        digest = tools_digest(reply)
+        with self.state:
+            changed = digest is not None and digest != self.tools
+            if changed:
+                self.tools = digest
+        if changed and not asked_by_app:
+            self.log("the server's tools changed; telling the app")
+            self.emit(TOOLS_CHANGED)
 
     def connect(self, deadline=None):
         """Connect (and re-initialize if needed), retrying until deadline; None means forever."""
@@ -280,6 +315,8 @@ class Relay:
             if self.sock is sock:
                 self.sock, self.reader = None, None
             failed, self.pending = self.pending, set()
+            for key in failed:
+                self.calls.pop(key, None)  # never answered now; a leftover would block self-update
         try:
             sock.close()
         except OSError:
@@ -300,11 +337,22 @@ class Relay:
                 for line in iter(reader.readline, b""):
                     reply = _parse(line)
                     if reply is not None and "id" in reply and "method" not in reply:
+                        if str(reply["id"]).startswith(TOOLS_PREFIX):
+                            self._tools_listed(reply, asked_by_app=False)
+                            continue
                         key = json.dumps(reply["id"])
                         with self.state:
                             self.pending.discard(key)
                             tool = self.calls.pop(key, None)
-                        if tool == "get_image_original" and isinstance(reply.get("result"), dict):
+                        if tool == "tools/list":
+                            self._tools_listed(reply, asked_by_app=True)
+                        elif tool == "initialize":
+                            result = reply.get("result")
+                            offered = result.get("capabilities") if isinstance(result, dict) else None
+                            if isinstance(offered, dict) and isinstance(offered.get("tools"), dict):
+                                offered["tools"]["listChanged"] = True
+                                line = json.dumps(reply).encode() + b"\n"
+                        elif tool == "get_image_original" and isinstance(reply.get("result"), dict):
                             try:
                                 reply["result"] = save_image_locally(reply["result"])
                                 line = json.dumps(reply).encode() + b"\n"
@@ -333,6 +381,8 @@ class Relay:
                 self.pending.add(json.dumps(message["id"]))
         if sock is None:
             if request:
+                with self.state:
+                    self.calls.pop(json.dumps(message["id"]), None)
                 self.error(message["id"], UNAVAILABLE)
             return
         try:
@@ -388,7 +438,7 @@ class Relay:
                 return  # try again at the next quiet moment
             resume = {"init": self.init_line.decode() if self.init_line else None,
                       "initialized": self.initialized_line.decode() if self.initialized_line else None,
-                      "reinits": self.reinits}
+                      "reinits": self.reinits, "tools": self.tools}
             env = {**os.environ, RESUME_ENV: base64.b64encode(json.dumps(resume).encode()).decode("ascii")}
             self.log("relay file changed; restarting in place")
             with self.out:  # never cut a line to the app in half
@@ -412,6 +462,13 @@ class Relay:
                         params["_meta"] = {**(params.get("_meta") or {}), **self.meta}
                         line = json.dumps(message).encode() + b"\n"
                     self.init_line = line
+                    with self.state:
+                        self.calls[json.dumps(message["id"])] = "initialize"
+                elif message.get("method") == "tools/list" and "id" in message:
+                    # The server sends its tools in one page; a later page alone would say nothing about the list.
+                    if not (isinstance(message.get("params"), dict) and message["params"].get("cursor")):
+                        with self.state:
+                            self.calls[json.dumps(message["id"])] = "tools/list"
                 elif message.get("method") == "notifications/initialized":
                     self.initialized_line = line
                 elif message.get("method") == "tools/call" and "id" in message:

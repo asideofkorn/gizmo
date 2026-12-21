@@ -57,7 +57,7 @@ gizmo-core --workspace /absolute/path/to/workspace --write --apply serve-socket 
 python3 /absolute/path/to/gizmo_relay.py --socket "$HOME/.gizmo/run/core.sock"   # what each app launches
 ```
 
-The relay reconnects after a server restart and replays the app's handshake, so a deploy doesn't need app restarts. See [POSTGRES.md](POSTGRES.md#shared-local-server).
+The relay reconnects after a server restart and replays the app's handshake, so a deploy doesn't need app restarts. If the new server offers other tools, the relay tells the app to list them again. See [POSTGRES.md](POSTGRES.md#shared-local-server).
 
 Start a session by asking the agent to call `discover`. The server's instructions tell agents how to save, cite and correct. Use a workspace directory outside this repository.
 
