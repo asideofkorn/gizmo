@@ -64,10 +64,19 @@ def check_output_tokens(config):
         raise SystemExit('max_mcp_output_tokens must be an integer from 25000 to 200000.')
 
 
+# Claude Code settings a parent (a desktop app, another session) may export that add calls on a small default
+# model or choose that model.
+HELPER_VARIABLES = ('CLAUDE_CODE_EMIT_TOOL_USE_SUMMARIES', 'ANTHROPIC_SMALL_FAST_MODEL')
+
+
 def session_env(config, base, extra=None):
-    """Child environment: no inherited GIZMO_* except the DSN variable, plus the pinned MCP output limit."""
-    env = {k: v for k, v in base.items() if not k.startswith('GIZMO_') or k == config['dsn_env']}
+    """Child environment: no inherited GIZMO_* except the DSN variable, the pinned MCP output limit, and the
+    pinned model for Claude Code's own background calls (labels, titles), which otherwise use a small default
+    model and fail the pin check."""
+    env = {k: v for k, v in base.items()
+           if k not in HELPER_VARIABLES and (not k.startswith('GIZMO_') or k == config['dsn_env'])}
     env['MAX_MCP_OUTPUT_TOKENS'] = str(config['max_mcp_output_tokens'])
+    env['ANTHROPIC_DEFAULT_HAIKU_MODEL'] = config['model']
     env.update(extra or {})
     return env
 

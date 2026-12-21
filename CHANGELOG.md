@@ -14,6 +14,9 @@ storage compatibility and rollback so the notes remain useful across jumps.
 
 ## Unreleased
 
+- **Worker runs started from another app's terminal keep to their pinned model.** Claude Code makes small background calls, such as a label for finished tool calls, on a small default model. A parent process can switch those on by exporting `CLAUDE_CODE_EMIT_TOOL_USE_SUMMARIES`. The dispatcher passed that setting to the worker, saw a second model in the usage report and marked the run failed. Workers and the coordinator now run Claude Code's background calls on the pinned model too, and ignore that setting and `ANTHROPIC_SMALL_FAST_MODEL`. The check is unchanged: any other model is still a violation.
+  - **Upgrade note:** no storage or config change.
+
 - **Open sessions pick up new and changed tools after a deploy.** The relay hid a server restart from the app so well that the app kept the tool list from before it, and new tools or parameters needed a manual reconnect. After each reconnection the relay now lists the server's tools itself and, when they differ from the list the app last fetched, sends the app `notifications/tools/list_changed` once. The relay remembers that list across its own in-place restart. It declares `tools.listChanged` in the initialize response the app sees; the server's own response is unchanged. Calls in flight behave as before. Prompts and resources are not covered, since Core serves none. See [POSTGRES.md](POSTGRES.md#shared-local-server).
   - **Fixed.** A `get_image_original` call cut off by a server restart stopped that relay from ever updating itself.
   - **Limits.** An app that ignores the message keeps its old list until its Gizmo connection is reopened. Server instructions are read once per connection and are not refreshed.
