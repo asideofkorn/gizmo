@@ -38,8 +38,8 @@ is who wrote it: always an agent or app, never the user. `approval` is whose say
 | --- | --- | --- |
 | `none` | The agent's own, from a source. The default for `capture_claim` and `update_claim`. | Yes |
 | `explicit` | The user said so, or said yes when asked about this change. Names the person in `approved_by` (an entity handle) and cites their saved words in `approval_sources`. | Yes |
-| `standing` | A routine the user approved once. | Refused until standing rules are stored (step 4) |
-| `proposed` | Waiting for the user's answer. | Refused until step 4 |
+| `standing` | A routine the user approved once, applied to this event. Cites the rule and the event's evidence in `standing_rule`; `approved_by` and `approval_sources` come from the rule. See [Standing rules](#standing-rules-a-routine-approved-once). | Yes |
+| `proposed` | Waiting for the user's answer, and not in force. See [Proposed changes](#proposed-changes-waiting-for-the-users-answer). | Kept apart from the claims |
 
 - **Recording `explicit`.** `correct_claim` (the user says the value is wrong; replaces the whole value)
   always records it; `update_claim` and `capture_claim` record it with `approval='explicit'`. Both need only `--write`, and
@@ -66,11 +66,13 @@ is who wrote it: always an agent or app, never the user. `approval` is whose say
   withdrawn can still be corrected. In general a claim depends only on the sources that still support one
   of its fields, and on the user's words if it rests on them.
 - **Automated work.** Repairs, workers, batch reconciliation and `query_domain`'s conflict handling may
-  change or outrank the agent's own claims, never one at `explicit`: a contradicted approved claim gets no
+  change or outrank the agent's own claims, never one at `explicit` or `standing`: a contradicted approved claim gets no
   repair, and a disagreeing claim for the same dates is shown as a `cardinality_conflict` beside it. `query_domain` shows
-  `approval` on every claim, and `authority` is `owner_approved` or `provisional_claim`.
+  `approval` on every claim, and `authority` is `owner_approved`, `standing_rule` or `provisional_claim`.
+  Where claims conflict, `explicit` outranks `standing`, which outranks `none`.
 - **Who cannot record it.** The worker profile and the unattended profile (`--write --unattended`, for
-  scheduled runs) can save their own changes but are refused `explicit`.
+  scheduled runs) can save their own changes but are refused `explicit`. An unattended run may apply a
+  standing rule and may propose.
 - **Older claims.** No storage format change and no migration. A claim saved before approval levels reads
   as `explicit` if it was a protected correction and as `none` otherwise. `protected` is still written on
   each version, derived from the level, for older readers. Older corrections have no sources; relabelling
@@ -80,6 +82,77 @@ is who wrote it: always an agent or app, never the user. `approval` is whose say
 
 A claim depends on every source it cites, an update's included: withdrawing one hides the claim, and the
 PostgreSQL purge erases it, as for any claim. Save it again from what remains if it should stay.
+
+### Standing rules: a routine approved once
+
+A standing rule lets a routine claim change happen without asking each time
+([DR-027](decisions/DR-027-say-so-levels.md), step 4). For example, "when the library's notice says a loan
+moved on, update its stage" approves every such update, each with the notice that shows it.
+
+- **What a rule holds.** One domain and its `predicates`; optionally only certain `fields`, `subjects` and new
+  `values`; the `trigger` in plain words; and the `evidence` each use must cite: a name, a description, the
+  saved input types or record kinds that count and, if wanted, the exact author of the input. It names the
+  person in `approved_by` and cites their words in `approval_sources`. In a domain with a contract, its
+  predicates and fields must exist there.
+- **Creating and removing.** `create_standing_rule` and `remove_standing_rule` need the user's explicit word,
+  saved first and cited, on an attended `--write` connection. The unattended, worker and hosted profiles
+  cannot do either. `create_standing_rule(replaces=...)` ends an earlier rule in the same step; claims made
+  under it can then move on under the new one.
+- **What a rule can never cover.** Its reach is `update_claim` and `capture_claim`. Anything that cannot be
+  undone or that reaches outside the workspace (sending, submitting, deleting, merging identities) is refused
+  as a scope. Whatever the trigger text says, a rule approves only the claim changes in its scope.
+- **Finding rules.** `discover` lists the rules in force under `standing_rules`: whole for the domain or task
+  asked about, and by ID, domain and trigger for other domains. `discover_evolution` with details also lists
+  ended rules.
+- **Applying one.** Pass `approval='standing'` and `standing_rule={rule_id, evidence: {<name>: {source_id,
+  revision, locator}}}`, with each evidence item also in `sources`. Core refuses a rule that is not in force,
+  a change outside its scope, and evidence that is missing, extra, withdrawn, a link alone, of another type or
+  author, or the words that created the rule. The same evidence applies a rule once per subject and predicate.
+  Core cannot check that the evidence shows the trigger happened; the claim keeps it for anyone to read.
+- **Unattended runs may apply a rule**, under exactly the same checks. The user approved the routine while
+  present, and nothing in applying it records a new approval.
+- **Changing a `standing` claim.** A later event under the same rule (or its replacement) may change it, and so
+  may the user. An agent's own change, another rule and automated repair may not. A rule never changes a claim
+  at `explicit`, and never contradicts a value already approved for the same dates; a later-dated claim is
+  the way to move on from either.
+- **Removing a rule changes no claim.** Claims made under it keep their value and level, and show the rule's
+  status: `in_force`, `removed`, `replaced` or `unavailable` (the user's words behind it are gone). After
+  removal only the user's word changes them, or a later-dated claim closes them. Withdrawing the input that
+  holds the user's words is different: it ends the rule and hides the claims resting on it, as with any
+  withdrawn source. Use `remove_standing_rule` to stop a routine and keep its results.
+
+### Proposed changes: waiting for the user's answer
+
+`update_claim` and `capture_claim` with `approval='proposed'` save a change that needs the user, for example
+from a scheduled run. It is checked like a real change but stored as a record of its own, never among the
+claims, so no reader, repair or older release can take it as in force.
+
+- **Reading.** `query_domain` lists those waiting under `proposed`, with `in_force: false`, the sources and
+  `stale: true` when the claim has moved on since. `discover` counts them per domain in `waiting_for_user`.
+- **Answering.** `answer_claim_proposal` records the user's answer with their saved words. `accept` saves the
+  change at `explicit`; `decline` leaves the claim alone, and the same change can be proposed again only with
+  new evidence. A stale proposal cannot be accepted: show the current value and ask again.
+- **Settled by other changes.** A later change to the same fields settles a proposal: `accepted` when it is the
+  user's word for the same values, else `superseded`. A proposal about other fields keeps waiting.
+- **Hosted connections** can propose an update and record a yes with `update_claim(approval='explicit')`.
+
+### Approval on decisions, operations and identity answers
+
+These records use the same level names. They cite whole saved inputs, so `approval_sources` is a list of
+source IDs.
+
+| Record | `proposed` | `none` | `explicit` |
+| --- | --- | --- | --- |
+| Decision | `status=proposed` | Stated or confirmed, read from a source | `approval='explicit'` with `approved_by` and `approval_sources`; then only the user's word corrects it |
+| Domain operation | The preview | Never | `execute_operation`, always with the user's saved yes |
+| Identity answer | Never | A background judge's "different" | `confirm_identity`, always with the user's saved answer |
+
+None of them can be `standing`. The unattended profile cannot record a `confirmed` or `explicit` decision,
+execute an operation or answer an identity question. Saving the user's yes does not make a preview stale; any
+other change does. Records saved before levels are read, not migrated: a stated or confirmed decision, an
+executed operation and a user's identity answer read as `explicit` with `approval_evidence: not_recorded`.
+Whoever corrects such a decision without the user's words records it as `none`. `get_context` shows the level
+of a decision, of an operation by its proposal ID, and of the merges behind an entity (`merge_approvals`).
 
 ### Dated claims: a later claim closes an earlier one
 

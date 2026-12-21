@@ -1,7 +1,6 @@
 # DR-027: Record who made a change and on whose say-so
 
-**Status:** accepted by the owner as a trial on 2026-12-17. Steps 1 to 3 are implemented for claims;
-steps 4 and 5 are not.
+**Status:** accepted by the owner as a trial on 2026-12-17. Steps 1 to 4 are implemented; step 5 is not.
 
 ## Context
 
@@ -106,10 +105,24 @@ record what the owner had said.
 ## Open questions
 
 - How an input is marked as the owner's words from an attended session. `author` is free
-  text today.
-- Field names, and how Standing and Agent's own map onto the decision statuses.
-- How `discover` stores and serves standing rules.
-- The storage format change and its migration.
+  text today. Core records it and the app that saved the input, and judges neither.
+- Whether hosted connections (`serve-http`) may save new claims. Until that is decided they
+  cannot, so they also cannot create or remove rules or record a no to a proposed change.
+
+Answered by step 4:
+
+- **Field names.** `approval` (`none`, `proposed`, `standing`, `explicit`), `approved_by` and
+  `approval_sources` on every record type; `standing_rule` on a claim that rests on a rule.
+- **Decision statuses.** `proposed` is Proposed. `stated` and `confirmed` say how a decision was
+  made; it is Explicit when it cites the owner's saved words, and Agent's own when it was read from
+  another source. A decision is never Standing. One saved before levels reads as Explicit if stated
+  or confirmed, with `approval_evidence: not_recorded`.
+- **Rules in `discover`.** Rules are records in the evolution state, beside the claims they govern.
+  `discover` serves those in force: whole for the domains a request concerns, by name for the others.
+- **Storage.** No format change and no migration. Rules and proposed changes are new record
+  collections that an older release ignores; older records are read as their equivalent level.
+- **Scheduled runs.** An unattended run may apply a rule in force, under the same checks. It cannot
+  create or remove one.
 
 ## Order of work
 
@@ -131,5 +144,12 @@ record what the owner had said.
    conflict beside it. `query_domain` shows the current claim, answers `at`, and lists closed claims with
    `include_history`. See [EVOLUTION.md](../EVOLUTION.md#dated-claims-a-later-claim-closes-an-earlier-one).
 4. The same levels on decisions, domain operations and identity merges, and standing rules
-   in `discover`.
+   in `discover`. Implemented: `create_standing_rule` and `remove_standing_rule` need the owner's saved
+   words; a rule names one domain's predicates (and optionally fields, subjects and new values), a trigger
+   and the evidence each use cites, and can cover claim changes only. `update_claim` and `capture_claim`
+   take `approval='standing'` under a rule in force and `approval='proposed'`, which saves the change apart
+   from the claims until `answer_claim_proposal` records the answer. Removing a rule leaves its claims as
+   they are, marked `standing` with the rule's status. Decisions record `approval`; executing an operation
+   and answering an identity question need the owner's saved words; the unattended profile can do none of
+   the three. See [EVOLUTION.md](../EVOLUTION.md#standing-rules-a-routine-approved-once).
 5. In each workspace: split mixed claims and relabel earlier corrections.
