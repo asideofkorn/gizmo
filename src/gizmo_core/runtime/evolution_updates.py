@@ -1,8 +1,9 @@
-"""Change some fields of a saved claim when its value moved on, or correct it (DR-027, steps 1 and 2).
+"""Change some fields of a saved claim when its value moved on, or correct it (DR-027, steps 1, 2 and 4).
 
 An update is an ordinary save: it cites the evidence for the change and keeps the rest of the claim, its
 sources, its authors and its history. A correction is the same save with the user's explicit approval,
-replacing the whole value. A claim at explicit approval changes only with the user's explicit word again.
+replacing the whole value. A claim at explicit approval changes only with the user's explicit word again; one
+at standing approval also changes with a later event under the same rule.
 """
 import copy
 import json
@@ -10,6 +11,8 @@ import json
 from evolution import day, digest, projected, text
 import evolution_approval as approval_levels
 import evolution_batch
+import claim_proposals
+import standing_rules
 
 UPDATE, CORRECTION = 'update', 'correction'
 WHOLE = '*'  # the whole value of a single-value claim
@@ -17,7 +20,7 @@ MAX_SOURCES = 16
 CLOSED = ('promoted', 'rejected', 'superseded', 'abandoned')
 # Fields a new version never inherits: they describe the version that set them.
 OWN = ('claim_id', 'domain', 'review', 'repair_id', 'rollback_of', 'rollback_reason', 'basis', 'reason',
-       'approval', 'approved_by', 'approval_sources', 'protected')
+       'approval', 'approved_by', 'approval_sources', 'standing_rule', 'protected')
 ISSUES = {'value_type': 'the kind of value', 'object_fields': 'the fields or their types'}
 
 
@@ -42,17 +45,29 @@ def checked(sources, reason, changes, value, as_of):
         raise ValueError('Cite the saved source that shows the change.')
 
 
-def apply(engine, state, claim_id, sources, reason, changes, value, as_of, recorded_at,
-          approval='none', approved_by=None, approval_sources=None, correction=False):
+def found(engine, state, claim_id):
     row = state.get('claims', {}).get(claim_id)
     if not row:
         raise ValueError('Unknown claim. Use a claim_id returned by query_domain.')
-    claim = engine._latest(row)
-    if approval_levels.held(claim) and approval != approval_levels.EXPLICIT:
+    return row, engine._latest(row)
+
+
+def may_change(claim, approval):
+    """Rule 2 of DR-027: what the owner approved changes only with their word, or a later event under its rule."""
+    level = approval_levels.level(claim)
+    if level == approval_levels.EXPLICIT and approval != approval_levels.EXPLICIT:
         raise PermissionError("This claim holds a value the user approved, so it changes only with their word. "
                               + approval_levels.CITE + ' For a change over time without their word, capture a '
-                              'separate claim with its own dates.')
-    approval_levels.verified(engine, approval, approved_by, approval_sources)
+                              "separate claim with its own dates, or save the change with approval='proposed' and "
+                              'ask them.')
+    if level == approval_levels.STANDING and approval == approval_levels.NONE:
+        raise PermissionError("This claim was set under a standing rule, so it changes with a later event under the "
+                              "same rule (approval='standing', see discover's standing_rules) or with the user's "
+                              "word. " + approval_levels.CITE)
+
+
+def prepared(engine, state, claim, sources, changes, value, as_of, correction=False):
+    """Check a change against the claim, its contract and the cited sources: (new value, changed fields)."""
     # A correction rests on the user's words alone, so it may replace what a withdrawn source said.
     if not correction and not available(engine._evidence(claim)):
         raise ValueError("This claim's own source is withdrawn or changed, so it cannot be changed.")
@@ -69,7 +84,7 @@ def apply(engine, state, claim_id, sources, reason, changes, value, as_of, recor
         raise ValueError('The claim already holds these values.')
     if len(json.dumps(after, allow_nan=False)) > 2000:
         raise ValueError('Claim value is too large.')
-    if any(found['canonical'] is None for found in engine._entity_status({'subject': claim['subject'], 'value': after}).values()):
+    if any(entity['canonical'] is None for entity in engine._entity_status({'subject': claim['subject'], 'value': after}).values()):
         raise ValueError('Unknown entity handle; resolve or capture the entity before linking it.')
     contract = (engine._active(state, claim['domain']) or {}).get('contract')
     later_event(claim, contract, as_of)
@@ -81,6 +96,20 @@ def apply(engine, state, claim_id, sources, reason, changes, value, as_of, recor
                              'See query_domain(include_contract=True).')
     if not available(engine._sources(sources)):
         raise ValueError('Cite a saved input or record that is still available; a link alone cannot be checked.')
+    return after, fields
+
+
+def apply(engine, state, claim_id, sources, reason, changes, value, as_of, recorded_at,
+          approval='none', approved_by=None, approval_sources=None, correction=False, standing_rule=None):
+    row, claim = found(engine, state, claim_id)
+    may_change(claim, approval)
+    approval_levels.verified(engine, approval, approved_by, approval_sources)
+    after, fields = prepared(engine, state, claim, sources, changes, value, as_of, correction)
+    before = claim['value']
+    if approval == approval_levels.STANDING:
+        rule = standing_rules.applied(engine, state, standing_rule, 'update_claim', claim, after, fields, sources)
+        approved_by, approval_sources = rule['approved_by'], rule['approval_sources']
+        standing_rule = standing_rules.recorded(standing_rule)
     number = row['versions'][-1]['version'] + 1
     # The sources the claim had before its first update support every field no update has replaced.
     base = claim.get('base_sources', claim['sources'])
@@ -88,8 +117,10 @@ def apply(engine, state, claim_id, sources, reason, changes, value, as_of, recor
     # Approval covers only the fields it changed; field_updates keeps that record.
     entry = {'version': number, 'reason': reason, 'as_of': as_of, 'recorded_at': recorded_at,
              'sources': copy.deepcopy(sources), 'approval': approval}
-    if approval == approval_levels.EXPLICIT:
+    if approval in (approval_levels.STANDING, approval_levels.EXPLICIT):
         entry |= {'approved_by': approved_by, 'approval_sources': copy.deepcopy(approval_sources)}
+    if approval == approval_levels.STANDING:
+        entry['standing_rule'] = copy.deepcopy(standing_rule)
     if correction:
         # The user stated the whole value, so their words back every field of it, changed or not. The claim
         # still lists its earlier sources; they no longer support it (see evolution_approval.supporting).
@@ -104,20 +135,27 @@ def apply(engine, state, claim_id, sources, reason, changes, value, as_of, recor
         merged = gathered([earlier[max(0, len(earlier) + len(sources) - MAX_SOURCES):], sources], 'sources')
     else:
         merged = gathered([base, *(item['sources'] for item in ordered)], 'sources')
-    level = approval_levels.EXPLICIT if approval == approval_levels.EXPLICIT else approval_levels.level(claim)
+    # may_change leaves only an agent's own change to an agent's own claim at none.
+    level = approval
     stamp = approval_levels.stamp(level)
-    if level == approval_levels.EXPLICIT:
+    # The approval the claim was first saved with, while a field still rests on it.
+    first = claim.get('base_approval_sources', [] if claim.get('field_updates') else claim.get('approval_sources') or [])
+    uncovered = (set(after) if isinstance(after, dict) else {WHOLE}) - set(updates)
+    if level != approval_levels.NONE:
         # The claim stands on every approval that still covers one of its fields (none for older corrections).
         stamp = approval_levels.stamp(level, approved_by, gathered(
-            [item.get('approval_sources', []) for item in ordered], 'approval sources'))
+            [first if uncovered else [], *(item.get('approval_sources', []) for item in ordered)],
+            'approval sources'), standing_rule)
     authors = {source['author'] for source in engine._sources(merged) if source.get('author')}
     retained = {key: copy.deepcopy(item) for key, item in claim.items() if key not in OWN}
     version = {**retained, 'version': number, 'value': after, 'sources': merged,
                'base_sources': copy.deepcopy(base), 'field_updates': updates,
+               **({'base_approval_sources': copy.deepcopy(first)} if first else {}),
                'original_authors': sorted(authors | set(claim['original_authors'])),
                'contributor': engine.worker_id or 'local-client',
                'capture_method': CORRECTION if correction else UPDATE, 'recorded_at': recorded_at, **stamp}
     row['versions'].append(version)
+    claim_proposals.settle_update(state, claim_id, version, fields)
     nomination = (engine._nominate(state, claim['domain'], 'A correction requires a model review.') if correction
                   else renominate(engine, state, claim['domain']))
     return {'claim_id': claim_id, 'version': number, 'changed_fields': fields, 'approval': level,
