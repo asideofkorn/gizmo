@@ -4,9 +4,8 @@ import subprocess
 from tempfile import TemporaryDirectory
 import unittest
 
-import fixtures
-
 from core import Core
+from test_evolution import owner_word
 import entity_domain
 import gateway
 import reconcile
@@ -56,7 +55,8 @@ class Base(unittest.TestCase):
             operation_id="op-obs", domain="people", subject="Lily", text="Lily is Maya's daughter; she is 5.",
             sources=[self.note], entities=[self.maya, self.lily],
             relations=[{"from": self.lily, "type": "daughter of", "to": self.maya}], expected_revision=self.rev())
-        self.yes = fixtures.approval(self.core)
+        approval = owner_word(self.core)
+        self.yes = {**approval, "approval_sources": [s["source_id"] for s in approval["approval_sources"]]}
         self.file = self.core.capture_file(operation_id="op-file", content=CARDS, filename="contacts.vcf",
                                            expected_revision=self.rev())["result"]["source_id"]
         self.patel = self.one("maya@example.invalid")
