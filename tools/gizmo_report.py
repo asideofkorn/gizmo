@@ -288,7 +288,7 @@ def report(root=ROOT, days=7, today=None, pulls=None):
             worker_seconds.append(row["wall_seconds"])
         _merge(tokens, row.get("tokens"))
         cost += row.get("cost_usd_list_estimate") or 0
-        violations += 0 if row.get("model_pin_honoured", True) else 1
+        violations += 1 if row.get("model_pin_honoured") is False else 0
 
     backups = [r for r in _lines(root / "backups" / "backup-log.jsonl") if (_local_day(r.get("time")) or "") >= start]
     import gizmo_problems
