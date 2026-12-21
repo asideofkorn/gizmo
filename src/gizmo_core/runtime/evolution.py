@@ -27,9 +27,10 @@ import read_session
 import evolution_evidence
 
 READ_TOOLS = ('discover_evolution', 'query_domain', 'get_evolution_worker_skill', 'list_claim_repairs', 'get_evolution_batch',
-              'get_extraction_coverage')
+              'get_extraction_coverage', 'get_claim_history')
 WRITE_TOOLS = ('capture_claim', 'update_claim', 'correct_claim', 'create_standing_rule',
-               'remove_standing_rule', 'answer_claim_proposal', 'nominate_domain', 'enqueue_evolution_work', 'enqueue_identity_reconciliation',
+               'remove_standing_rule', 'answer_claim_proposal', 'relabel_claims', 'retire_claims',
+               'undo_claim_change', 'nominate_domain', 'enqueue_evolution_work', 'enqueue_identity_reconciliation',
                'enqueue_evolution_batch')
 REVIEW_TOOLS = ('bootstrap_domain', 'review_domain_change', 'rollback_domain', 'requeue_evolution_work', 'request_claim_repair', 'rollback_claim_repair', 'close_evolution_batch')
 WORKER_TOOLS = ('list_evolution_work', 'claim_evolution_work', 'get_evolution_work',
@@ -595,19 +596,9 @@ class Evolution:
                 gaps.append({'claim_id': claim['claim_id'], 'status': 'source_unavailable',
                              'sources': [{k: v for k, v in x.items() if k != 'author'} for x in evidence]})
                 continue
-            item, issue = projected(claim, contract)
+            item, issue = self._read_claim(state, claim, contract, evidence, rule_status)
             if any(row['canonical'] is None for row in self._entity_status(claim).values()):
                 issue = 'unknown_entity'
-            item['evidence'] = evidence
-            item['verification'] = 'agent_reported'
-            item['approval'] = evolution_approval.level(claim)
-            item['authority'] = {evolution_approval.EXPLICIT: 'owner_approved', evolution_approval.STANDING: 'standing_rule'}.get(
-                item['approval'], 'provisional_claim')
-            if 'standing_rule' in item:
-                rule_id = item['standing_rule']['rule_id']
-                if rule_id not in rule_status:
-                    rule_status[rule_id] = standing_rules.status(self, state, rule_id)
-                item['standing_rule']['status'] = rule_status[rule_id]
             if issue:
                 provisional.append(item | {'reason': issue})
             else:
@@ -635,6 +626,31 @@ class Evolution:
                             conflicted.update((left['claim_id'], right['claim_id']))
         provisional.extend(item | {'reason': 'cardinality_conflict'} for item in matches if item['claim_id'] in conflicted)
         return [item for item in matches if item['claim_id'] not in conflicted], provisional, gaps
+
+    def _read_claim(self, state, claim, contract, evidence, rule_status):
+        """A claim as readers see it, and why it doesn't fit the contract, if it doesn't."""
+        item, issue = projected(claim, contract)
+        item['evidence'] = evidence
+        item['verification'] = 'agent_reported'
+        item['approval'] = evolution_approval.level(claim)
+        item['authority'] = {evolution_approval.EXPLICIT: 'owner_approved', evolution_approval.STANDING: 'standing_rule'}.get(
+            item['approval'], 'provisional_claim')
+        if 'standing_rule' in item:
+            rule_id = item['standing_rule']['rule_id']
+            if rule_id not in rule_status:
+                rule_status[rule_id] = standing_rules.status(self, state, rule_id)
+            item['standing_rule']['status'] = rule_status[rule_id]
+        return item, issue
+
+    def _retired(self, state, domain):
+        """Retired claims as history. They are kept apart from the claims, so nothing else here counts them."""
+        contract, rule_status, items = (self._active(state, domain) or {}).get('contract'), {}, []
+        for _, row in sorted(state.get('retired_claims', {}).items()):
+            if row['domain'] != domain: continue
+            claim = self._latest(row); evidence = self._evidence(claim)
+            if all(source['availability'] == 'available' for source in evidence):
+                items.append(self._read_claim(state, claim, contract, evidence, rule_status)[0])
+        return items
 
     def _fingerprint(self, state, domain):
         claims = self._claims(state, domain)
@@ -941,7 +957,7 @@ class Evolution:
         if any(v['canonical'] is None for v in self._entity_status({'subject':subject,'value':value}).values()):
             raise ValueError('Unknown entity handle; resolve or capture the entity before linking it.')
         evidence = self._sources(sources)
-        if claim_id in state.setdefault('claims', {}): raise ValueError('Claim ID already exists.')
+        if claim_id in state.setdefault('claims', {}) or claim_id in state.get('retired_claims', {}): raise ValueError('Claim ID already exists.')
         claim = {'claim_id':claim_id,'domain':domain,'subject':subject,'predicate':predicate,'versions':[
             {'version':1,'value':copy.deepcopy(value),'sources':copy.deepcopy(sources), 'effective_from':effective_from,
              'effective_to':effective_to,'origin':origin,'contributor':self.worker_id or 'local-client',
@@ -1125,12 +1141,104 @@ class Evolution:
             lambda state, _: claim_proposals.answer(self, state, proposal_id, answer, approved_by, approval_sources,
                                                     'cl-' + digest(operation_id)[:24], now()))
 
+    def relabel_claims(self, operation_id: str, claims: list[dict[str, Any]], reason: str, approved_by: str,
+                       approval_sources: list[dict[str, str]], expected_revision: str) -> dict[str, Any]:
+        """Restore what an older correction dropped. Corrections saved before approval levels have no sources or
+        authors and read as the user's for the whole claim; get_claim_history marks them needs_relabel and lists,
+        under fields, what each field would record. The value never changes. Each field the correction left
+        alone gets back its sources, authors and approval from the claim's own earlier versions; each field it
+        changed stays explicit and cites the user's words.
+        claims lists 1-16 of {claim_id, approval_sources (optional)}. Show the user the set and what would
+        change, save your question and their yes with capture_input, and cite it in approval_sources; that one
+        yes covers the set. Give a claim its own approval_sources when the words behind its correction are
+        saved separately. All claims change, or none do. undo_claim_change reverses it. Uses the evolution
+        revision.
+        """
+        import claim_history
+        self._attended_write(); text(reason)
+        claim_history.items_checked(claims, {'claim_id', 'approval_sources'})
+        for words in (approval_sources, *(item['approval_sources'] for item in claims if 'approval_sources' in item)):
+            evolution_approval.checked(evolution_approval.EXPLICIT, approved_by, words)
+        return self._write(operation_id, {'method':'relabel','claims':claims,'reason':reason,'approved_by':approved_by,
+            'approval_sources':approval_sources}, expected_revision,
+            lambda state, _: claim_history.relabel(self, state, 'cc-' + digest(operation_id)[:24], claims, reason, approved_by,
+                                                   approval_sources, now()))
+
+    def retire_claims(self, operation_id: str, claims: list[dict[str, Any]], reason: str, expected_revision: str,
+                      approval: Literal['none', 'explicit'] = 'none', approved_by: str | None = None,
+                      approval_sources: list[dict[str, str]] | None = None) -> dict[str, Any]:
+        """Take claims out of force: a duplicate, or a claim whose fields belong in separate predicates. A retired
+        claim keeps every version, is listed by query_domain(include_history=True) and no longer conflicts.
+        claims lists 1-16 of {claim_id, replaced_by (optional), split_into (optional), leave_out (optional)}.
+        replaced_by lists existing claim IDs that now hold its facts. split_into=[{predicate, fields,
+        effective_from (optional, for an undated claim)}] saves new claims in the same step, copying each
+        field's value, sources, authors and approval from this claim; every field must be in a part or in
+        leave_out. A replacement that would not be in force is refused, so put new predicates in the contract
+        first. All claims change, or none do.
+        If any listed claim is explicit or standing, it needs the user: show them the set and what replaces
+        each, save your question and their yes with capture_input, then pass approval='explicit', approved_by and
+        approval_sources. A value that changed over time is not a reason to retire: use update_claim or a
+        later-dated claim. undo_claim_change reverses it. Uses the evolution revision.
+        """
+        import claim_history
+        self._attended_write(); text(reason)
+        self._change_approval(approval, approved_by, approval_sources)
+        claim_history.items_checked(claims, {'claim_id', 'replaced_by', 'split_into', 'leave_out'})
+        for item in claims: claim_history._names(item.get('replaced_by', []), 'replaced_by', 16)
+        return self._write(operation_id, {'method':'retire','claims':claims,'reason':reason,
+            **self._approval_payload(approval, approved_by, approval_sources, None)}, expected_revision,
+            lambda state, _: claim_history.retire(self, state, 'cc-' + digest(operation_id)[:24], claims, reason, approval,
+                                                  approved_by, approval_sources, now()))
+
+    def undo_claim_change(self, operation_id: str, change_id: str, reason: str, expected_revision: str,
+                          claim_ids: list[str] | None = None, approval: Literal['none', 'explicit'] = 'none',
+                          approved_by: str | None = None, approval_sources: list[dict[str, str]] | None = None) -> dict[str, Any]:
+        """Reverse a relabel_claims or retire_claims call by its change_id (get_claim_history lists them). A
+        relabelled claim gets back the version before it; a retired claim is in force again, and the claims it
+        was split into are retired in the same step. claim_ids limits it to some of the claims. Refused if a
+        claim changed since. If the user approved the change or any claim in it, pass approval='explicit',
+        approved_by and approval_sources citing their saved words. Uses the evolution revision.
+        """
+        import claim_history
+        self._attended_write(); text(reason); text(change_id, 'change', 64)
+        self._change_approval(approval, approved_by, approval_sources)
+        if claim_ids is not None: claim_history._names(claim_ids, 'claim_ids', 16)
+        return self._write(operation_id, {'method':'undo_change','change_id':change_id,'claim_ids':claim_ids,'reason':reason,
+            **self._approval_payload(approval, approved_by, approval_sources, None)}, expected_revision,
+            lambda state, _: claim_history.undo(self, state, 'cc-' + digest(operation_id)[:24], change_id, claim_ids, reason,
+                                                approval, approved_by, approval_sources, now()))
+
+    @staticmethod
+    def _change_approval(approval, approved_by, approval_sources):
+        if approval not in (evolution_approval.NONE, evolution_approval.EXPLICIT):
+            raise ValueError("approval is 'none' or 'explicit' here: a standing rule covers claim values only, and this "
+                             'cannot wait as a proposal.')
+        evolution_approval.checked(approval, approved_by, approval_sources)
+
+    def get_claim_history(self, claim_id: str, limit: int = 20, offset: int = 0) -> dict[str, Any]:
+        """Read a claim's earlier versions, oldest first, to check what a change or correction replaced. Works on
+        retired claims too. Each version shows its value, sources, authors, approval and who wrote it. fields says
+        which version, sources and approval each field of the current value rests on, worked out from the
+        versions. changes lists the relabels, retirements and undos that touched the claim, with whose approval.
+        A version whose sources were withdrawn is listed without its content, and so is one that was erased.
+        An earlier version is history, never the current value.
+        """
+        import claim_history
+        if type(limit) is not int or not 1 <= limit <= 100 or type(offset) is not int or offset < 0:
+            raise ValueError('Use limit 1–100 and a nonnegative offset.')
+        text(claim_id, 'claim', 64)
+        revision, state = self.store.read()
+        return {'revision': revision, **claim_history.history(self, state, claim_id, limit, offset),
+                'verification_limit': 'Source availability is checked now; earlier values are not verified.'}
+
     def _attended_write(self):
-        """Refuse before anything is read: only a present user can create or end a rule or answer a proposal."""
+        """Refuse before anything is read: only a present user can create or end a rule, answer a proposal, or
+        relabel, retire or restore a claim."""
         if not self.writable: raise PermissionError('Read-only evolution connection.')
         if self.unattended or self.worker_id:
             raise PermissionError('This needs the user present. Unattended and worker connections cannot create or '
-                                  'remove standing rules or answer proposals; leave it for the user.')
+                                  'remove standing rules, answer proposals, or relabel, retire or restore claims; '
+                                  'leave it for the user.')
 
     def query_domain(self, domain: str, subject: str | None = None, predicate: str | None = None,
                      at: str | None = None, query: str | None = None,
@@ -1144,7 +1252,8 @@ class Evolution:
         For a temporal predicate, a later-dated claim closes an earlier open-ended one: matches show the
         current claim, and the earlier ones carry closed_on (the first day they no longer hold) and closed_by.
         Pass at=YYYY-MM-DD for what held on that day, or include_history=True to list closed claims under
-        history (total_counts['history'] always counts them).
+        history (total_counts['history'] always counts them). Retired claims are listed there too, marked
+        retired: they are out of force for every date. get_claim_history shows a claim's earlier versions.
         proposed lists changes that wait for the user's answer. They are not in force: never report one as the
         current value. Show it to the user and ask.
         Record their answer with answer_claim_proposal.
@@ -1163,7 +1272,8 @@ class Evolution:
         if scope_label:
             _, core_state = self.core_store.read()
             subject_refs = {key:row['versions'][-1].get('subject', row['subject'])
-                            for key,row in state.get('claims',{}).items() if row['domain']==domain}
+                            for key,row in {**state.get('claims',{}), **(state.get('retired_claims',{}) if include_history else {})}.items()
+                            if row['domain']==domain}
             subjects = {entity_domain.canonical(core_state, ref) for ref in [*subject_refs.values(), *(row['subject'] for row in proposed)]
                         if ref.startswith('ent-')} - {None}
             subject_scope = evolution_evidence.subject_selection(core_state, subjects, scope_label)
@@ -1199,7 +1309,8 @@ class Evolution:
         active = self._active(state,domain)
         result = {'revision':revision,'domain':domain,'contract':self._public_contract(state,active) if include_contract else None, 'version':(active or {}).get('version'),
                 'matches':[x for x in matches if (at is not None or 'closed_by' not in x) and selected(x)],
-                'history':[x for x in matches if 'closed_by' in x and selected(x, dated=False)],
+                'history':[x for x in [*(m for m in matches if 'closed_by' in m), *self._retired(state, domain)]
+                           if selected(x, dated=False)],
                 'provisional':[x for x in provisional if selected(x)], 'gaps':gaps,
                 'proposed':[x for x in proposed if selected(x, dated=False)],
                 'status':'registered' if active else 'provisional', 'source_check':'current_at_read',
@@ -1269,6 +1380,8 @@ class Evolution:
     def _reconciliation_fingerprint(self, state, domain, inputs):
         if not inputs.get('scoped_reconciliation'):
             return self._fingerprint(state, domain)
+        if any(claim_id not in state['claims'] for claim_id in inputs['claim_ids']):
+            raise ValueError('Reconciliation evidence changed.')
         claims = [self._latest(state['claims'][claim_id]) for claim_id in inputs['claim_ids']]
         return digest({'claims': claims, 'sources': self._sources(inputs['sources']),
                        'evidence': [self._evidence(claim) for claim in claims],

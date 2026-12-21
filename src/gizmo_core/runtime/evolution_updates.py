@@ -20,7 +20,7 @@ MAX_SOURCES = 16
 CLOSED = ('promoted', 'rejected', 'superseded', 'abandoned')
 # Fields a new version never inherits: they describe the version that set them.
 OWN = ('claim_id', 'domain', 'review', 'repair_id', 'rollback_of', 'rollback_reason', 'basis', 'reason',
-       'approval', 'approved_by', 'approval_sources', 'standing_rule', 'protected')
+       'approval', 'approved_by', 'approval_sources', 'standing_rule', 'protected', 'change_id', 'undo_of')
 ISSUES = {'value_type': 'the kind of value', 'object_fields': 'the fields or their types'}
 
 
@@ -47,6 +47,8 @@ def checked(sources, reason, changes, value, as_of):
 
 def found(engine, state, claim_id):
     row = state.get('claims', {}).get(claim_id)
+    if claim_id in state.get('retired_claims', {}):
+        raise ValueError('This claim is retired, so it no longer changes. get_claim_history shows what replaced it.')
     if not row:
         raise ValueError('Unknown claim. Use a claim_id returned by query_domain.')
     return row, engine._latest(row)
