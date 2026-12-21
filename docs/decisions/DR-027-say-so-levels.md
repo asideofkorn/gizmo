@@ -1,6 +1,6 @@
 # DR-027: Record who made a change and on whose say-so
 
-**Status:** accepted by the owner as a trial on 2026-12-17. Steps 1 to 4 are implemented; step 5 is not.
+**Status:** accepted by the owner as a trial on 2026-12-17. Steps 1 to 4 are implemented. The tools for step 5 are implemented; using them is a task for each workspace.
 
 ## Context
 
@@ -83,7 +83,8 @@ None of the four levels needs the operator profile.
   the owner's decision and a changing status is split into separate predicates. This is
   contract and workspace practice, not a Core rule.
 - **Existing claims.** Corrections saved before this change carry no sources. A migration
-  relabels them from their earlier versions, where those still exist.
+  relabels them from their earlier versions, where those still exist. It is a tool the owner approves the use of
+  (`relabel_claims`), not a step that runs on upgrade.
 
 ## Trade-off
 
@@ -152,4 +153,11 @@ Answered by step 4:
    they are, marked `standing` with the rule's status. Decisions record `approval`; executing an operation
    and answering an identity question need the owner's saved words; the unattended profile can do none of
    the three. See [EVOLUTION.md](../EVOLUTION.md#standing-rules-a-routine-approved-once).
-5. In each workspace: split mixed claims and relabel earlier corrections.
+5. In each workspace: split mixed claims and relabel earlier corrections. The tools are implemented; each workspace's
+   own claims are changed there, with its owner's word. `get_claim_history` reads a claim's earlier versions.
+   `relabel_claims` gives a correction saved before levels its sources, authors and approval by field back, from
+   the claim's own versions; the fields it changed stay `explicit`. `retire_claims` takes a duplicate or a split
+   claim out of force, and can save its parts in the same step. `undo_claim_change` reverses either. Changing an
+   approved claim this way needs the owner's explicit word, and one saved yes may cover a stated set; the
+   unattended, worker and hosted profiles are refused. See
+   [EVOLUTION.md](../EVOLUTION.md#a-claims-earlier-versions-relabelling-and-retiring).
