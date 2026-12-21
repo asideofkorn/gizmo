@@ -148,9 +148,11 @@ def summarize(stream, model):
     calls = [block['name'].split('__')[-1] for block in blocks if block.get('type') == 'tool_use']
     errors = sum(1 for block in blocks if block.get('type') == 'tool_result' and block.get('is_error'))
     used = sorted((final.get('modelUsage') or {}).keys())
+    # None when no session reported any model: it failed before starting, which is not a pin violation.
+    honoured = None if init.get('model') is None and not used else init.get('model') == model and used in ([], [model])
     return {'client_version': init.get('claude_code_version'), 'session_id': init.get('session_id'),
             'init_model': init.get('model'), 'model_usage_models': used,
-            'model_pin_honoured': init.get('model') == model and used in ([], [model]),
+            'model_pin_honoured': honoured,
             'permission_mode': init.get('permissionMode'), 'tool_sequence': calls, 'tool_errors': errors,
             'result_subtype': final.get('subtype'), 'num_turns': final.get('num_turns'),
             'permission_denials': final.get('permission_denials'), 'final_text': (final.get('result') or '')[:4000],
@@ -277,7 +279,7 @@ def run(args):
                   finished_at=datetime.now(timezone.utc).isoformat(),
                   status='needs_receipt_verification' if code == 0 and summary['model_pin_honoured'] else 'failed',
                   note='Verify the committed job receipt in Gizmo before treating this dispatch as complete.')
-    if not summary['model_pin_honoured']:
+    if summary['model_pin_honoured'] is False:
         record['violation'] = 'reported model differs from the pin; result must not be accepted'
     (folder / 'dispatch.json').write_text(json.dumps(record, indent=2) + '\n')
     print(json.dumps({k: record[k] for k in ('dispatch_id', 'work_id', 'status', 'exit_code', 'init_model',
