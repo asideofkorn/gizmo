@@ -16,6 +16,21 @@ Qualification requires the People example and a small second domain using the sa
 
 Evolution uses a separate Git ref in the personal workspace. Existing observations and the SQLite reference profile retain their own stores. Use `discover_evolution` for its revision and registered contracts, `capture_claim` for source-bound provisional facts, and `query_domain` for projected claims. Exact source IDs, revisions and bounded locators are required. Updates and corrections work on an ordinary `--write` connection (see below); autonomous workers cannot promote contracts.
 
+### Drafting a contract for a large domain
+
+A drafting worker gets a domain's claims with their sources. Up to 128 claims, it gets all of them. Above that, the
+assignment (`context_format: claim_sample_v1`) carries:
+
+- `claim_summary`, counted over every claim whose sources are available: for each predicate, how many claims, how many
+  carry dates, the value types, and each field's types, nulls, nested fields and list lengths, with the reasons claims
+  don't fit the current contract.
+- `claims`, up to 48 full claims chosen to show every predicate and as many different shapes as fit in the size limit,
+  with their source passages. A passage over 2,000 characters is listed by length only.
+- `claim_counts` and a note of what was left out.
+
+The sample only helps the worker write the draft. Evaluation and promotion check the contract against every claim in the
+domain, whatever its size, so a draft that misses a shape fails the check and no claim is lost. Nothing in storage changes.
+
 ### Updating a saved claim
 
 When a claim's value moves on, such as a stage, a rating or a date last checked, `update_claim` changes
