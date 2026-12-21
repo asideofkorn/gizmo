@@ -79,6 +79,41 @@ class EvolutionGatewayTests(unittest.TestCase):
         fixed = call(attended, 'correct_claim', {**fix, 'operation_id': 'fixture-fix-2', 'expected_revision': revision})
         self.assertEqual(fixed[1]['result']['approval'], 'explicit')
 
+    def test_unattended_and_worker_servers_cannot_make_rules_but_unattended_applies_one(self):
+        from core import Core
+        from test_evolution import owner_word
+        tools = {'create_standing_rule', 'remove_standing_rule', 'answer_claim_proposal'}
+        self.assertLessEqual(tools, self.names(writable=True))
+        self.assertFalse(tools & self.names())
+        self.assertFalse(tools & self.names(evolution_worker_id='fixture-worker'))
+        core = Core(self.root, writable=True); approval = owner_word(core)
+        def note(operation, words, author):
+            saved = core.capture_input(operation_id=operation, title='Fictional note', input_type='observation', content=words,
+                author=author, captured='2026-12-03', coverage='full', tags=['fixture'], expected_revision=core.discover()['revision'])
+            return {'source_id': saved['result']['source_id'], 'revision': saved['revision'], 'locator': 'line 1'}
+        first, moved = note('fixture-a', 'Requested.', 'Library desk'), note('fixture-b', 'Ready.', 'Library desk')
+        def call(server, name, **arguments):
+            async def run():
+                revision = (await server.call_tool('discover_evolution', {'include_details': False}))[1]['revision']
+                return (await server.call_tool(name, {**arguments, 'expected_revision': revision}))[1]['result']
+            return asyncio.run(run())
+        attended, unattended = (gateway.build_server(self.root, True, True, can_review=False, unattended=flag) for flag in (False, True))
+        claim = call(attended, 'capture_claim', operation_id='fixture-claim', domain='library', subject='Tidal Atlas',
+                     predicate='stage', value='requested', sources=[first])['claim_id']
+        rule = {'domain': 'library', 'predicates': ['stage'], 'trigger': 'The library says it moved on', 'evidence': [
+            {'name': 'notice', 'description': "The library's notice", 'input_types': ['observation'], 'author': 'Library desk'}], **approval}
+        with self.assertRaisesRegex(Exception, 'user present'):
+            call(unattended, 'create_standing_rule', operation_id='fixture-rule-1', **rule)
+        made = call(attended, 'create_standing_rule', operation_id='fixture-rule-2', **rule)['rule_id']
+        with self.assertRaisesRegex(Exception, 'user present'):
+            call(unattended, 'remove_standing_rule', operation_id='fixture-end', rule_id=made, reason='Tidy up', **approval)
+        with self.assertRaisesRegex(Exception, 'user present'):
+            call(unattended, 'execute_operation', operation_id='fixture-run', proposal_id='any', confirmed=True,
+                 approved_by=approval['approved_by'], approval_sources=[approval['approval_sources'][0]['source_id']])
+        changed = call(unattended, 'update_claim', operation_id='fixture-move', claim_id=claim, value='ready', reason='The notice says so',
+                       sources=[moved], approval='standing', standing_rule={'rule_id': made, 'evidence': {'notice': moved}})
+        self.assertEqual(changed['approval'], 'standing')
+
     def test_stdio_discovery_and_cli_share_separate_revision(self):
         async def check():
             params = StdioServerParameters(command=sys.executable, args=[

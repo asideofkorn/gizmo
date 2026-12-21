@@ -27,6 +27,7 @@ import evolution_identity
 from test_evolution_batch import SealedBatchTests
 from test_evolution_repair import RepairTests
 import test_claim_updates
+import test_standing_approval
 from store import Conflict
 
 
@@ -116,6 +117,38 @@ class PostgresClaimUpdateTests(PostgreSQLFixture, test_claim_updates.ClaimUpdate
         self.withdraw(source); self.core.store.purge_withdrawn()
         with self.assertRaisesRegex(ValueError, 'erased'):
             self.e.rollback_claim_repair(self.op(), repair, 'Undo', self.rev())
+
+
+class PostgresStandingRuleTests(PostgreSQLFixture, test_standing_approval.StandingRuleTests):
+    def test_erasing_the_words_behind_a_rule_erases_it_and_its_claims_only(self):
+        approval = self.owner('Fictional owner: the private routine, yes.')
+        claim = self.loan(); kept = self.loan(boot=False, value={**test_claim_updates.VALUE, 'title': 'Kept'})
+        rule = self.rule(approval=approval, trigger='Private fixture trigger'); other = self.rule()
+        self.move(claim, rule); self.withdraw(approval['approval_sources'][0])
+        self.core.store.purge_withdrawn()
+        state = self.e.store.read()[1]
+        self.assertEqual((list(state['standing_rules']), list(state['claims'])), ([other], [kept]))
+        with self.e.store._connect() as conn:
+            for table in ('gizmo_pg_records', 'gizmo_pg_record_versions'):
+                rows = conn.execute(f'SELECT payload::text FROM {table} WHERE workspace=%s', (self.e.store.workspace,)).fetchall()
+                self.assertNotIn('Private fixture trigger', str(rows), table)
+
+
+class PostgresProposedChangeTests(PostgreSQLFixture, test_standing_approval.ProposedChangeTests):
+    def test_erasing_a_proposals_source_erases_the_proposal_only(self):
+        claim = self.loan(); source = self.notice('Private fixture note.')
+        self.propose(claim, {'stage': 'private-stage'}, source)
+        waiting = self.propose(claim, {'shelf': 'B2'})['proposal_id']
+        self.withdraw(source); self.core.store.purge_withdrawn()
+        self.assertEqual([p['proposal_id'] for p in self.proposed()], [waiting])
+        with self.e.store._connect() as conn:
+            for table in ('gizmo_pg_records', 'gizmo_pg_record_versions'):
+                rows = conn.execute(f'SELECT payload::text FROM {table} WHERE workspace=%s', (self.e.store.workspace,)).fetchall()
+                self.assertNotIn('private-stage', str(rows), table)
+
+
+class PostgresRecordApprovalTests(PostgreSQLFixture, test_standing_approval.RecordApprovalTests):
+    pass
 
 
 class PostgresEvolutionTests(PostgreSQLFixture, EvolutionTests):
@@ -766,6 +799,7 @@ class PostgresEndToEndTests(unittest.TestCase):
 
 
 def load_tests(loader, tests, pattern):
-    # Imported base classes are covered separately by the unchanged Git suite.
-    return unittest.TestSuite(loader.loadTestsFromTestCase(cls) for cls in
-        (PostgresEvolutionTests, PostgresBatchTests, PostgresRepairTests, PostgresIdentityTests, PostgresEndToEndTests))
+    # Every PostgreSQL class defined here, so a new one can't be left out. Imported base classes are covered
+    # separately by the unchanged Git suite.
+    return unittest.TestSuite(loader.loadTestsFromTestCase(cls) for _, cls in sorted(globals().items())
+                              if isinstance(cls, type) and issubclass(cls, unittest.TestCase) and cls.__module__ == __name__)

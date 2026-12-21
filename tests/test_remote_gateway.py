@@ -177,6 +177,8 @@ class RemoteGatewayTests(GatewayCase):
         self.assertIn("256 KiB", descriptions["capture_image"])
         self.assertNotIn("20 MiB", descriptions["capture_image"])
         self.assertIn("content_sha256", descriptions["find_input_captures"])
+        for text in descriptions.values():
+            self.assertNotIn("answer_claim_proposal", text)
 
     @served
     async def test_read_scope_cannot_write_and_write_scope_saves_once(self):

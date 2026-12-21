@@ -69,6 +69,7 @@ class InstalledPackageTests(unittest.TestCase):
             self.assertEqual(len(core.resolve_entity("synthetic-contact@example.invalid")["candidates"]), 2)
             self.assertTrue(core.identity_questions()["questions"])
             result = write("confirm_identity", "fixture-confirm", basis="Synthetic user explicitly confirmed.",
+                approved_by=first, approval_sources=[source],
                 answers=[{"entity_id": first, "other_id": second, "answer": "same"}])
             self.assertEqual(result["answers"][0]["status"], "merged")
             old_handle = core.get_context(second, domain="entities")["matches"][0]

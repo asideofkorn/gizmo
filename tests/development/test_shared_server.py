@@ -432,11 +432,12 @@ class ApplyProfileTests(unittest.TestCase):
         saved = core.capture_input(operation_id="op-apply-cap", title="Lentil soup card", input_type="recipe",
                                    content=RECIPE_TEXT, coverage="full", author="Recipe card", captured="2026-11-29",
                                    tags=["recipe"], expected_revision=rev)
+        yes = fixtures.approval(core)
         proposal = core.propose_operation("op-apply-prop", "create_recipe", {
             "recipe_id": "lentil-soup", "input_id": saved["result"]["source_id"], "revision": revision(),
             "ingredients": [INGREDIENT], "confirmed_at": "2026-11-30T12:05:00Z",
             "provenance": ["User confirmed the transcription"]}, core.discover()["revision"])
-        core.execute_operation("op-apply-exec", "op-apply-prop", proposal["revision"], True)
+        core.execute_operation("op-apply-exec", "op-apply-prop", proposal["revision"], True, **yes)
         names = [m["id"] for m in core.get_context("lentil soup", domain="recipes")["matches"]]
         self.assertIn("lentil-soup", names)
         self.assertFalse(core._evolution().can_execute)

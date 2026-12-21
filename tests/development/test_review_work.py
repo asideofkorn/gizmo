@@ -6,6 +6,7 @@ from threading import Barrier
 import unittest
 from unittest.mock import patch
 
+import fixtures
 from core import Core
 from store import Store
 from test_store import workspace
@@ -25,6 +26,7 @@ class WorkIsolationTests(unittest.TestCase):
         with patch("core.inventory_domain.preview", return_value={"verified": True}), patch(
             "core.inventory_domain.apply_operation", return_value={"moved": True}
         ):
+            yes = fixtures.approval(self.core)
             before = self.core.discover()["revision"]
             plan = self.core.propose_operation("proposal", "move", {}, before)
             worker = Coordinator(self.root, "worker")
@@ -32,7 +34,7 @@ class WorkIsolationTests(unittest.TestCase):
             attempt = worker.claim_work("claim", "ticket")["result"]["attempt"]
             worker.checkpoint_work("checkpoint", "ticket", attempt, "Read the source.")
             self.assertEqual(self.core.discover()["revision"], plan["revision"])
-            result = self.core.execute_operation("apply", "proposal", plan["revision"], True)
+            result = self.core.execute_operation("apply", "proposal", plan["revision"], True, **yes)
             self.assertTrue(result["result"]["outcome"]["moved"])
 
     def test_general_writer_cannot_preempt_enqueue(self):

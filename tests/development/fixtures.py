@@ -92,3 +92,18 @@ def synthetic_workspace(root, label):
     _git(root, "init", "-q", "-b", "main")
     _commit(root, "Seed synthetic workspace")
     return root
+
+
+def approval(core, person=None):
+    """A fictional user's saved yes, as decisions, operations and identity answers cite it (DR-027). Name the
+    person first: saving an input leaves an operation's preview current, creating a handle does not."""
+    import uuid
+    saved = core.capture_input(
+        operation_id=f"op-yes-{uuid.uuid4().hex[:12]}", title="Fictional exchange", input_type="observation",
+        content="Fixture agent: Shall I? Fictional owner: Yes.", coverage="full", author="Fictional owner",
+        captured="2026-12-05", tags=["fixture"], expected_revision=core.store.read()[0])["result"]["source_id"]
+    if person is None:
+        person = core.capture_entity(
+            operation_id=f"op-owner-{uuid.uuid4().hex[:12]}", label="Workspace keeper", kind="person", sources=[saved],
+            expected_revision=core.store.read()[0])["result"]["entity_id"]
+    return {"approved_by": person, "approval_sources": [saved]}
