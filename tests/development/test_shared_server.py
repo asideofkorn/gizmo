@@ -356,6 +356,199 @@ class SelfUpdateTests(RelayFileCase):
         a.join()
 
 
+TOOLS = [{"name": "alpha", "description": "Fictional", "inputSchema": {"type": "object", "properties": {}}},
+         {"name": "beta", "description": "Fictional", "inputSchema": {"type": "object", "properties": {}}}]
+CHANGED = {"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}
+
+
+class ToolRefreshTests(RelayFileCase):
+    """After a reconnection the app is told once if the server's tools differ from the list it has."""
+
+    def lists(self, tools, *, probed, then_closed=False):
+        """A server that offers these tools; probed: the relay asks for them itself before anything else."""
+        def handler(read, reply):
+            handshake(read, reply)
+            if probed:
+                ask = read()
+                assert ask["method"] == "tools/list", ask
+                assert ask["id"].startswith(gizmo_relay.TOOLS_PREFIX), ask
+                reply(ask["id"], {"tools": tools})
+            while True:
+                call = read()
+                if call["method"] == "tools/list":
+                    reply(call["id"], {"tools": tools})
+                    if not probed and not then_closed:
+                        return  # this server goes away, as in a deploy
+                else:
+                    reply(call["id"], {"server": "answered"})
+                    if not then_closed:
+                        return
+                if then_closed:
+                    assert closed(read)
+                    return
+        return FakeServer(self.sock, handler)
+
+    def begin_listed(self, tools=TOOLS, **options):
+        first = self.lists(tools, probed=False, **options)
+        proc = self.start()
+        self.begin(proc)
+        self.write(proc, request("list-1", "tools/list"))
+        self.assertEqual(self.read(proc)["result"], {"tools": tools})
+        return first, proc
+
+    def test_no_notification_when_the_tools_are_the_same(self):
+        first, proc = self.begin_listed()
+        first.join()
+        # The same tools in another order are the same list.
+        second = self.lists(TOOLS[::-1], probed=True)
+        self.write(proc, request(2, "tools/call"))
+        self.assertEqual(self.read(proc), {"jsonrpc": "2.0", "id": 2, "result": {"server": "answered"}})
+        second.join()
+
+    def test_one_notification_after_a_restart_with_other_tools(self):
+        changed = [TOOLS[0], {**TOOLS[1], "inputSchema": {"type": "object", "properties": {"approval": {}}}}]
+        first, proc = self.begin_listed()
+        first.join()
+        second = self.lists(changed, probed=True)
+        self.assertEqual(self.read(proc), CHANGED)
+        self.write(proc, request(2, "tools/call"))
+        self.assertEqual(self.read(proc)["id"], 2)
+        second.join()
+        # Another restart with the list the app was already told about says nothing more.
+        third = self.lists(changed, probed=True)
+        self.write(proc, request(3, "tools/call"))
+        self.assertEqual(self.read(proc)["id"], 3)
+        third.join()
+
+    def test_an_app_that_never_listed_tools_is_told_nothing(self):
+        first = FakeServer(self.sock, handshake)
+        proc = self.start()
+        self.begin(proc)
+        first.join()
+
+        def second(read, reply):
+            handshake(read, reply)
+            call = read()
+            assert call["method"] == "tools/call", call
+            reply(call["id"], {"server": "answered"})
+
+        b = FakeServer(self.sock, second)
+        self.write(proc, request(2, "tools/call"))
+        self.assertEqual(self.read(proc)["id"], 2)
+        b.join()
+
+    def restart_in_place(self, first, proc):
+        self.replace(self.updated())
+        first.join()
+        self.assertTrue(self.wait_for(self.marker.exists))
+        self.assertEqual(self.marker.read_text(), str(proc.pid))
+
+    def test_a_relay_restarted_in_place_stays_quiet_when_the_tools_are_the_same(self):
+        first, proc = self.begin_listed(then_closed=True)
+        self.restart_in_place(first, proc)
+        second = self.lists(TOOLS, probed=True)
+        self.write(proc, request(2, "tools/call"))
+        self.assertEqual(self.read(proc)["id"], 2)
+        second.join()
+
+    def test_a_relay_restarted_in_place_tells_the_app_once_about_other_tools(self):
+        first, proc = self.begin_listed(then_closed=True)
+        self.restart_in_place(first, proc)
+        second = self.lists(TOOLS[:1], probed=True)
+        self.assertEqual(self.read(proc), CHANGED)
+        self.write(proc, request(2, "tools/call"))
+        self.assertEqual(self.read(proc)["id"], 2)
+        second.join()
+
+    def test_a_session_handed_over_by_an_older_relay_is_told_once(self):
+        older = RELAY.read_text().replace(', "tools": self.tools}', "}", 1)
+        self.assertNotEqual(older, RELAY.read_text())
+        self.script.write_text(older)
+        first, proc = self.begin_listed(then_closed=True)
+        self.restart_in_place(first, proc)
+        second = self.lists(TOOLS, probed=True)
+        self.assertEqual(self.read(proc), CHANGED)
+        self.write(proc, request(2, "tools/call"))
+        self.assertEqual(self.read(proc)["id"], 2)
+        second.join()
+        third = self.lists(TOOLS, probed=True)
+        self.write(proc, request(3, "tools/call"))
+        self.assertEqual(self.read(proc)["id"], 3)
+        third.join()
+
+    def test_a_list_request_cut_off_by_a_restart_does_not_block_self_update(self):
+        def drops(read, reply):
+            handshake(read, reply)
+            read()
+
+        def after(read, reply):
+            handshake(read, reply)
+            assert closed(read)
+
+        first = FakeServer(self.sock, drops)
+        proc = self.start()
+        self.begin(proc)
+        self.write(proc, request("list-1", "tools/list"))
+        self.assertIn("Retry", self.read(proc)["error"]["message"])
+        first.join()
+        second = FakeServer(self.sock, after)
+        self.restart_in_place(second, proc)
+
+
+class RealServerToolRefreshTests(RelayFileCase):
+    """The real shared server, restarted under a live MCP client session."""
+
+    def serve(self, root, *flags):
+        with open(self.dir / "server.log", "ab") as log:
+            server = subprocess.Popen([sys.executable, str(HERE / "gateway.py"), "--workspace", str(root), *flags,
+                                       "serve-socket", "--socket", str(self.sock)],
+                                      stdout=subprocess.DEVNULL, stderr=log)
+        self.addCleanup(lambda: server.poll() is None and server.kill())
+        self.assertTrue(self.wait_for(self.sock.exists, 20))
+        return server
+
+    def stop(self, server):
+        server.send_signal(signal.SIGTERM)
+        server.wait(20)
+
+    def test_only_a_server_with_other_tools_prompts_a_new_list(self):
+        from mcp import ClientSession, StdioServerParameters
+        from mcp.client.stdio import stdio_client
+
+        root = fixtures.synthetic_workspace(self.dir / "ws", "Tool refresh")
+        params = StdioServerParameters(command=sys.executable, args=["-I", str(self.script), "--socket", str(self.sock)],
+                                       env={"PATH": os.environ.get("PATH", ""), "TMPDIR": str(self.dir)})
+        told = []
+
+        async def notified(message):
+            if getattr(getattr(message, "root", None), "method", None) == CHANGED["method"]:
+                told.append(message)
+
+        async def names(session):
+            return {tool.name for tool in (await session.list_tools()).tools}
+
+        async def scenario(server):
+            async with stdio_client(params) as (r, w), ClientSession(r, w, message_handler=notified) as session:
+                started = await session.initialize()
+                self.assertTrue(started.capabilities.tools.listChanged)
+                self.assertNotIn("capture_input", await names(session))
+                self.stop(server)
+                server = self.serve(root)
+                await session.call_tool("discover", {})
+                self.assertEqual(told, [], "the same build lists the same tools")
+                self.stop(server)
+                server = self.serve(root, "--write")
+                for _ in range(200):
+                    if told:
+                        break
+                    await asyncio.sleep(0.05)
+                self.assertEqual(len(told), 1)
+                self.assertIn("capture_input", await names(session))
+                self.stop(server)
+
+        asyncio.run(scenario(self.serve(root)))
+
+
 class RealServerSelfUpdateTests(RelayFileCase):
     """An MCP client session keeps working across a relay update, against the real shared server."""
 
