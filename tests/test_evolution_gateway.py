@@ -79,6 +79,20 @@ class EvolutionGatewayTests(unittest.TestCase):
         fixed = call(attended, 'correct_claim', {**fix, 'operation_id': 'fixture-fix-2', 'expected_revision': revision})
         self.assertEqual(fixed[1]['result']['approval'], 'explicit')
 
+    def test_history_is_a_read_and_only_attended_saves_relabel_or_retire(self):
+        tools = {'relabel_claims', 'retire_claims', 'undo_claim_change'}
+        self.assertIn('get_claim_history', self.names())
+        self.assertLessEqual(tools, self.names(writable=True))
+        self.assertFalse(tools & self.names())
+        self.assertFalse(tools & self.names(evolution_worker_id='fixture-worker'))
+        server = gateway.build_server(self.root, True, False, unattended=True)
+        words = {'approved_by': 'ent-' + '0' * 16, 'approval_sources': [
+            {'source_id': 'fixture', 'revision': 'fixture', 'locator': 'line 1'}]}
+        for name, arguments in (('relabel_claims', {'claims': [{'claim_id': 'x'}], **words}),
+                                ('retire_claims', {'claims': [{'claim_id': 'x'}]}), ('undo_claim_change', {'change_id': 'x'})):
+            with self.subTest(name), self.assertRaisesRegex(Exception, 'user present'):
+                asyncio.run(server.call_tool(name, {'operation_id': 'fixture', 'reason': 'Fictional', 'expected_revision': 'x', **arguments}))
+
     def test_unattended_and_worker_servers_cannot_make_rules_but_unattended_applies_one(self):
         from core import Core
         from test_evolution import owner_word

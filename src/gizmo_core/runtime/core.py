@@ -1737,7 +1737,8 @@ class Core:
         if re.fullmatch(r"cl-[0-9a-f]{24}", record_id):
             return ("That is a claim ID, which correct_record does not change. update_claim changes its fields, "
                     "citing the saved source that shows the change; correct_claim replaces its value when the user "
-                    "says it is wrong, citing their saved words.")
+                    "says it is wrong, citing their saved words; retire_claims takes a duplicate or a split claim out "
+                    "of force.")
         return ("Supply the ID of a saved record in this workspace: the source_id of an observation, decision, "
                 "feedback, outcome or proposal, as returned when it was saved or by get_context.")
 

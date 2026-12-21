@@ -27,7 +27,8 @@ COLLECTIONS = {
     'withdrawn_inputs':'withdrawal', 'withdrawn_records':'withdrawal',
     'identity_judgements':'identity', 'identity_decisions':'identity', 'proposals':'proposal',
     # Added without a schema change: a record each, so withdrawal and purging act on one rule or proposal.
-    'standing_rules':'extension', 'claim_proposals':'extension',
+    'standing_rules':'extension', 'claim_proposals':'extension', 'claim_changes':'extension',
+    'retired_claims':'extension',
 }
 
 
@@ -1020,7 +1021,7 @@ class PostgresStore:
                     if collection in ('jobs','work_items'):affected_jobs.add((scope,key))
                     if collection=='candidates':affected_candidates.add(key)
                     if collection=='claims':affected_claims.add(key)
-                    if collection=='claims' and payload.get('versions') and not (_refs(payload['versions'][-1])&denied):
+                    if collection in ('claims','retired_claims') and payload.get('versions') and not (_refs(payload['versions'][-1])&denied):
                         scrubbed=copy.deepcopy(payload)
                         scrubbed['versions']=[({'version':v['version'],'status':'withdrawn'} if _refs(v)&denied else v) for v in payload['versions']]
                         conn.execute(f'UPDATE {table} SET payload=%s WHERE workspace=%s AND scope=%s AND collection=%s AND record_id=%s AND revision=%s',

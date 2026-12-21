@@ -75,8 +75,8 @@ is who wrote it: always an agent or app, never the user. `approval` is whose say
   standing rule and may propose.
 - **Older claims.** No storage format change and no migration. A claim saved before approval levels reads
   as `explicit` if it was a protected correction and as `none` otherwise. `protected` is still written on
-  each version, derived from the level, for older readers. Older corrections have no sources; relabelling
-  them is step 5.
+  each version, derived from the level, for older readers. Older corrections have no sources;
+  [`relabel_claims`](#a-claims-earlier-versions-relabelling-and-retiring) restores them.
 - **Withdrawn words.** The user's cited words count as the claim's evidence: withdrawing them hides the
   claim, and the PostgreSQL purge erases it, as with any withdrawn source.
 
@@ -189,6 +189,52 @@ claim's end date.
   place would rewrite what the claim said for its earlier dates. Without `as_of`, or with an `as_of` on or
   before its start, an update fixes what the claim said for its own dates. Hosted connections (`serve-http`)
   cannot capture claims, so they are told to use a local connection for a later event.
+
+### A claim's earlier versions, relabelling and retiring
+
+These tools close out claims saved before approval levels, and claims whose facts belong in separate
+predicates ([DR-027](decisions/DR-027-say-so-levels.md), step 5).
+
+- **Reading earlier versions.** `get_claim_history(claim_id)` lists every version, oldest first, with its value,
+  sources, authors, approval and writer. `fields` says which version, sources and approval each field of the
+  current value rests on. `changes` lists the relabels, retirements and undos that touched the claim. It is a
+  read, served on every profile that reads claims, `serve-http` included.
+- **Withdrawn content stays hidden.** A version is listed without its content (`source_unavailable`) when a source
+  it rests on is withdrawn, and as `withdrawn` when the purge erased it. An older correction recorded no
+  sources, so it counts as resting on whatever the fields it left alone rested on. `query_domain` still shows
+  such a correction while it is current, as before.
+- **Relabelling an older correction.** A correction saved before approval levels has no sources or authors and
+  reads as the user's for the whole claim; `get_claim_history` marks it `needs_relabel`. `relabel_claims` adds a
+  version with the same value in which each field the correction left alone has its earlier sources, authors and
+  approval back, and each field it changed stays `explicit` and cites the user's words. Core works this out from
+  the claim's own versions; the caller supplies only the words. A field the correction changed always stays
+  `explicit`, even if an agent chose that part of the value: nothing saved tells the two apart. The claim as a
+  whole keeps its highest level, so split it to let the other fields move on.
+- **Retiring.** `retire_claims` takes claims out of force: a duplicate, or a claim whose facts are held by others,
+  named in `replaced_by`. A retired claim leaves `matches`, `provisional` and `gaps`, stops counting toward
+  `cardinality_conflict`, and can't be updated, corrected or repaired. `query_domain(include_history=True)`
+  lists it under `history`, marked `retired`, and `get_claim_history` still reads it. Changes waiting for the
+  user's answer about it are superseded, and so are its unfinished repairs.
+- **Splitting.** With `split_into=[{predicate, fields, effective_from (optional)}]`, the same step saves each part as a
+  new claim, copying its fields' values, sources, authors and approval. Every field must be in a part or in
+  `leave_out`. A part with one field becomes a single value if the contract declares its predicate that way.
+  `effective_from` is only for a claim that has no dates. A replacement that would not be in force is refused,
+  so the contract needs the new predicates first. If it doesn't have them yet, capture the new claims, promote a
+  contract that fits them, then retire the old claim with `replaced_by`.
+- **Whose approval.** Relabelling always needs the user's explicit word, and so does retiring or restoring a claim
+  that is `explicit` or `standing`. One saved yes covers the set of claims in the call, up to 16; all of them
+  change or none do. An agent may retire its own claims without asking. The unattended, worker and hosted
+  profiles can do none of it. No standing rule covers it, and it can't be `proposed`.
+- **Undoing.** Each call returns a `change_id`. `undo_claim_change` gives a relabelled claim the version before it, and
+  puts a retired claim back in force while retiring the parts it was split into, in one step. It is refused if
+  a claim changed since, and it needs the user's word if the change did. An undo is not undone: relabel or
+  retire again.
+- **Withdrawing sources later.** Each part depends only on its own sources, so withdrawing one hides that part alone.
+  A retired claim stays retired, even if what replaced it is withdrawn. Withdrawing the user's yes to a
+  retirement changes no claim; its record then shows `approval_evidence: withdrawn`. The words a relabelled field
+  cites are its evidence, as with any approval: withdrawing them hides the claim.
+- **Storage.** No format change. Retired claims are kept in `retired_claims` and the record of each change in
+  `claim_changes`, collections an older release ignores, so it never shows a retired claim as current.
 
 Connect a scoped worker through MCP (this starts tools, not model inference):
 

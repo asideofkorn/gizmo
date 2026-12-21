@@ -26,6 +26,7 @@ from postgres_store import PostgresStore
 import evolution_identity
 from test_evolution_batch import SealedBatchTests
 from test_evolution_repair import RepairTests
+import test_claim_history
 import test_claim_updates
 import test_standing_approval
 from store import Conflict
@@ -117,6 +118,67 @@ class PostgresClaimUpdateTests(PostgreSQLFixture, test_claim_updates.ClaimUpdate
         self.withdraw(source); self.core.store.purge_withdrawn()
         with self.assertRaisesRegex(ValueError, 'erased'):
             self.e.rollback_claim_repair(self.op(), repair, 'Undo', self.rev())
+
+
+class PostgresClaimHistoryTests(PostgreSQLFixture, test_claim_history.ClaimHistoryTests):
+    def test_history_lists_an_erased_version_without_its_content(self):
+        claim = self.loan(); source = self.note('Private fixture note.')
+        self.update(claim, {'stage': 'private-stage'}, source); self.update(claim, {'stage': 'lent'})
+        self.withdraw(source); self.core.store.purge_withdrawn()
+        seen = self.history(claim)
+        self.assertEqual([v['status'] for v in seen['versions']], ['available', 'withdrawn', 'available'])
+        self.assertNotIn('private-stage', str(seen))
+        self.assertEqual({e['approval'] for e in seen['fields'].values()}, {'none'})
+
+    def test_a_correction_over_an_erased_version_cannot_be_relabelled(self):
+        claim = self.loan(); source = self.note('Private fixture note.'); self.update(claim, {'stage': 'private-stage'}, source)
+        test_claim_updates.legacy_correction(self.e, self.op(), claim, {**test_claim_updates.VALUE, 'shelf': 'Mine'}, 'Shelf')
+        self.withdraw(source); self.core.store.purge_withdrawn()
+        self.rejected(ValueError, 'erased', lambda: self.relabel(claim))
+        self.assertEqual(self.history(claim)['versions'][-1]['status'], 'source_unavailable')
+
+
+class PostgresRelabelTests(PostgreSQLFixture, test_claim_history.RelabelTests):
+    pass
+
+
+class PostgresRetireTests(PostgreSQLFixture, test_claim_history.RetireTests):
+    def split(self, **call):
+        claim = self.shelve(); source = self.note('Private fixture note.')
+        self.update(claim, {'stage': 'private-stage'}, source)
+        change = self.retire({'claim_id': claim, 'split_into': test_claim_history.PARTS}, **call)
+        return claim, source, change, change['claims'][0]['replaced_by']
+
+    def stored(self):
+        with self.e.store._connect() as conn:
+            return {table: str(conn.execute(f'SELECT payload::text FROM {table} WHERE workspace=%s', (self.e.store.workspace,)).fetchall())
+                    for table in ('gizmo_pg_records', 'gizmo_pg_record_versions', 'gizmo_pg_claim_versions')}
+
+    def test_erasing_a_source_erases_it_from_the_split_claim_and_its_part_only(self):
+        claim, source, _, (place, stage) = self.split()
+        self.withdraw(source); self.core.store.purge_withdrawn()
+        for table, kept in self.stored().items():
+            self.assertNotIn('private-stage', kept, table)
+        state = self.e.store.read()[1]
+        self.assertEqual((list(state['claims']), list(state['retired_claims'])), ([place], []))
+        self.assertEqual(self.matched(), {place})
+
+    def test_erasing_an_earlier_source_of_a_retired_claim_keeps_its_other_versions(self):
+        claim = self.loan(); source = self.note('Private fixture note.')
+        self.update(claim, {'stage': 'private-stage'}, source); self.update(claim, {'stage': 'lent'})
+        self.retire({'claim_id': claim}); self.withdraw(source); self.core.store.purge_withdrawn()
+        self.assertEqual([v['status'] for v in self.history(claim)['versions']], ['available', 'withdrawn', 'available'])
+        for table, kept in self.stored().items():
+            self.assertNotIn('private-stage', kept, table)
+
+    def test_erasing_the_yes_behind_a_split_keeps_it_and_undo_then_needs_the_user(self):
+        words = self.owner('Fictional owner: the private yes.')
+        claim, _, change, parts = self.split(approval=words)
+        self.withdraw(words['approval_sources'][0]); self.core.store.purge_withdrawn()
+        self.assertEqual((self.matched(), self.history(claim)['changes']), (set(parts), []))
+        self.rejected(PermissionError, 'their word', lambda: self.undo(change))
+        self.undo(change, approval=self.owner())
+        self.assertEqual(self.matched(), {claim})
 
 
 class PostgresStandingRuleTests(PostgreSQLFixture, test_standing_approval.StandingRuleTests):
