@@ -25,6 +25,7 @@ import evolution_batch
 import request_metrics
 import read_session
 import evolution_evidence
+import evolution_sample
 
 READ_TOOLS = ('discover_evolution', 'query_domain', 'get_evolution_worker_skill', 'list_claim_repairs', 'get_evolution_batch',
               'get_extraction_coverage', 'get_claim_history')
@@ -41,6 +42,7 @@ KINDS = ('domain-draft', 'domain-evaluate', 'claim-extract', 'claim-reconcile', 
 TYPES = ('string', 'number', 'boolean', 'object', 'entity')
 SCALAR_TYPES = ('string', 'number', 'boolean', 'entity')
 MAX_FIELD_ITEMS = 64
+MAX_CONTEXT_CHARS = 120000
 NAME = re.compile(r'[a-z][a-z0-9_-]{0,63}\Z')
 RESERVED = {'general', 'inputs', 'inventory', 'recipes', 'recipe', 'tasks', 'entities', 'all'}
 
@@ -502,7 +504,7 @@ class Evolution:
 
     @read_session.verified("source")
     @request_metrics.measured('source_verification', 'source_checks')
-    def _sources(self, sources, include_content=False):
+    def _sources(self, sources, include_content=False, trim=False):
         if not isinstance(sources, list) or not 1 <= len(sources) <= 16:
             raise ValueError('Provide 1–16 source bindings.')
         revision, state = self._core_read()
@@ -546,7 +548,7 @@ class Evolution:
                     raise ValueError('Source locator is outside the original body or exceeds 200 lines.')
                 if include_content:
                     selected = '\n'.join(lines[start-1:end])
-                    if len(selected) > 20000:
+                    if len(selected) > 20000 and not trim:
                         raise ValueError('Source locator exceeds the 20,000-character worker evidence budget; narrow the source binding.')
                     item['content'] = selected
                 else: item.pop('content', None)
@@ -1605,8 +1607,6 @@ class Evolution:
                 or (self._active(state,job['domain']) or {}).get('version')!=pinned['base_version']
                 or 'contract' not in candidate or digest(candidate['contract'])!=pinned['candidate_contract_sha256']):
             raise ValueError('Pinned evaluation candidate identity or contract changed.')
-        if len(self._claims(state,job['domain']))>128:
-            raise ValueError('Domain exceeds the bounded 128-claim evaluation slice; narrow the evidence before retrying.')
         if not self._candidate_available(candidate):
             raise ValueError('Pinned evaluation source evidence is unavailable.')
         if candidate['base_fingerprint']!=self._fingerprint(state,job['domain']):
@@ -1641,7 +1641,9 @@ class Evolution:
             return {k:copy.deepcopy(job[k]) for k in ('work_id','type','spec','checkpoint','expires_at')}|{'inputs':bounded}
         claims=self._claims(state,domain)
         if job['type']=='claim-reconcile': claims=[c for c in claims if c['claim_id'] in inputs['claim_ids']]
-        if len(claims)>128:
+        if len(claims)>evolution_sample.MAX_CLAIMS:
+            if job['type']=='domain-draft' and job['spec'].get('context_format')=='claim_evidence_refs_v3':
+                return self._sampled_draft(state,job,claims)
             raise ValueError('Domain exceeds the bounded 128-claim drafting slice; narrow the evidence before retrying.')
         matches,provisional,gaps=self._view(state,domain)
         sources=inputs.get('sources') or [s for c in claims for s in c['sources']]
@@ -1707,9 +1709,33 @@ class Evolution:
                     'the exact source_id/revision/locator at those zero-based source_evidence positions, preserving '
                     'binding order and duplicates; reconstruct sources from them. Otherwise retain the original '
                     'sources unchanged. Never expand a claim binding to unrelated evidence metadata or content.')
-        if len(json.dumps(inputs,ensure_ascii=False))>120000:
+        if len(json.dumps(inputs,ensure_ascii=False))>MAX_CONTEXT_CHARS:
             raise ValueError('Assignment exceeds the bounded worker context budget; narrow evidence before retrying.')
         return {k:copy.deepcopy(job[k]) for k in ('work_id','type','spec','checkpoint','expires_at')}|{'inputs':inputs}
+
+    def _sampled_draft(self, state, job, claims):
+        """A drafting assignment for a domain too large to send whole: see evolution_sample."""
+        domain = job['domain']
+        matches, provisional, gaps = self._view(state, domain)
+        # Never send retained values whose support has since been withdrawn.
+        safe = {claim['claim_id'] for claim in matches + provisional}
+        usable = [claim | {'approval': evolution_approval.level(claim)} for claim in claims if claim['claim_id'] in safe]
+        inputs = copy.deepcopy(job['inputs']) | {'domain': domain}
+        contract, history = select_active_contract_context(
+            self._public_contract(state, self._active(state, domain)), state.get('candidates', {}), domain)
+        if contract and contract.pop('validation', None) is not None: history = {'omitted_fields': ['validation']}
+        inputs['active_contract'] = contract
+        if history is not None: inputs['active_contract_context'] = history
+        candidate = self._public_candidate(state['candidates'][inputs['candidate_id']])
+        inputs['candidate'] = {key: value for key, value in candidate.items() if key != 'source_bindings'}
+        inputs['claim_counts'] = {'domain': len(claims), 'summarized': len(usable), 'sampled': 0, 'source_unavailable': len(gaps)}
+        evolution_sample.fill(inputs, usable, {claim['claim_id']: claim['reason'] for claim in provisional},
+                              lambda sources: [self._sources([source], include_content=True, trim=True)[0] for source in sources],
+                              MAX_CONTEXT_CHARS)
+        inputs['claim_counts']['sampled'] = len(inputs['claims'])
+        if not inputs['claims'] or len(json.dumps(inputs, ensure_ascii=False)) > MAX_CONTEXT_CHARS:
+            raise ValueError('Assignment exceeds the bounded worker context budget; narrow evidence before retrying.')
+        return {key: copy.deepcopy(job[key]) for key in ('work_id', 'type', 'spec', 'checkpoint', 'expires_at')} | {'inputs': inputs}
 
     def checkpoint_evolution_work(self, operation_id: str, work_id: str, attempt: int, progress: str) -> dict[str, Any]:
         text(progress,'checkpoint',1200)
