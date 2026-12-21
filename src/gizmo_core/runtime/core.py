@@ -1193,7 +1193,7 @@ class Core:
         start_line and end_line are 1-based and inclusive, anywhere in the source. A range over 200 lines
         returns its first 200, and a range over 20,000 characters returns the whole lines that fit, each with
         truncated.next_start_line to continue from in a successive call. Pass the source's own revision, expansion.revision in its get_context match,
-        not the workspace revision a response reports at its top level. Withdrawn sources are never served.
+        or the revision a claim's evidence cites; any later revision also works while the source is unchanged. Withdrawn sources are never served.
         PostgreSQL permits explicitly historical reads; these are not current claim evidence.
         An image's bytes come from get_image_original; a PDF's text expands here when it was saved with the
         PDF. Reference-only coverage remains reference-only.
@@ -1225,11 +1225,13 @@ class Core:
                     return raw
             content = input_capture.input_body(HistoricalBytes(), row)
         else:
-            receipt = self.store.receipt(row["operation_id"])
-            if receipt["revision"] != revision:
-                raise ValueError("revision must be the source's own revision, not the workspace revision: pass "
-                                 "expansion.revision from this source's get_context match.")
-            if state.source_bytes(row["path"], revision) != state.read_bytes(row["path"]):
+            # Like claim evidence, any revision from the capture on cites the source while its bytes are unchanged.
+            try:
+                cited = state.source_bytes(row["path"], revision)
+            except (ValueError, FileNotFoundError):
+                raise ValueError("revision does not hold this source: pass expansion.revision from this source's "
+                                 "get_context match, or the revision its claim evidence cites.") from None
+            if cited != state.read_bytes(row["path"]):
                 raise ValueError("Source changed since the cited revision; retrieve a current source reference.")
             content = input_capture.input_body(state, row)
         metadata = input_capture.describe({**row, "revision": revision}, content)

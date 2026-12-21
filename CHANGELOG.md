@@ -14,6 +14,8 @@ storage compatibility and rollback so the notes remain useful across jumps.
 
 ## Unreleased
 
+- **`get_input_passage` expands a source at any revision that still holds it.** It accepted only the capture's own revision, while claim evidence accepts an input cited at any later revision whose bytes are unchanged, so a claim's evidence binding could not be expanded, and a later workspace revision was refused even though it holds the same text. It now accepts any revision on the workspace's history at which the source exists with its current bytes, and reports the revision it was given. A revision before the capture or outside the workspace history is refused with what to pass instead; a source changed since the cited revision is still refused. Historical reads are unchanged.
+
 - **A domain with more than 128 claims can change its contract again.** Drafting and evaluating a contract both refused any domain over 128 claims, so a domain that had grown past that could never gain a predicate. A drafting worker now gets a summary counted over every claim, plus up to 48 full claims that show each kind, within the same 120,000-character limit. Evaluation runs on the server over all claims and has no claim limit. A draft that misses a claim's shape still fails evaluation, and promotion checks every claim again. Domains of 128 claims or fewer get the same assignment as before. See [Drafting a contract for a large domain](docs/EVOLUTION.md#drafting-a-contract-for-a-large-domain).
   - **Upgrade note:** no storage, config or worker skill change. A draft job that was blocked by the old limit can be requeued by the operator. Going back to the previous build is safe: it refuses large domains again.
 

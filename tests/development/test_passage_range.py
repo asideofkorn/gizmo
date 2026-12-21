@@ -91,18 +91,13 @@ class PassageRangeTests(unittest.TestCase):
         self.assertIn("start_line alone exceeds 20,000 characters", message)
         self.assertNotIn("zzz", message)
 
-    def test_workspace_revision_refusal_names_the_source_revision_to_pass(self):
+    def test_a_later_workspace_revision_expands_the_unchanged_source(self):
         self.core.capture_input(operation_id="op-later", title="Fictional note", input_type="observation",
                                 content="A later fictional note.", coverage="full", author="Test",
                                 captured="2026-12-08", tags=["fiction"], expected_revision=self.revision)
         workspace = self.core.discover()["revision"]
         self.assertNotEqual(workspace, self.revision)
-        with self.assertRaises(ValueError) as caught:
-            self.core.get_input_passage(self.source, workspace, 1, 10)
-        message = str(caught.exception)
-        self.assertIn("not the workspace revision", message)
-        self.assertIn("expansion.revision", message)
-        self.assertNotIn(workspace, message)
+        self.assertIn("Fictional row 10.", self.core.get_input_passage(self.source, workspace, 1, 10)["content"])
         found = self.core.get_context(query="Fictional log", domain="inputs")
         expansion = next(m["expansion"] for m in found["matches"] if m["source_id"] == self.source)
         passage = self.core.get_input_passage(self.source, expansion["revision"], 1, 10)
