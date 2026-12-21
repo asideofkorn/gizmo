@@ -262,7 +262,7 @@ def _unused(engine, state, core, rule, given, claim):
     """Each event moves a claim once: the same evidence cannot apply the rule to one subject's predicate twice."""
     rules = {rule['rule_id'], *rule.get('lineage', [])}
     events = {tuple(sorted(binding.items())) for binding in given.values()}
-    for row in state.get('claims', {}).values():
+    for row in [*state.get('claims', {}).values(), *state.get('retired_claims', {}).values()]:
         if row['domain'] != claim['domain']:
             continue
         for version in row['versions']:

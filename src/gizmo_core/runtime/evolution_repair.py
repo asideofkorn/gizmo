@@ -198,7 +198,9 @@ def accept(engine,state,job,result):
 def rollback(engine,state,repair_id,reason):
     case=state.get('repairs',{}).get(repair_id)
     if not case or case['status']!='applied':raise ValueError('Only an applied repair can be rolled back.')
-    row=state['claims'][case['claim_id']];latest=row['versions'][-1]
+    row=state['claims'].get(case['claim_id'])
+    if not row:raise ValueError('The repaired claim was retired or erased; reconcile explicitly.')
+    latest=row['versions'][-1]
     if latest['version']!=case['applied_version'] or latest.get('repair_id')!=repair_id or evolution_approval.held(latest):
         raise ValueError('Later claim writes prevent rollback; reconcile explicitly.')
     previous=copy.deepcopy(row['versions'][-2])

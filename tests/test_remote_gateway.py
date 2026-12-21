@@ -162,6 +162,9 @@ class RemoteGatewayTests(GatewayCase):
         # Of the evolution writes, only changing a claim's value is served, and only with the write scope.
         self.assertEqual(write & set(evolution.WRITE_TOOLS), {"update_claim", "correct_claim"})
         self.assertFalse(write & {"capture_claim", "bootstrap_domain", "review_domain_change", "request_claim_repair"})
+        # Earlier versions are a read; relabelling, retiring and undoing need a local, attended connection.
+        self.assertIn("get_claim_history", read)
+        self.assertFalse(write & {"relabel_claims", "retire_claims", "undo_claim_change"})
 
     @served
     async def test_guidance_names_no_local_paths_or_withheld_tools(self):
