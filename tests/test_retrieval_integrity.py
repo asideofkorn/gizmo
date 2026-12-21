@@ -96,7 +96,8 @@ class RetrievalIntegrityTests(unittest.TestCase):
         before=self.read(query=second)
         self.assertIn(claim,[x['claim_id'] for x in before['matches']])
         self.core.confirm_identity('merge',[{'entity_id':first,'other_id':second,'answer':'same'}],
-                                   expected_revision=self.core.store.read()[0], basis='Fictional explicit confirmation')
+                                   expected_revision=self.core.store.read()[0], basis='Fictional explicit confirmation',
+                                   approved_by=first, approval_sources=[source])
         after=self.read(subject='Avery Example')
         self.assertEqual(after['subject_scope']['entity_id'],first)
         self.assertIn(claim,[x['claim_id'] for x in after['matches']])

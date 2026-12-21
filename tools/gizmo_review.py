@@ -57,7 +57,8 @@ HELD = ("src/gizmo_core/runtime/postgres_schema.sql", ".github/*", "ops/*", "too
         "tools/gizmo_review.py", "tools/privacy_check.py", "tools/privacy-allow.json",
         "src/gizmo_core/runtime/gateway.py", "src/gizmo_core/runtime/evolution.py",
         "src/gizmo_core/runtime/evolution_updates.py", "src/gizmo_core/runtime/evolution_approval.py",
-        "src/gizmo_core/runtime/evolution_succession.py", "PROMOTION.md",
+        "src/gizmo_core/runtime/evolution_succession.py", "src/gizmo_core/runtime/standing_rules.py",
+        "src/gizmo_core/runtime/claim_proposals.py", "src/gizmo_core/runtime/record_approval.py", "PROMOTION.md",
         "AGENTS.md", "SECURITY.md", "LICENSE")
 SETTINGS = {"disableAllHooks": True, "autoMemoryEnabled": False, "claudeMdExcludes": ["**"],
             "enabledPlugins": {}, "disableWorkflows": True}

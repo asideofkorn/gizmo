@@ -1,5 +1,6 @@
 """Core 0.5.0: media guidance on captures, clearer discovery for unsupported domains, and capture to
 canonical recipe over MCP. All fixtures are synthetic."""
+from functools import cached_property
 from pathlib import Path
 import subprocess
 import sys
@@ -45,6 +46,11 @@ class Base(unittest.TestCase):
         self.root = fixtures.synthetic_workspace(Path(temp.name) / "ws", "Capture routing")
         self.core = Core(self.root, writable=True, can_execute=True)
 
+    @cached_property
+    def yes(self):
+        """The user's saved yes. Made before the first preview: a new handle would make a preview stale."""
+        return fixtures.approval(self.core)
+
     def rev(self):
         return self.core.discover()["revision"]
 
@@ -59,6 +65,7 @@ class Base(unittest.TestCase):
         args = {"recipe_id": "lentil-soup", "input_id": input_id, "revision": revision(),
                 "ingredients": [INGREDIENT], "confirmed_at": "2026-11-30T12:05:00Z",
                 "provenance": ["User confirmed the transcription"], **arguments}
+        self.yes
         return self.core.propose_operation(op, "create_recipe", args, self.rev())
 
 
@@ -122,8 +129,8 @@ class RecipeFromCaptureTests(Base):
                          ("lentil-soup", "Weeknight lentil soup", source))
         ids = lambda: [m["id"] for m in self.core.get_context("lentil soup", domain="recipes")["matches"]]
         self.assertNotIn("lentil-soup", ids())
-        done = self.core.execute_operation("op-exec-1", "op-prop-1", proposal["revision"], True)
-        again = self.core.execute_operation("op-exec-1", "op-prop-1", proposal["revision"], True)
+        done = self.core.execute_operation("op-exec-1", "op-prop-1", proposal["revision"], True, **self.yes)
+        again = self.core.execute_operation("op-exec-1", "op-prop-1", proposal["revision"], True, **self.yes)
         self.assertEqual(done, again)
         recipe = next(m for m in self.core.get_context("lentil soup", domain="recipes")["matches"]
                       if m["id"] == "lentil-soup")
@@ -137,7 +144,7 @@ class RecipeFromCaptureTests(Base):
     def recipe_from_capture_dated(self, captured):
         saved = self.capture_recipe(captured=captured)
         proposal = self.propose("op-prop-dated", saved["result"]["source_id"])
-        self.core.execute_operation("op-exec-dated", "op-prop-dated", proposal["revision"], True)
+        self.core.execute_operation("op-exec-dated", "op-prop-dated", proposal["revision"], True, **self.yes)
         return next(m for m in self.core.get_context("lentil soup", domain="recipes")["matches"]
                     if m["id"] == "lentil-soup")
 
@@ -179,7 +186,7 @@ class RecipeFromCaptureTests(Base):
         source = self.capture_recipe()["result"]["source_id"]
         proposal = self.propose("op-prop-attr", source)
         self.assertEqual(proposal["result"]["preview"]["recipe_id"], "lentil-soup")
-        self.core.execute_operation("op-exec-attr", "op-prop-attr", proposal["revision"], True)
+        self.core.execute_operation("op-exec-attr", "op-prop-attr", proposal["revision"], True, **self.yes)
         ids = [m["id"] for m in self.core.get_context("lentil soup", domain="recipes")["matches"]]
         self.assertIn("lentil-soup", ids)
 
@@ -207,17 +214,18 @@ class RecipeFromCaptureTests(Base):
         saved = self.capture_recipe()
         proposal = self.propose("op-prop-2", saved["result"]["source_id"])
         with self.assertRaises(PermissionError):
-            self.core.execute_operation("op-exec-2", "op-prop-2", proposal["revision"], False)
+            self.core.execute_operation("op-exec-2", "op-prop-2", proposal["revision"], False, **self.yes)
 
     def test_unsupported_action_lists_every_registered_operation(self):
         with self.assertRaisesRegex(ValueError, "create_recipe"):
             self.core.propose_operation("op-bad", "teleport", {}, self.rev())
 
     def test_inventory_operations_still_work(self):
+        self.yes
         proposal = self.core.propose_operation("op-move", "move", {
             "item_id": "cup", "event_id": "move-cup", "destination": {"kind": "storage", "id": "shelf-b"},
             "provenance": ["User confirmed"], "confirmed_at": "2026-11-30T12:00:00Z"}, self.rev())
-        done = self.core.execute_operation("op-move-x", "op-move", proposal["revision"], True)
+        done = self.core.execute_operation("op-move-x", "op-move", proposal["revision"], True, **self.yes)
         self.assertEqual(done["result"]["outcome"]["location"], {"kind": "storage", "id": "shelf-b"})
 
 

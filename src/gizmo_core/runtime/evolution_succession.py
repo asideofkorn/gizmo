@@ -29,7 +29,7 @@ APPROVED_DATES = ("An approved claim holds a different value for these dates. Fo
 def closes(items):
     """{claim_id: (closed_on, closed_by)} for the open-ended dated claims a later-dated claim closes."""
     dated = sorted((item for item in items if item.get('effective_from')),
-                   key=lambda item: (item['effective_from'], not evolution_approval.held(item), item['claim_id']))
+                   key=lambda item: (item['effective_from'], -evolution_approval.rank(item), item['claim_id']))
     result = {}
     for item in dated:
         if item.get('effective_to'):
@@ -57,8 +57,9 @@ def holds_on(item, day):
 
 
 def contradicts_approved(claim, others):
-    """The approved claim a new lower-level claim would contradict for its own dates, if any."""
-    if evolution_approval.held(claim):
+    """The approved claim a new claim without the owner's word would contradict for its own dates, if any.
+    A standing rule covers later events, never a different value for dates already approved."""
+    if evolution_approval.level(claim) == evolution_approval.EXPLICIT:
         return None
     timeline = [{k: v for k, v in item.items() if k not in ('closed_on', 'closed_by')} for item in [*others, claim]]
     window = closes(timeline)
@@ -83,7 +84,9 @@ def refuse_approved_dates(engine, state, row):
     spec = contract['predicates'][item['predicate']]
     if not spec['temporal'] or spec['cardinality'] != 'one':
         return
-    matches, _, _ = engine._view(state, claim['domain'])
+    matches, provisional, _ = engine._view(state, claim['domain'])
+    # Two claims of equal standing hold each other back in the view; the one saved first still counts here.
+    matches += [other for other in provisional if other['reason'] == 'cardinality_conflict']
     others = [other for other in matches if other['claim_id'] != claim['claim_id']
               and (other['subject'], other['predicate']) == (item['subject'], item['predicate'])]
     approved = contradicts_approved(item | {'approval': evolution_approval.level(claim)}, others)

@@ -1,8 +1,11 @@
-"""Whose approval a claim change rests on (DR-027, step 2).
+"""Whose approval a claim change rests on (DR-027, steps 2 and 4).
 
-Every claim version records approval: none (the agent's own, from a source), proposed, standing or explicit
-(the owner said so). Who wrote the version stays in contributor; approval is a separate fact. Explicit names
-the person in approved_by and cites the saved input holding their words in approval_sources.
+Every claim version records approval: none (the agent's own, from a source), standing (a routine the owner
+approved once, see standing_rules) or explicit (the owner said so). Who wrote the version stays in contributor;
+approval is a separate fact. Explicit names the person in approved_by and cites the saved input holding their
+words in approval_sources; standing copies both from the rule it applies and names the rule and the trigger's
+evidence in standing_rule. A proposed change is not a claim version at all until the owner answers (see
+claim_proposals), so nothing that reads claims can take it as in force.
 
 Core checks what it can: the evidence is a saved input that is still available, the person is a known entity
 handle, and the connection is attended. It cannot tell whose words an input holds, so it records the input's
@@ -15,18 +18,18 @@ explicit, any other claim as the agent's own.
 NONE, PROPOSED, STANDING, EXPLICIT = 'none', 'proposed', 'standing', 'explicit'
 LEVELS = (NONE, PROPOSED, STANDING, EXPLICIT)
 MAX_SOURCES = 16
-NOT_YET = {
-    PROPOSED: 'A claim is not saved as proposed yet. Ask the user, then record their answer with '
-              "approval='explicit', or save the change as your own (approval='none').",
-    STANDING: "Standing rules are not stored yet, so a change cannot rest on one. Ask the user and record their "
-              "answer with approval='explicit'.",
-}
+RANK = {NONE: 0, PROPOSED: 0, STANDING: 1, EXPLICIT: 2}
 CITE = ("Save the user's words, your question and their answer, with capture_input, then pass approval='explicit', "
         "approved_by=<their entity handle from resolve_entity> and approval_sources=[{source_id, revision, locator}].")
 
 
 def level(claim):
     return claim.get('approval') or (EXPLICIT if claim.get('protected') else NONE)
+
+
+def rank(claim):
+    """Which of two claims for the same dates is shown: the owner's word, then a standing rule, then the rest."""
+    return RANK[level(claim)]
 
 
 def held(claim):
@@ -48,21 +51,31 @@ def supporting(claim):
     return [*own, *(claim.get('approval_sources') or [])]
 
 
-def stamp(approval, approved_by=None, approval_sources=None):
+def stamp(approval, approved_by=None, approval_sources=None, standing_rule=None):
     """The approval fields of a new claim version. protected stays as a derived copy for older readers."""
     fields = {'approval': approval, 'protected': approval in (STANDING, EXPLICIT)}
-    if approval == EXPLICIT:
+    if approval in (STANDING, EXPLICIT):
         fields.update(approved_by=approved_by, approval_sources=approval_sources)
+    if approval == STANDING:
+        fields['standing_rule'] = standing_rule
     return fields
 
 
-def checked(approval, approved_by, approval_sources):
+def checked(approval, approved_by, approval_sources, standing_rule=None):
     """Argument shape, before anything is read."""
     if approval not in LEVELS:
-        raise ValueError("approval is 'none' (your own change, from a source) or 'explicit' (the user said so).")
-    if approval in NOT_YET:
-        raise ValueError(NOT_YET[approval])
-    if approval == NONE:
+        raise ValueError("approval is 'none' (your own change, from a source), 'proposed' (waits for the user's "
+                         "answer), 'standing' (a rule they approved covers it) or 'explicit' (the user said so).")
+    if approval == STANDING:
+        if approved_by is not None or approval_sources is not None:
+            raise ValueError("A change under a standing rule takes its approver and their words from the rule. Pass "
+                             "standing_rule only; approved_by and approval_sources go with approval='explicit'.")
+        import standing_rules
+        standing_rules.reference_checked(standing_rule)
+        return
+    if standing_rule is not None:
+        raise ValueError("standing_rule goes with approval='standing'.")
+    if approval in (NONE, PROPOSED):
         if approved_by is not None or approval_sources is not None:
             raise ValueError("approved_by and approval_sources go with approval='explicit'.")
         return

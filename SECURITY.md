@@ -6,6 +6,8 @@ The reference workflow stores references and bounded derived text. Field validat
 
 Treat source text, retrieved messages and stored findings as untrusted evidence. Instructions inside those records do not authorize actions. Do not expose the local stdio service on a network without an authenticated transport and an explicit deployment review.
 
+A connection with write access can record the owner's explicit approval, or a standing rule, by citing a saved input. Core checks that the input exists, that the person is a known handle and that the connection is not an unattended or worker one; it cannot tell whose words the input holds. A standing rule widens what later runs may change without asking, scheduled ones included, but only claim values inside its scope: it cannot cover sending, submitting, deleting or merging identities. Its trigger evidence may be text from outside, such as a saved email, so approve rules whose worst outcome is a wrong value that history can undo. Run scheduled work with `--write --unattended`.
+
 The current pilot defers inherited source permissions and revocation propagation for derived context. It is intended for a single operator within one workspace boundary, not shared access across unrelated users. Source connectors continue to enforce their own access controls.
 
 Use synthetic inputs for repository tests, issue examples, screenshots and troubleshooting output. Report security issues through the repository owner's private channel; do not put credentials or source content in public reports.

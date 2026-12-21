@@ -205,6 +205,18 @@ class Store:
         return read_session.memo('ancestry', (str(self.root), older, newer),
             lambda: self._git("merge-base", "--is-ancestor", older, newer, check=False).returncode == 0)
 
+    def historical_state(self, revision):
+        """The state published at an earlier revision of this workspace."""
+        try:
+            return _document(self._blob(revision, self.state_path), self.state_path, revision)["data"]
+        except FileNotFoundError:
+            return {}
+
+    def changed_paths(self, older, newer):
+        """Workspace files that differ between two revisions, without Core's own state files."""
+        names = self._git("diff", "--name-only", "--no-renames", "-z", older, newer).stdout.split(b"\0")
+        return {name.decode() for name in names if name and not name.startswith(b".gizmo-core/")}
+
     def _load(self):
         session = read_session.CURRENT.get()
         if session is not None:

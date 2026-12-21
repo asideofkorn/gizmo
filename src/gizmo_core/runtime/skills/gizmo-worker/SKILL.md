@@ -52,9 +52,14 @@ the exact same request after a lost acknowledgment.
 For `claim-repair`, test the rejection itself against the sources. Return a
 supported replacement, `no_change` if the rejection was mistaken, or `blocked`
 when the source cannot establish a safe answer. Preserve authorship, attribution,
-unknowns and dates; never repair a value the user approved (`approval: explicit`).
+unknowns and dates; never repair a value the user approved (`approval: explicit` or
+`standing`).
 Cite only authorized source intervals. If the needed line is outside the assignment, report the gap.
 A better-fitting schema is not a reason to change a fact.
+
+When a claim's `approval` is `standing`, a routine the user approved set it: treat it as you
+treat `explicit` and leave it alone. Workers cannot use or create standing rules, propose
+changes for the user, or record anyone's approval.
 
 For `repair-review`, use a separate reviewer session and the separately configured
 repair-review capability. Check original evidence independently, not merely the

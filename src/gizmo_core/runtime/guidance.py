@@ -116,7 +116,8 @@ def task_guidance(task, domain, domains, capabilities, operations):
                 steps.append("Choose the inventory operation that fits; when you are unsure which item it is or "
                              "whether it is new, use capture (a pending observation) and reconcile it later.")
                 steps.append("Preview the registered operation and verify the revision. Execution requires "
-                             "explicit confirmation and an authorized connection.")
+                             "explicit confirmation, saved with capture_input and cited in approval_sources, "
+                             "and an authorized connection.")
     if status in ("matched", "unknown") and not query and not negated and (save or words & WRITE_WORDS) \
             and "capture_input" in capabilities:
         steps.append(FALLBACK)

@@ -24,6 +24,7 @@ from input_capture import CaptureKind
 import inventory_domain
 from guidance import planning_query, task_guidance
 import recipe_domain
+import record_approval
 import search_terms
 import task_domain
 from store import Store, Conflict
@@ -203,7 +204,7 @@ def _same_as(state, source_id, fingerprint, source_ref):
 
 class Core:
     def __init__(self, root: Path, *, writable: bool = False, can_execute: bool = False,
-                 file_roots: list[Path] | None = None, can_review: bool | None = None):
+                 file_roots: list[Path] | None = None, can_review: bool | None = None, unattended: bool = False):
         """file_roots: folders whose files capture_file may read by path. Only a local connection sets
         them; without them a file must be sent as content."""
         if can_execute and not writable:
@@ -212,6 +213,8 @@ class Core:
         self.store = open_store(root, role="operator" if writable else "reader")
         self.writable = writable
         self.can_execute = can_execute
+        # Scheduled and unattended runs cannot record the user's approval on any record (DR-027).
+        self.unattended = bool(unattended)
         # Evolution review (domain approval, user corrections, repairs) is operator authority; an
         # apply profile executes confirmed proposals without it.
         self.can_review = can_execute if can_review is None else can_review
@@ -227,7 +230,8 @@ class Core:
     def _evolution(self):
         # Separate publication ref: legacy writes do not alter versioned contracts or claims.
         from evolution import Evolution
-        return Evolution(self.store.root, writable=self.writable, can_execute=self.can_review)
+        return Evolution(self.store.root, writable=self.writable, can_execute=self.can_review,
+                         unattended=self.unattended)
 
     def _has_evolution(self):
         from evolution import EvolutionStore
@@ -245,8 +249,8 @@ class Core:
     def discover(self, task: str | None = None, domain: str | None = None) -> dict[str, Any]:
         """List workspace capabilities and return optional task- and domain-specific guidance."""
         revision, state = self.store.read()
-        evolution = (self._evolution().discover_evolution(domain=domain, include_details=False) if self._has_evolution() else
-                     {"revision": self.store._initial_revision(), "domains": [], "provisional_domains": []})
+        evolution, approvals = (self._evolution().overview(domain) if self._has_evolution() else
+                                ({"revision": self.store._initial_revision(), "domains": [], "provisional_domains": []}, None))
         event_domains = {_domain(row["domain"]) for row in state.get("events", {}).values()}
         registered = set(evolution.get("domains", []))
         provisional = sorted((event_domains - KNOWN_DOMAINS - registered)
@@ -297,6 +301,8 @@ class Core:
                     "Use query_domain for contract-governed claims; legacy notes remain separate evidence.",
                     "Evolution writes use discover_evolution's revision, not Core's revision."],
                 "suggested_tools": ["discover_evolution", "query_domain"]}
+        if approvals:
+            self._show_approvals(result, approvals, wanted, everything=not domain)
         if operations:
             result["operation_detail"] = 'discover(domain="<domain>")'
         requested = _domain(domain) if domain else None
@@ -318,6 +324,25 @@ class Core:
                 if isinstance(steps, list):
                     steps.insert(0, result["unsupported_domain"]["message"])
         return result
+
+    @staticmethod
+    def _show_approvals(result, found, wanted, everything):
+        """Standing rules in force: whole for the domains this request concerns, named for the others."""
+        if found["rules"]:
+            import standing_rules
+            others = [{k: rule[k] for k in ("rule_id", "domain", "trigger")}
+                      for rule in found["rules"] if rule["domain"] not in wanted]
+            result["standing_rules"] = {
+                "in_force": [rule for rule in found["rules"] if rule["domain"] in wanted],
+                **({"other_domains": others, "detail": 'discover(domain="<domain>")'} if others and everything else {}),
+                "use": standing_rules.USE}
+        if found["waiting"]:
+            result["waiting_for_user"] = {
+                "claim_changes": found["waiting"],
+                "note": "Changes saved as proposed are not in force. query_domain lists them under proposed; if the "
+                        "user is here and it fits the conversation, ask, then record the answer with "
+                        "answer_claim_proposal, or a yes to an update with update_claim(approval='explicit') "
+                        "where that tool isn't offered."}
 
     @staticmethod
     def _inventory_active(state):
@@ -413,12 +438,21 @@ class Core:
                 if domain == "tasks":
                     raise
                 errors["tasks"] = str(exc)
+        operation = state.get("proposals", {}).get(query.strip())
+        if operation is not None and domain in ("all", operation["domain"]):
+            # Its arguments and preview may quote a source withdrawn since, so only the approval is shown.
+            shown = {**{k: operation[k] for k in ("proposal_id", "domain", "action", "executed_by") if k in operation},
+                     "source_id": query.strip(), "kind": "operation",
+                     **record_approval.shown(operation, record_approval.operation_level(operation), state)}
+            return {"revision": revision, "status": "candidates", "matches": [shown], "domain_errors": errors,
+                    "capabilities": self._capabilities()}
         record = state.get("events", {}).get(query.strip())
         if record is not None and domain in ("all", _domain(record["domain"])):
             # An exact record ID opens that record (and only it), including an earlier corrected version.
             if _domain(record["domain"]) != record["domain"]:
                 record = {**record, "reference_status": "legacy_unvalidated"}
-            return {"revision": revision, "status": "candidates", "matches": [record], "domain_errors": errors,
+            return {"revision": revision, "status": "candidates",
+                    "matches": [record_approval.read_event(record, state)], "domain_errors": errors,
                     "capabilities": self._capabilities()}
         tomb = state.get("withdrawn_records", {}).get(query.strip())
         if tomb:
@@ -440,7 +474,7 @@ class Core:
                 row = {**row, "matched_terms": sorted(words & topic), "missing_terms": sorted(topic - words)}
                 if row_domain != row["domain"]:
                     row["reference_status"] = "legacy_unvalidated"
-                scored.append((score, row))
+                scored.append((score, record_approval.read_event(row, state)))
         matches.extend(row for _, row in sorted(scored, key=lambda pair: -pair[0]))
         matches.extend(evolved_matches)
         status = "no_match"
@@ -1331,7 +1365,8 @@ class Core:
                     **record, "result": public, "withdrawn_by": op}
         return {"status": "withdrawn", "kind": kind, "withdrawn": ids, "dependents": {"records": cited}}
 
-    def _record(self, kind, op, domain, subject, text, sources, expected, **details):
+    def _record(self, kind, op, domain, subject, text, sources, expected, approval=None, **details):
+        """approval: (what the request records, a function giving the fields to store at publication)."""
         if not self.writable:
             raise PermissionError("This workspace connection is read-only.")
         for field, value in (("domain", domain), ("subject", subject), ("text", text)):
@@ -1344,8 +1379,9 @@ class Core:
         for source in sources:
             _required(source, "source reference")
         details = {k: v for k, v in details.items() if v is not None or k not in ("entities", "relations")}
+        requested, approve = approval or ({}, lambda state: {})
         row = {"source_id": op, "kind": kind, "domain": domain, "subject": subject,
-               "text": text, "sources": sources, **details}
+               "text": text, "sources": sources, **details, **requested}
         if domain not in KNOWN_DOMAINS:
             row["domain_status"] = "provisional"
 
@@ -1357,7 +1393,7 @@ class Core:
                 if len(references) != 1:
                     raise ValueError("Use the bare recipe ID as subject and include exactly one recipe_id@revision_id in sources.")
                 recipe_domain.validate_ref(state, rev, subject, references[0])
-            event = {**row, "base_revision": rev, **provenance.stamp()}
+            event = {**row, **approve(state), "base_revision": rev, **provenance.stamp()}
             state.setdefault("events", {})[op] = event
             return event
 
@@ -1448,10 +1484,16 @@ class Core:
         return {"revision": revision, **entity_domain.questions(state, status, limit, entity_id)}
 
     def confirm_identity(self, operation_id: str, answers: list[dict[str, str]], expected_revision: str,
-                         basis: str | None = None) -> dict[str, Any]:
+                         basis: str | None = None, approved_by: str | None = None,
+                         approval_sources: list[str] | None = None) -> dict[str, Any]:
         """Record the user's answer about whether entity handles are the same. Each answer is
         {"entity_id", "other_id", "answer": "same" | "different"}. same merges other_id's handle into
-        entity_id's (both IDs keep working); different closes the question. Only record what the user said."""
+        entity_id's (both IDs keep working); different closes the question. Only record what the user said:
+        save your question and their answer with capture_input first, cite its source ID in approval_sources
+        and name them in approved_by (their entity handle)."""
+        if not self.writable:
+            raise PermissionError("This workspace connection is read-only.")
+        record_approval.refuse_unattended(self.unattended, "Answering an identity question")
         if not isinstance(answers, list) or not answers:
             raise ValueError('Give at least one answer, for example [{"entity_id": "<ID>", "other_id": "<ID>", '
                              '"answer": "same"}].')
@@ -1459,11 +1501,14 @@ class Core:
             if not isinstance(answer, dict) or not all(isinstance(answer.get(f), str) and answer[f].strip()
                                                        for f in ("entity_id", "other_id", "answer")):
                 raise ValueError("Each answer needs entity_id, other_id and answer.")
-        payload = {"tool": "confirm_identity", "answers": answers, "basis": basis}
+        record_approval.checked(approved_by, approval_sources)
+        payload = {"tool": "confirm_identity", "answers": answers, "basis": basis, "approved_by": approved_by,
+                   "approval_sources": approval_sources}
 
         def apply(state, rev):
+            approval = record_approval.verified(state, approved_by, approval_sources)
             return {"answers": [entity_domain.settle(state, f"{operation_id}#{n}", a["entity_id"], a["other_id"],
-                                                     a["answer"], "user", basis, rev)
+                                                     a["answer"], "user", basis, rev, approval)
                                 for n, a in enumerate(answers, start=1)]}
         return self._write(operation_id, payload, expected_revision, apply)
 
@@ -1532,10 +1577,19 @@ class Core:
                         rationale: str | None = None,
                         alternatives: Alternatives = None,
                         proposed_by: str | None = None,
-                        decided_by: str | None = None) -> dict[str, Any]:
+                        decided_by: str | None = None,
+                        approval: Literal["none", "explicit"] = "none", approved_by: str | None = None,
+                        approval_sources: list[str] | None = None) -> dict[str, Any]:
         """Record who proposed a decision and who made it. A suggestion nobody accepted in the
-        source is status=proposed with proposed_by only. stated and confirmed need decided_by."""
+        source is status=proposed with proposed_by only. stated and confirmed need decided_by.
+        When the user made the decision, pass approval='explicit' with approved_by (their entity handle) and
+        approval_sources (source IDs of the saved input with their words): it then changes only with their
+        word. Without it the decision is recorded as read from its source (approval none), or as proposed."""
+        details, stored = self._decision_approval(status, decided_by, approval, approved_by, approval_sources)
+        decided_by = details.pop("decided_by", decided_by)
         _decision_rules(status, proposed_by, decided_by)
+        if approval == "explicit" and isinstance(sources, list):
+            sources = [*sources, *(source for source in approval_sources if source not in sources)]
         if rationale is not None:
             _required(rationale, "rationale")
         if alternatives is not None:
@@ -1545,7 +1599,33 @@ class Core:
                 _required(alternative, "alternative")
         return self._record("decision", operation_id, domain, subject, text, sources,
                             expected_revision, status=status, rationale=rationale,
-                            alternatives=alternatives or [], proposed_by=proposed_by, decided_by=decided_by)
+                            alternatives=alternatives or [], proposed_by=proposed_by, decided_by=decided_by,
+                            approval=(details, stored))
+
+    def _decision_approval(self, status, decided_by, approval, approved_by, approval_sources):
+        """(what the request records, a function giving the fields to store once checked against the workspace)."""
+        if approval not in ("none", "explicit"):
+            raise ValueError("A decision's approval is none or explicit. status=proposed records one that still waits "
+                             "for an answer, and a standing rule covers claim changes only.")
+        if status == "confirmed" or approval == "explicit":
+            record_approval.refuse_unattended(self.unattended, "Recording a decision the user confirmed or approved")
+        if approval == "none":
+            if approved_by is not None or approval_sources is not None:
+                raise ValueError("approved_by and approval_sources go with approval='explicit'.")
+            level = "proposed" if status == "proposed" else "none"
+            return {}, lambda state: {"approval": level}
+        if status == "proposed":
+            raise ValueError("A proposed decision has no approval yet. Record the user's yes with status=confirmed.")
+        record_approval.checked(approved_by, approval_sources)
+        fields = {"approval": "explicit", "approved_by": approved_by, "approval_sources": list(approval_sources)}
+
+        def verify(state):
+            if (decided_by or "").startswith("ent-") and (entity_domain.canonical(state, decided_by)
+                                                          != entity_domain.canonical(state, approved_by)):
+                raise ValueError("decided_by and approved_by name different people. Someone else's decision is a "
+                                 "source, not the user's approval: record it without approval='explicit'.")
+            return record_approval.verified(state, approved_by, approval_sources)
+        return {**fields, "decided_by": decided_by or approved_by}, verify
 
     def record_feedback(self, operation_id: str, domain: str, subject: str, text: str,
                         sources: list[str], expected_revision: str) -> dict[str, Any]:
@@ -1557,16 +1637,23 @@ class Core:
                        status: Literal["proposed", "stated", "confirmed"] | None = None,
                        rationale: str | None = None, alternatives: list[str] | None = None,
                        proposed_by: str | None = None, decided_by: str | None = None,
-                       verification: Literal["reported", "verified"] | None = None) -> dict[str, Any]:
+                       verification: Literal["reported", "verified"] | None = None,
+                       approval: Literal["none", "explicit"] = "none", approved_by: str | None = None,
+                       approval_sources: list[str] | None = None) -> dict[str, Any]:
         """Correct the latest version of a saved record. The correction supersedes it; readers see
-        the latest version, and the earlier one stays readable by its exact ID."""
+        the latest version, and the earlier one stays readable by its exact ID.
+        A decision recorded with the user's explicit approval changes only with their word: save it with
+        capture_input and pass approval='explicit', approved_by and approval_sources, as for record_decision.
+        The same call records their answer to a proposed decision, with status=confirmed."""
         _required(record_id, "record ID")
         _required(reason, "reason")
         supplied = dict(subject=subject, text=text, sources=sources, status=status, rationale=rationale,
                         alternatives=alternatives, proposed_by=proposed_by, decided_by=decided_by,
                         verification=verification)
         changes = {k: v for k, v in supplied.items() if v is not None}
-        if not changes:
+        if approval == "none" and (approved_by is not None or approval_sources is not None):
+            raise ValueError("approved_by and approval_sources go with approval='explicit'.")
+        if not changes and approval == "none":
             raise ValueError("Supply at least one field to correct, as its own argument with the new value: "
                              f"{', '.join(supplied)}. Other arguments are ignored.")
 
@@ -1582,6 +1669,10 @@ class Core:
             new = {k: v for k, v in old.items() if k not in ("base_revision", "superseded_by", "supersedes",
                                                                "correction_reason")}
             new.update(changes)
+            if new["kind"] == "decision":
+                new = self._corrected_decision(state, old, new, changes, approval, approved_by, approval_sources)
+            elif approval != "none":
+                raise ValueError("Only decisions take approval here.")
             for field in ("subject", "text"):
                 _required(new[field], field)
             if not isinstance(new["sources"], list) or not new["sources"]:
@@ -1606,8 +1697,30 @@ class Core:
             events[record_id] = {**old, "superseded_by": operation_id}
             return new
 
+        requested = ({"approval": approval, "approved_by": approved_by, "approval_sources": approval_sources}
+                     if approval != "none" else {})
         return self._write(operation_id, {"tool": "correct_record", "record_id": record_id, "reason": reason,
-                                          **changes}, expected_revision, apply)
+                                          **changes, **requested}, expected_revision, apply)
+
+    def _corrected_decision(self, state, old, new, changes, approval, approved_by, approval_sources):
+        if approval != "explicit":
+            if old.get("approval") == "explicit":
+                raise PermissionError("The user approved this decision, so it changes only with their word, passed with "
+                                      "approval='explicit'. " + record_approval.CITE)
+            if record_approval.decision_level(old) == "explicit":
+                # Saved before levels: nobody recorded whose words it rests on, so an attended agent may still fix it.
+                record_approval.refuse_unattended(self.unattended, "Changing a decision the user made")
+            if old["status"] == "proposed" and new["status"] != "proposed":
+                record_approval.refuse_unattended(self.unattended, "Answering a proposed decision")
+        details, stored = self._decision_approval(new["status"], new.get("decided_by"), approval, approved_by,
+                                                  approval_sources)
+        # A new version never inherits an approval: it covers what was asked, not what an agent wrote since.
+        kept = {k: v for k, v in new.items() if k not in ("approval", "approved_by", "approval_sources")}
+        kept.update(details)
+        kept.update(stored(state))
+        if approval == "explicit" and isinstance(kept["sources"], list):
+            kept["sources"] = [*kept["sources"], *(s for s in approval_sources if s not in kept["sources"])]
+        return kept
 
     def _not_a_record(self, state, rev, record_id):
         """Say what an ID given to correct_record is when it is not a saved record, and which tool corrects it."""
@@ -1657,27 +1770,45 @@ class Core:
         def apply(state, rev):
             preview = module.preview(state, rev, action, arguments)
             proposal = {"proposal_id": operation_id, "domain": domains[action], "action": action,
-                        "arguments": arguments, "preview": preview, "base_revision": rev}
+                        "arguments": arguments, "preview": preview, "base_revision": rev, "approval": "proposed"}
             state.setdefault("proposals", {})[operation_id] = proposal
             return proposal
         return self._write(operation_id, {"tool": "propose_operation", "action": action,
                                          "arguments": arguments}, expected_revision, apply)
 
     def execute_operation(self, operation_id: str, proposal_id: str, expected_revision: str,
-                          confirmed: bool) -> dict[str, Any]:
-        """Execute a previously reviewed proposal on an execution-enabled connection."""
+                          confirmed: bool, approved_by: str | None = None,
+                          approval_sources: list[str] | None = None) -> dict[str, Any]:
+        """Execute a previously reviewed proposal on an execution-enabled connection, once the user said yes to
+        its preview. Save your question and their yes with capture_input, cite its source ID in
+        approval_sources and name them in approved_by (their entity handle). Saving inputs does not make the
+        preview stale; any other change does, and then needs a fresh preview."""
         if not self.can_execute or confirmed is not True:
             raise PermissionError("Execution requires a trusted writable profile and confirmation.")
+        record_approval.refuse_unattended(self.unattended, "Executing an operation")
+        record_approval.checked(approved_by, approval_sources)
 
         def apply(state, rev):
             proposal = state.get("proposals", {}).get(proposal_id)
             receipt = self.store.receipt(proposal_id)
-            if not proposal or not receipt or receipt["revision"] != rev:
+            if (not proposal or not receipt or proposal.get("executed_by")
+                    or not self._only_inputs_since(state, receipt["revision"], rev)):
                 raise ValueError("Missing or stale proposal. Request a fresh preview.")
+            approval = record_approval.verified(state, approved_by, approval_sources)
             module = recipe_domain if proposal.get("domain") == "recipes" else inventory_domain
             outcome = module.apply_operation(state, rev, proposal["action"], proposal["arguments"])
-            proposal["executed_by"] = operation_id
-            return {"proposal_id": proposal_id, "outcome": outcome}
+            proposal.update(executed_by=operation_id, **approval)
+            return {"proposal_id": proposal_id, "outcome": outcome, **approval}
 
-        return self._write(operation_id, {"tool": "execute_operation", "proposal_id": proposal_id},
+        return self._write(operation_id, {"tool": "execute_operation", "proposal_id": proposal_id,
+                                          "approved_by": approved_by, "approval_sources": approval_sources},
                            expected_revision, apply)
+
+    def _only_inputs_since(self, state, previewed, revision):
+        """Whether the workspace is as the preview showed it, apart from saved inputs such as the user's yes."""
+        if previewed == revision:
+            return True
+        def rest(value):
+            return {k: v for k, v in value.items() if k != "inputs"}
+        return (rest(self.store.historical_state(previewed)) == rest(state)
+                and all(path.startswith("inputs/") for path in self.store.changed_paths(previewed, revision)))

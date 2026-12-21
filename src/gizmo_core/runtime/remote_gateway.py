@@ -138,7 +138,12 @@ REMOTE_DESCRIPTIONS = {
                              "saved; this connection can't read local paths."),),
     "update_claim": (("(capture_claim with effective_from)",
                       "(capture_claim with effective_from, which this connection can't save; ask the user to "
-                      "save it through a local Gizmo connection)"),),
+                      "save it through a local Gizmo connection)"),
+                     ("When they answer, record it with answer_claim_proposal.",
+                      "This connection can't record a no; that needs a local Gizmo connection."),),
+    "query_domain": (("Record their answer with answer_claim_proposal.",
+                      "Record a yes to an update with update_claim(approval='explicit') and the same values; a new "
+                      "claim, or a no, needs a local Gizmo connection."),),
 }
 
 
