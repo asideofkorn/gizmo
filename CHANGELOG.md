@@ -14,6 +14,8 @@ storage compatibility and rollback so the notes remain useful across jumps.
 
 ## Unreleased
 
+- **Explicit approval says how to cite the user's words.** Nothing told an app what an `approval_sources` locator looks like, so a claim change could cite the saved exchange with a description instead of a line range and fail with a bare locator error. A malformed approval locator is now refused before anything is read, with a message that gives the `line N` / `lines N-M` form and where `source_id` and `revision` come from; the capture skill says the same.
+
 - **Read a claim's earlier versions, relabel older corrections, and retire or split claims.** Nobody could check what a correction had replaced, corrections saved before approval levels stayed the user's for the whole claim with no sources, and a claim whose facts had moved to other predicates, or a leftover duplicate, stayed current for good. These are the tools for step 5 of [DR-027](docs/decisions/DR-027-say-so-levels.md); see [docs/EVOLUTION.md](docs/EVOLUTION.md#a-claims-earlier-versions-relabelling-and-retiring).
   - **`get_claim_history`** lists a claim's versions and what each field of its current value rests on. It is a read, on every profile that reads claims. A version whose source was withdrawn or purged is listed without its content.
   - **`relabel_claims`** gives an older correction back its sources, authors and approval by field, worked out from the claim's own versions. Fields the correction changed stay `explicit` and cite the user's words. The value never changes.

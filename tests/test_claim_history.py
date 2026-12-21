@@ -119,6 +119,13 @@ class RelabelTests(Fixture, unittest.TestCase):
         self.assertEqual([rows[c]['versions'][-1]['approval_sources'] for c in (claim, other)],
                          [original['approval_sources'], approval['approval_sources']])
 
+    def test_an_approval_locator_that_is_not_a_line_range_says_how_to_cite_the_words(self):
+        claim = self.corrected(); approval = self.owner()
+        for locator in ('entire input', 'lines 3-1'):
+            cited = {**approval, 'approval_sources': [{**approval['approval_sources'][0], 'locator': locator}]}
+            self.rejected(ValueError, r"approval_sources locator.*'line N' or 'lines N-M'.*capture_input returned",
+                          lambda: self.relabel(claim, approval=cited))
+
     def test_a_later_update_and_a_second_correction_are_worked_through(self):
         claim = self.corrected(); self.legacy(claim)  # changes the stage back to requested
         self.approve(claim, {'checked_on': '2026-12-06'})

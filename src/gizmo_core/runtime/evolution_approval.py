@@ -20,7 +20,9 @@ LEVELS = (NONE, PROPOSED, STANDING, EXPLICIT)
 MAX_SOURCES = 16
 RANK = {NONE: 0, PROPOSED: 0, STANDING: 1, EXPLICIT: 2}
 CITE = ("Save the user's words, your question and their answer, with capture_input, then pass approval='explicit', "
-        "approved_by=<their entity handle from resolve_entity> and approval_sources=[{source_id, revision, locator}].")
+        "approved_by=<their entity handle from resolve_entity> and approval_sources=[{source_id, revision, locator}]: "
+        "the source_id and revision capture_input returned, and the lines of its text that hold the exchange as "
+        "locator 'line N' or 'lines N-M' (lines 1-2 for a two-line input).")
 
 
 def level(claim):
@@ -83,6 +85,14 @@ def checked(approval, approved_by, approval_sources, standing_rule=None):
         raise ValueError("Explicit approval names the person as an entity handle (ent-...), never 'the user'. " + CITE)
     if not isinstance(approval_sources, list) or not 1 <= len(approval_sources) <= MAX_SOURCES:
         raise ValueError("Explicit approval cites the saved input that holds the user's words. " + CITE)
+    from evolution import locator_span
+    for source in approval_sources:
+        if isinstance(source, dict):
+            try:
+                locator_span(source.get('locator'))
+            except ValueError:
+                raise ValueError("An approval_sources locator is 'line N' or 'lines N-M', at most 200 lines, never a "
+                                 "description of the input. " + CITE) from None
 
 
 def verified(engine, approval, approved_by, approval_sources):
