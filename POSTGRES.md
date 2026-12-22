@@ -70,6 +70,60 @@ original date is unknown. Changes preserve historical bytes; explicit
 not a current-validity assertion. Current withdrawal and source permissions still
 apply. Revisions are opaque and separate for Core, Evolution and Work.
 
+## Concurrent writes
+
+Each scope (Core, Evolution, Work) still has one revision, and every publication
+advances it in commit order under the workspace row lock, so reads, backups and
+the event sequence see one gapless history. A stale revision is handled like this:
+
+- By default a write still refuses an `expected_revision` that is not the
+  current one. A few operations are checked per record instead, listed in
+  `PER_RECORD_OPERATIONS` (`postgres_store.py`): task edits and
+  status changes (`update_task`, `set_task_status`) on a stored task. Each entry
+  names the records its outcome reads (for these, the task and its withdrawal
+  tombstone), and the check covers them along with what the write changes. A
+  task write that reads more (one quoting priority or due-date evidence, which
+  reads the source text, or one on a legacy task derived from a pending
+  observation) and any write carrying an approval are checked against the whole
+  scope. Their outcome depends only on those records and on checks their apply
+  runs against current state. Every other write, such as an identity merge, a
+  correction, a withdrawal, an approval, a rule, a claim capture (a later-dated
+  capture closes an earlier claim only in the view, without changing its
+  record), a contract review or `execute_operation`, keeps the whole-scope check, because it can rest
+  on a record it reads without changing: a merge changes only the merged-away
+  handle, so a stale view of the surviving handle must still be refused.
+- An operation checked per record conflicts only when a record it reads, or a
+  record or source file it changes, was published after the `expected_revision`
+  it names. A stale revision is accepted when none of those moved since. A write
+  that changes a record someone else changed since its revision is refused with
+  "Workspace revision changed", and so is a write that recreates a record deleted since. An unknown revision,
+  or one older than a purge, is refused too. Each top-level field outside the
+  collections counts as one record, so two writes that change the same field
+  conflict. Captures that only add a record ignore the revision, as before.
+- When another publication in the scope commits between a write's load and its
+  commit, the server validates and applies the write again on the new state, so
+  its domain checks always read what is current, and commits only if nothing
+  committed in between. A write checked against the whole scope whose revision
+  is no longer current after the race is refused at that point, as before; the
+  retry helps writes that name no revision (captures, worker and Work writes) and
+  the operations checked per record. It tries up to 24 times, sleeping a random time between
+  attempts that grows from at most 5 ms to at most 250 ms: about 4.6 s of sleep
+  at worst, 2.3 s on average, plus one state load and one run of the write per
+  attempt. Any lock the caller holds stays held meanwhile. After the last attempt
+  it returns the conflict. A race found while loading state is retried for every
+  write. Evolution writes pin Core evidence for their checks, so once one has run
+  it is not run again: a race with another Evolution write at commit still
+  returns a conflict.
+- Race errors raised outside a write, such as "Workspace changed while loading;
+  retry." from a read, are ordinary conflicts (`Conflict`); retry the call.
+- A retry with the same operation ID returns the original receipt.
+
+Records are a collection and record ID (a task, an input, a claim, a contract
+draft); the checks use the existing version history, so there is no schema
+change. Run `tests/load_write_concurrency.py` against a test database to see the
+conflict rate with the earlier whole-workspace rule and the current one. The
+Git-backed store keeps the whole-workspace check.
+
 ## Backup and recovery
 
 ```sh
@@ -118,7 +172,7 @@ gizmo-core --workspace "$PROFILE" --write serve-socket --socket ~/.gizmo/run/cor
 
 - **Access.** The socket's folder must be owner-only (0700), the socket is created 0600, and the server refuses peers running as another user. It opens no TCP port.
 - **Isolation.** Each connection runs in its own child process forked from the warm parent, so a slow call in one app never blocks another.
-- **Reads and saves together.** Each read call runs all its queries in one read-only repeatable-read transaction, so it sees the database as of its first query. A save from another app at the same moment neither waits for the read nor fails it; the next read sees the save. Saves still refuse an edit based on an outdated revision.
+- **Reads and saves together.** Each read call runs all its queries in one read-only repeatable-read transaction, so it sees the database as of its first query. A save from another app at the same moment neither waits for the read nor fails it; the next read sees the save. Saves still refuse an edit to a record that changed after the revision it names (see Concurrent writes).
 - **Authority.** The profile flags work as they do for `serve`. `--apply` (with `--write`) lets clients apply previews the user confirmed, through `execute_operation`, without `--execute`'s evolution review tools. Worker identities and `--file-root` are refused, and the server reads no local files by path.
 - **Clients.** Apps launch `gizmo_relay.py --socket <path>`, a standard-library script. It is installed outside the release folders, at a path that stays the same across deploys.
 - **Deploys.** When the server restarts, the relay reconnects and replays the app's own `initialize`. A call in flight at that moment gets a retryable error; reuse its `operation_id`.
