@@ -674,7 +674,7 @@ class Evolution:
         if contract is None:
             contract, overlay = (active or {}).get('contract'), active
         import evolution_additions
-        unconfirmed = evolution_additions.unsettled(state, domain)
+        unconfirmed, awaiting = evolution_additions.unsettled(state, domain), []
         matches, provisional, gaps = [], [], []
         rule_status = {}
         for claim in self._claims(state, domain):
@@ -690,6 +690,7 @@ class Evolution:
                 if (not issue and evolution_approval.held(item)
                         and evolution_additions.unreviewed(unconfirmed, overlay, claim, item)):
                     issue = evolution_additions.AWAITING
+                    awaiting.append(item)
             if any(row['canonical'] is None for row in self._entity_status(claim).values()):
                 issue = 'unknown_entity'
             if issue:
@@ -697,14 +698,18 @@ class Evolution:
             else:
                 matches.append(item)
         groups = {}
-        for item in matches:
+        # A claim the owner approved that waits for a field's review doesn't match, but it still outranks an agent's
+        # claim for the same subject: it competes here, so the agent's value can't read as the match meanwhile.
+        for item in matches + awaiting:
             groups.setdefault((item['subject'], item['predicate']), []).append(item)
         conflicted = set()
         for (_, predicate), items in groups.items():
             spec = (contract or {})['predicates'][predicate]
             if spec['cardinality'] != 'one': continue
             if spec['temporal']:
-                for claim_id, (closed_on, closed_by) in evolution_succession.closes(items).items():
+                # Only claims in force close earlier ones; one awaiting review doesn't yet.
+                for claim_id, (closed_on, closed_by) in evolution_succession.closes(
+                        [item for item in items if item not in awaiting]).items():
                     next(item for item in items if item['claim_id'] == claim_id).update(
                         closed_on=closed_on, closed_by=closed_by)
             for index, left in enumerate(items):
@@ -2100,6 +2105,8 @@ class Evolution:
             entry['versions'][str(version)]={'version':version,'contract':copy.deepcopy(candidate['contract']),
                 'candidate_id':candidate_id,'reason':reason,'reviewed_at':now(),'authority':'operator_review','validation':validation}
             entry['active_version']=version;entry['history'].append({'action':'promote','version':version,'candidate_id':candidate_id})
+            import evolution_additions
+            evolution_additions.carry_rollbacks(state, domain, candidate['contract'].get('migrations'))
             candidate.update(status='promoted',promoted_version=version,review_reason=reason)
             result = {'candidate_id':candidate_id,'domain':domain,'version':version,'status':'promoted','validation':validation}
             if batch:
@@ -2114,6 +2121,9 @@ class Evolution:
         def apply(state,_):
             entry=state.get('domains',{}).get(domain)
             if not entry or str(version) not in entry['versions']:raise ValueError('Unknown reviewed contract version.')
+            import evolution_additions
+            refusal = evolution_additions.rollback_refusal(state, domain, entry['versions'][str(version)])
+            if refusal: raise ValueError(refusal)
             old=entry['active_version'];entry['active_version']=version
             entry['history'].append({'action':'rollback','from_version':old,'version':version,'reason':reason,'recorded_at':now()})
             matches,provisional,gaps=self._view(state,domain)

@@ -140,6 +140,46 @@ def declared_by(state, domain, reviewed, contract):
     return found
 
 
+# Every operation that changes a domain's contract version in force, and its rule for additions. Additions and
+# rollbacks are keyed by (predicate, field) beside the versioned contract, so each of these must keep them true:
+#   bootstrap_domain           only for a domain with no contract and no claims, so no addition or rollback exists yet.
+#   review_domain_change       (promotion) refused by declared_by; carry_rollbacks follows the draft's migrations, so a
+#                              renamed predicate keeps its retired names.
+#   rollback_domain            refused by rollback_refusal while any provisional addition exists, or when the target
+#                              version declares a retired name.
+#   review_contract_additions  confirm: only a provisional field in force, on a contract not withheld; the new version
+#                              keeps the candidate link. Roll back: writes the tombstone.
+# The PostgreSQL purge only scrubs versions to a withheld stub, which withheld() treats as withheld.
+VERSION_CHANGES = ('bootstrap_domain', 'review_domain_change', 'rollback_domain', 'review_contract_additions')
+
+
+def carry_rollbacks(state, domain, migrations):
+    """After a promotion: a retired name on a predicate the draft migrates is retired under the new name too."""
+    for (predicate, field), row in list(retired(state, domain).items()):
+        target = (migrations or {}).get(predicate, {}).get('predicate')
+        if target and (target, field) not in retired(state, domain):
+            state['retired_contract_fields'][_tombstone_key(domain, target, field)] = {
+                **row, 'predicate': target, 'carried_from': predicate}
+
+
+def rollback_refusal(state, domain, target):
+    """Why rollback_domain can't make target the version in force, or None."""
+    pending = rows(state, domain, PROVISIONAL)
+    if pending:
+        return (f'The {domain} domain has provisional fields waiting for the owner ('
+                + ', '.join(sorted(f'{r["field"]} on {r["predicate"]}' for r in pending)) + '). Moving the reviewed '
+                'contract underneath them could make one reviewed without the owner\'s review, or strand a claim the '
+                'owner approved. Have the owner confirm or roll them back with review_contract_additions first.')
+    predicates, migrations = target['contract']['predicates'], target['contract'].get('migrations', {})
+    back = sorted(f'{field} on {predicate}' for predicate, field in retired(state, domain)
+                  if any(field in (predicates.get(where) or {}).get('fields', {})
+                         for where in (predicate, migrations.get(predicate, {}).get('predicate')) if where))
+    if back:
+        return (f'Version {target["version"]} declares names the owner rolled back ({", ".join(back)}), and a '
+                'rollback retires a name for good. Promote a version without them instead.')
+    return None
+
+
 DECLARED_NOTE = ('The draft declares a provisional or rolled-back field, or migrates claims out of a predicate with a '
                  "provisional field; they are listed under provisional_additions_declared. Only the owner's "
                  'review_contract_additions makes a field part of a reviewed contract, and a rolled-back name stays '

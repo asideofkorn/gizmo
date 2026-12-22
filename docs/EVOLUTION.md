@@ -134,8 +134,22 @@ route: capture claims in the new shape, `nominate_domain` drafts a candidate, an
     migrates a predicate with a provisional field, fails evaluation (`provisional_additions_declared`), and
     `review_domain_change` refuses it. After a promotion the provisional fields stay provisional and in force.
 
+  - **Wherever the version in force changes.** Additions and rollbacks are keyed by predicate and field beside the
+    versioned contract, so each operation that changes the version in force has a rule (listed together in
+    `evolution_additions.VERSION_CHANGES`):
+    - `bootstrap_domain` only runs for a domain with no contract and no claims, so nothing exists yet.
+    - Promotion (`review_domain_change`) is refused as above. A retired name on a predicate the draft migrates is
+      retired under the new name too.
+    - `rollback_domain` is refused while any provisional field waits for the owner, and to a version that declares
+      a name the owner rolled back. Settle the fields first.
+    - `review_contract_additions` confirms only a provisional field in force on a contract not withheld.
+    - The PostgreSQL purge only scrubs a version to a withheld stub.
+
+  A claim awaiting review doesn't match, but it still outranks an agent's claim for the same subject and predicate,
+  so the agent's value can't read as the match meanwhile.
+
   What this narrows: an owner-approved claim that holds a provisional field waits for the field's review before
-  it matches; standing rules never write a field outside the reviewed contract (before, a standing capture could
+  it matches; `rollback_domain` waits until the owner has settled every provisional field; standing rules never write a field outside the reviewed contract (before, a standing capture could
   save an undeclared field and list the claim as provisional); a rolled-back name never comes back, by add or by
   draft; and a predicate with a provisional field can't be renamed by a draft until the owner settles it.
 - **Which contract each reader sees.** With the provisional fields: `capture_claim`, `update_claim`,
