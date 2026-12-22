@@ -128,6 +128,14 @@ class InvariantTests(test_standing_approval.Fixture, unittest.TestCase):
         self.assertEqual((code, result['checked']['records'], result['withheld_records'], result['withheld_claims']),
                          (1, 5, 2, 1))
 
+    def test_a_record_citing_a_task_resolves(self):
+        revision = self.core.discover()['revision']
+        task = self.core.capture_task(self.op(), self.cited['source_id'], self.cited['revision'], 'Fictional lamp check',
+                                      revision)['result']['task_id']
+        self.observe('Fictional finding about the lamp check', [task])
+        code, out = self.run_main('check')
+        self.assertEqual((code, json.loads(out)['checked']['records']), (0, 4))
+
     def test_standing_evidence_on_a_withheld_record_is_not_missing(self):
         core, evolution, _ = self.state()
         version = evolution['claims'][self.ruled]['versions'][-1]
@@ -171,6 +179,47 @@ class InvariantTests(test_standing_approval.Fixture, unittest.TestCase):
         core, evolution, _ = self.state()
         evolution['claims'][self.ruled]['versions'][-1]['standing_rule']['rule_id'] = 'sr-not-here'
         self.assertEqual(self.found(core, evolution), [('standing_rule_applied', 'claim', self.ruled, 'unknown_rule')])
+        core, evolution, _ = self.state()
+        del evolution['claims'][self.ruled]['versions'][-1]['standing_rule']
+        self.assertEqual(self.found(core, evolution), [('standing_rule_applied', 'claim', self.ruled, 'no_rule_named')])
+        core, evolution, _ = self.state()
+        version = evolution['claims'][self.ruled]['versions'][-1]
+        notice = version['standing_rule']['evidence']['notice']
+        version['sources'] = [b for b in version['sources'] if b != notice]
+        self.assertIn(('standing_rule_applied', 'claim', self.ruled, 'evidence_not_in_sources'), self.found(core, evolution))
+        core, evolution, _ = self.state()
+        version = evolution['claims'][self.ruled]['versions'][-1]
+        missing = {**version['standing_rule']['evidence']['notice'], 'source_id': 'inp-not-saved-here'}
+        version['sources'] = [missing if b == version['standing_rule']['evidence']['notice'] else b for b in version['sources']]
+        version['standing_rule']['evidence']['notice'] = missing
+        self.assertIn(('standing_rule_applied', 'claim', self.ruled, 'evidence_missing'), self.found(core, evolution))
+        core, evolution, _ = self.state()
+        version = evolution['claims'][self.ruled]['versions'][-1]
+        words = {**version['standing_rule']['evidence']['notice'],
+                 'source_id': evolution['standing_rules'][self.rule_id]['approval_sources'][0]['source_id']}
+        version['sources'] = [words if b == version['standing_rule']['evidence']['notice'] else b for b in version['sources']]
+        version['standing_rule']['evidence']['notice'] = words
+        self.assertIn(('standing_rule_applied', 'claim', self.ruled, 'evidence_is_rule_approval'), self.found(core, evolution))
+
+    def test_only_an_explicit_relabel_may_lower_and_copies_are_not_rule_applications(self):
+        core, evolution, _ = self.state()
+        row = evolution['claims'][self.approved]
+        relabel = {**copy.deepcopy(row['versions'][-1]), 'version': row['versions'][-1]['version'] + 1,
+                   'approval': 'none', 'protected': False, 'capture_method': 'relabel', 'change_id': 'chg-relabel'}
+        row['versions'].append(relabel)
+        evolution.setdefault('claim_changes', {})['chg-relabel'] = {
+            'change_id': 'chg-relabel', 'action': 'relabel', 'claims': [self.approved], 'approval': 'explicit',
+            'recorded_at': '2026-12-21T00:00:00+00:00'}
+        # An undo copies an earlier standing version's approval; it applies no rule of its own.
+        ruled = evolution['claims'][self.ruled]
+        ruled['versions'].append({**copy.deepcopy(ruled['versions'][-1]), 'version': ruled['versions'][-1]['version'] + 1,
+                                  'capture_method': 'undo', 'undo_of': 'chg-earlier', 'standing_rule': None})
+        evolution['claim_changes']['chg-undo'] = {'change_id': 'chg-undo', 'action': 'undo', 'undoes': 'chg-earlier',
+                                                  'approval': 'standing', 'recorded_at': '2026-12-21T00:00:00+00:00'}
+        self.assertEqual(self.found(core, evolution), [])
+        evolution['claim_changes']['chg-relabel']['approval'] = 'standing'
+        self.assertEqual(self.found(core, evolution),
+                         [('approval_not_lowered', 'claim', self.approved, 'explicit_to_none')])
 
     def test_check_exits_non_zero_on_a_violation(self):
         self.withdraw(self.cited)
@@ -192,6 +241,16 @@ class InvariantTests(test_standing_approval.Fixture, unittest.TestCase):
         everything = gizmo_invariants.sample(core, evolution, 100, 7, '2026-01-01')
         self.assertEqual(everything['count'], everything['population'])
         self.assertEqual(gizmo_invariants.sample(core, evolution, 5, 1, '2999-01-01')['population'], 0)
+        # Claim changes at the agent's level are sampled, the owner's are not; nor is a decision the owner approved.
+        for change_id, approval in (('chg-agent', 'none'), ('chg-owner', 'explicit')):
+            evolution.setdefault('claim_changes', {})[change_id] = {
+                'change_id': change_id, 'action': 'retire', 'claims': [self.plain], 'approval': approval,
+                'recorded_at': '2026-12-21T00:00:00+00:00'}
+        core['events'][self.ids['decision']]['approval'] = 'explicit'
+        population = gizmo_invariants.candidates(core, evolution, '2026-01-01')
+        self.assertEqual([(r['id'], r['domain']) for r in population if r['kind'] == 'claim_change'],
+                         [('chg-agent', 'library')])
+        self.assertNotIn(self.ids['decision'], {r['id'] for r in population})
         self.assertNotEqual([gizmo_invariants.sample(core, evolution, 2, seed, '2026-01-01')['sample'] for seed in range(6)],
                             [first['sample'][:2]] * 6)
 
