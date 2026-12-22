@@ -13,9 +13,8 @@ A review runs a pinned, headless Claude Code session (model, effort, turns and t
 fallback) in a throwaway checkout of the PR head with its own virtual environment. The reviewer did not
 write the change and is asked to break it. It may read, edit inside that checkout, run the checkout's
 Python and read git history; it gets no GitHub credentials. Its verdict is recorded on the head commit
-as the status `review/adversarial` and as a PR comment. The review is keyed by the PR's diff (review_key), so
-updating the branch from main does not cost another review; in CHANGELOG.md the key covers only the lines the
-PR adds or removes, so merging main after a changelog conflict does not cost one either.
+as the status `review/adversarial` and as a PR comment. The review is keyed by the PR's diff, so updating
+the branch from main does not cost another review.
 
 The gate merges only when the review passed, the required checks passed, GitHub reports the PR
 mergeable, the head commit is the reviewed one, the PR touches no HELD path, carries no HOLD_LABEL and the
@@ -398,32 +397,6 @@ def risk_reasons(stored):
     return reasons + ([check["problem"]] if check.get("problem") else [])
 
 
-CHANGELOG = "CHANGELOG.md"
-
-
-def review_key(diff):
-    """The SHA-256 that stored reviews are keyed by: the whole diff, except that in CHANGELOG.md only the lines
-    the PR adds or removes count, not its index line, hunk line numbers or context lines.
-
-    Merging main into a branch moves the changelog's other entries around the PR's own, which changes those
-    lines but not the change itself. Every added or removed changelog line, and its order, still counts, and
-    every other file is keyed exactly as it is shown to the reviewer."""
-    kept, changelog, in_hunk = [], False, False
-    for line in diff.splitlines(keepends=True):
-        if line.startswith("diff --git "):
-            changelog, in_hunk = line.rstrip("\n").endswith(f" b/{CHANGELOG}"), False
-        elif changelog:
-            if line.startswith("@@"):
-                in_hunk = True
-                continue
-            if line.startswith("index ") and not in_hunk:
-                continue
-            if in_hunk and not line.startswith(("+", "-")):
-                continue
-        kept.append(line)
-    return hashlib.sha256("".join(kept).encode()).hexdigest()
-
-
 def eligible(pr):
     return (pr.get("author", {}).get("login") == OWNER and not pr.get("isCrossRepository")
             and pr.get("baseRefName") == "main" and any(label.get("name") == LABEL for label in pr.get("labels") or []))
@@ -517,7 +490,7 @@ def run(g):
                 continue
             number, head = pr["number"], pr["headRefOid"]
             diff = g.diff(number)
-            key = review_key(diff)
+            key = hashlib.sha256(diff.encode()).hexdigest()
             stored = state["reviews"].get(key)
             if stored is None:
                 if reviewed_this_pass:

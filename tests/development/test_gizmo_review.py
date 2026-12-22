@@ -1,5 +1,6 @@
 """Eligibility, held paths, risk flags, budget, kill switch and merging, with GitHub and the reviewer faked."""
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -224,7 +225,7 @@ class GateTests(unittest.TestCase):
         self.assertTrue(any("unknown risk flag `changes_billing`" in c[2] for c in self.g.calls if c[0] == "comment"))
 
     def test_a_stored_review_from_before_risk_reports_holds(self):
-        self.g.save({"schema": 1, "noted": {}, "reviews": {gr.review_key("diff for 7"): {
+        self.g.save({"schema": 1, "noted": {}, "reviews": {hashlib.sha256(b"diff for 7").hexdigest(): {
             "verdict": "pass", "review_id": "rv-old", "head": "h1", "at": T0.isoformat()}}})
         self.g.prs = [pr(7)]
         self.assertEqual(self.events(), ["held_for_owner"])
@@ -339,72 +340,6 @@ class GateTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "outside the home folder"):
                     gr.Gate(root=self.g.root).workdir("rv-20261209-180000-7-abcdef")
                 self.assertEqual(list(Path(home).iterdir()), [])
-
-
-CODE = """diff --git a/src/x.py b/src/x.py
-index 1111111..2222222 100644
---- a/src/x.py
-+++ b/src/x.py
-@@ -3,3 +3,3 @@ def f():
-     a = 1
--    return a
-+    return a + 1
-"""
-
-
-def changelog(index, start, context_before, added, context_after=("## 0.8.0\n",)):
-    lines = [f"diff --git a/CHANGELOG.md b/CHANGELOG.md\n", f"index {index} 100644\n", "--- a/CHANGELOG.md\n",
-             "+++ b/CHANGELOG.md\n",
-             f"@@ -{start},{len(context_before) + len(context_after)} "
-             f"+{start},{len(context_before) + len(context_after) + len(added)} @@\n"]
-    return "".join(lines + [f" {c}" for c in context_before] + [f"+{a}" for a in added]
-                   + [f" {c}" for c in context_after])
-
-
-ENTRY = ("- **Widgets sort by name.** The list was unordered.\n",)
-
-
-class ReviewKeyTests(unittest.TestCase):
-    def test_same_change_keeps_its_key_across_a_changelog_merge(self):
-        before = changelog("aaaaaaa..bbbbbbb", 14, ("## Unreleased\n", "\n"), ENTRY) + CODE
-        # main gained another entry, so after merging main the context, line numbers and blob ids differ
-        after = changelog("ccccccc..ddddddd", 14, ("## Unreleased\n", "\n"), ENTRY,
-                          ("- **Gadgets load faster.** Cached.\n", "\n", "## 0.8.0\n")) + CODE
-        self.assertNotEqual(before, after)
-        self.assertEqual(gr.review_key(before), gr.review_key(after))
-        moved = changelog("ccccccc..eeeeeee", 21, ("- **Gadgets load faster.** Cached.\n",), ENTRY) + CODE
-        self.assertEqual(gr.review_key(before), gr.review_key(moved))
-
-    def test_a_changed_or_removed_changelog_line_gets_a_new_key(self):
-        before = changelog("aaaaaaa..bbbbbbb", 14, ("## Unreleased\n",), ENTRY) + CODE
-        edited = changelog("aaaaaaa..bbbbbbb", 14, ("## Unreleased\n",),
-                           ("- **Widgets sort by date.** The list was unordered.\n",)) + CODE
-        removed = before.replace(" ## Unreleased\n", "-## Unreleased\n")
-        extra = changelog("aaaaaaa..bbbbbbb", 14, ("## Unreleased\n",), ENTRY + ("  - Upgrade note: none.\n",)) + CODE
-        keys = {gr.review_key(d) for d in (before, edited, removed, extra)}
-        self.assertEqual(len(keys), 4)
-
-    def test_other_files_are_keyed_exactly_as_shown(self):
-        self.assertEqual(gr.review_key(CODE), gr.hashlib.sha256(CODE.encode()).hexdigest())
-        shifted = CODE.replace("@@ -3,3 +3,3 @@", "@@ -9,3 +9,3 @@")
-        context = CODE.replace("     a = 1", "     a = 2")
-        nested = CODE.replace("src/x.py", "docs/CHANGELOG.md")
-        self.assertEqual(len({gr.review_key(d) for d in (CODE, shifted, context)}), 3)
-        self.assertNotEqual(gr.review_key(nested), gr.review_key(nested.replace("     a = 1", "     a = 2")))
-
-    def test_the_gate_does_not_review_the_same_change_twice_after_a_changelog_merge(self):
-        with TemporaryDirectory() as temp:
-            g = FakeGate(Path(temp))
-            g.prs = [pr(7, merge="BLOCKED")]
-            g.diffs[7] = changelog("aaaaaaa..bbbbbbb", 14, ("## Unreleased\n",), ENTRY) + CODE
-            gr.run(g)
-            g.diffs[7] = changelog("ccccccc..ddddddd", 20, ("- **Gadgets load faster.** Cached.\n",), ENTRY) + CODE
-            g.prs = [pr(7, head="h2")]
-            self.assertEqual([e["event"] for e in gr.run(g)], ["merged"])
-            g.diffs[7] = changelog("ccccccc..ddddddd", 20, ("## Unreleased\n",), ("- **Widgets sort.**\n",)) + CODE
-            g.prs = [pr(7, head="h3", merge="BLOCKED")]
-            gr.run(g)
-            self.assertEqual(g.kinds().count("review"), 2)
 
 
 def git(*args, cwd=None):
