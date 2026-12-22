@@ -392,4 +392,277 @@ class PostgresStoreTests(unittest.TestCase):
         self.assertEqual(self.store.guard_token(),0)
 
 
+
+WRITERS = 12
+
+
+@unittest.skipUnless(os.environ.get('GIZMO_TEST_PG_DSN'), 'Dedicated PostgreSQL test database required')
+class PerRecordConcurrencyTests(unittest.TestCase):
+    def setUp(self):
+        from core import Core
+        from postgres_store import PostgresStore
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name) / 'workspace'
+        self.workspace = 'synthetic-concurrency-' + uuid4().hex
+        PostgresStore.initialize(self.root, os.environ['GIZMO_TEST_PG_DSN'], self.workspace, dsn_env='GIZMO_TEST_PG_DSN')
+        self.core = Core(self.root, writable=True)
+        lines = ''.join(f'Fictional chore {n}: tidy shelf {n}.\n' for n in range(WRITERS))
+        saved = self.core.capture_input(operation_id='op-input', title='Fictional chores', input_type='observation',
+                                        content=lines, author='Fixture author', captured='2026-12-01',
+                                        coverage='full', tags=['fixture'], expected_revision=self.rev())
+        self.source = (saved['result']['source_id'], saved['revision'])
+
+    def rev(self):
+        return self.core.store.read()[0]
+
+    def fresh_core(self):
+        from core import Core
+        return Core(self.root, writable=True)  # One connection set per simulated agent.
+
+    def tasks(self, count):
+        return [self.core.capture_task(f'op-task-{n}', *self.source, f'Tidy shelf {n}', self.rev(),
+                                       locator=f'line {n + 1}')['result']['task_id'] for n in range(count)]
+
+    def run_together(self, calls):
+        barrier = threading.Barrier(len(calls))
+        def run(call):
+            barrier.wait(timeout=30)
+            try:
+                return call()
+            except Conflict as error:
+                return error
+        with ThreadPoolExecutor(len(calls)) as pool:
+            return list(pool.map(run, calls))
+
+    def test_concurrent_writers_to_different_records_all_succeed(self):
+        ids = self.tasks(WRITERS)
+        base = self.rev()
+        cores = [self.fresh_core() for _ in ids]
+        results = self.run_together([
+            (lambda core=core, n=n, task=task: core.update_task(f'op-edit-{n}', task, 'fixture rename', base,
+                                                                title=f'Tidy shelf {n} twice'))
+            for n, (core, task) in enumerate(zip(cores, ids))])
+        self.assertEqual([r for r in results if isinstance(r, Conflict)], [])
+        state = self.core.store.read()[1]
+        self.assertEqual(sorted(state['personal_tasks'][t]['title'] for t in ids),
+                         sorted(f'Tidy shelf {n} twice' for n in range(WRITERS)))
+        # Concurrent captures (new records) do not conflict either.
+        captures = self.run_together([
+            (lambda core=core, n=n: core.capture_task(f'op-more-{n}', *self.source, f'Dust shelf {n}', base,
+                                                       locator=f'line {n + 1} again'))
+            for n, core in enumerate(self.fresh_core() for _ in range(WRITERS))])
+        self.assertEqual([r for r in captures if isinstance(r, Conflict)], [])
+        self.assert_gapless()
+
+    def test_concurrent_writers_to_the_same_record_have_exactly_one_winner(self):
+        task, = self.tasks(1)
+        base = self.rev()
+        results = self.run_together([
+            (lambda core=core, n=n: core.update_task(f'op-same-{n}', task, 'fixture rename', base,
+                                                      title=f'Tidy shelf by writer {n}'))
+            for n, core in enumerate(self.fresh_core() for _ in range(WRITERS))])
+        winners = [r for r in results if not isinstance(r, Conflict)]
+        losers = [r for r in results if isinstance(r, Conflict)]
+        self.assertEqual(len(winners), 1)
+        self.assertEqual(len(losers), WRITERS - 1)
+        for error in losers:
+            self.assertIn('Workspace revision changed', str(error))
+            self.assertIn('record this write changes', str(error))
+        self.assertEqual(self.core.store.read()[1]['personal_tasks'][task]['title'],
+                         winners[0]['result']['title'])
+        self.assert_gapless()
+
+    def test_stale_revision_is_accepted_when_nothing_the_write_changes_moved(self):
+        first, second = self.tasks(2)
+        stale = self.rev()
+        self.core.update_task('op-first', first, 'fixture rename', stale, title='Tidy the first shelf')
+        self.assertNotEqual(self.rev(), stale)
+        accepted = self.core.update_task('op-second', second, 'fixture rename', stale, title='Tidy the second shelf')
+        self.assertEqual(accepted['revision'], self.rev())
+        # A write based on a stale view of the same record still conflicts.
+        with self.assertRaisesRegex(Conflict, 'Workspace revision changed'):
+            self.core.update_task('op-first-again', first, 'fixture rename', stale, title='Tidy it differently')
+        # An unknown revision is refused as before.
+        with self.assertRaisesRegex(Conflict, 'Workspace revision changed'):
+            self.core.update_task('op-unknown', second, 'fixture rename', 'pg:unknown', title='Never saved')
+        self.assert_gapless()
+
+    def test_retry_with_the_same_operation_id_returns_the_original_receipt(self):
+        task, = self.tasks(1)
+        stale = self.rev()
+        receipt = self.core.update_task('op-once', task, 'fixture rename', stale, title='Tidy once')
+        self.core.capture_task('op-later', *self.source, 'Tidy later', self.rev(), locator='line 2')
+        token = self.core.store.guard_token()
+        again = self.fresh_core().update_task('op-once', task, 'fixture rename', stale, title='Tidy once')
+        self.assertEqual(again, receipt)
+        self.assertEqual(self.core.store.guard_token(), token)  # Nothing new was published.
+        with self.assertRaisesRegex(Conflict, 'different request'):
+            self.core.update_task('op-once', task, 'fixture rename', stale, title='Tidy twice')
+
+    def test_claim_captures_in_other_domains_from_one_evolution_revision_are_saved(self):
+        from evolution import Evolution
+        evolution = Evolution(self.root, writable=True)
+        source = {'source_id': self.source[0], 'revision': self.source[1], 'locator': 'line 1'}
+        stale = evolution.discover_evolution(include_details=False)['revision']
+        first = evolution.capture_claim('op-claim-1', 'shelves', 'shelf-1', 'state', 'tidy', [source], stale)
+        # A different domain: in the same domain a capture that nominates a contract draft supersedes
+        # the first capture's draft, a record changed after stale, so it still conflicts.
+        second = evolution.capture_claim('op-claim-2', 'cupboards', 'cupboard-2', 'state', 'dusty', [source], stale)
+        self.assertNotEqual(first['result']['claim_id'], second['result']['claim_id'])
+        # Same domain: this capture's contract-gap nomination supersedes the draft the first capture
+        # nominated after stale, so it conflicts until Evolution treats captures as additive.
+        with self.assertRaisesRegex(Conflict, 'record this write changes'):
+            evolution.capture_claim('op-claim-3', 'shelves', 'shelf-3', 'state', 'dusty', [source], stale)
+        self.assert_gapless()
+
+    # Store-level refusals, on fictional collections and files.
+    def notes(self, operation_id, revision, collection='standing_rules', **changes):
+        """Publish changes to fictional records of a collection (a record each), or of a top-level
+        field outside the collections (stored as one record); a value of None deletes the entry."""
+        def apply(state, rev):
+            notes = state.setdefault(collection, {})
+            for key, value in changes.items():
+                if value is None:
+                    notes.pop(key)
+                else:
+                    notes[key] = value
+            return {'notes': sorted(changes)}
+        return self.core.store.transact(operation_id, {'collection': collection, 'notes': changes}, revision, apply)
+
+    def file(self, operation_id, revision, path, text):
+        return self.core.store.transact(operation_id, {'path': path, 'text': text}, revision,
+                                        lambda state, rev: state.write_bytes(path, text.encode()) or {'path': path})
+
+    def test_stale_write_to_a_file_changed_since_conflicts(self):
+        self.file('op-file-a', self.rev(), 'fixture/a.md', 'first')
+        stale = self.rev()
+        self.file('op-file-a-2', stale, 'fixture/a.md', 'second')
+        with self.assertRaisesRegex(Conflict, 'a file this write changes was changed after expected_revision'):
+            self.file('op-file-a-3', stale, 'fixture/a.md', 'third')
+        self.file('op-file-b', stale, 'fixture/b.md', 'other file')  # A different file is accepted.
+        self.assertEqual(self.core.store.read()[1].read_bytes('fixture/a.md'), b'second')
+        self.assert_gapless()
+
+    def test_stale_writes_across_a_deletion_conflict(self):
+        self.notes('op-notes', self.rev(), n1={'text': 'one'}, n2={'text': 'two'})
+        stale = self.rev()
+        self.notes('op-delete', stale, n1=None)
+        with self.assertRaisesRegex(Conflict, 'a record this write changes was changed after expected_revision'):
+            self.notes('op-revive', stale, n1={'text': 'revived'})
+        self.notes('op-other', stale, n2={'text': 'two, edited'})  # The untouched note is accepted.
+        self.assertNotIn('n1', self.core.store.read()[1]['standing_rules'])
+        # Deleting a record that changed since the named revision conflicts as well.
+        with self.assertRaisesRegex(Conflict, 'a record this write changes was changed after expected_revision'):
+            self.notes('op-stale-delete', stale, n2=None)
+        self.assertEqual(self.core.store.read()[1]['standing_rules']['n2'], {'text': 'two, edited'})
+        self.assert_gapless()
+
+    def test_a_top_level_field_is_one_record(self):
+        self.notes('op-field', self.rev(), collection='fixture_field', n1={'text': 'one'}, n2={'text': 'two'})
+        stale = self.rev()
+        self.notes('op-field-1', stale, collection='fixture_field', n1={'text': 'one, edited'})
+        with self.assertRaisesRegex(Conflict, 'a record this write changes was changed after expected_revision'):
+            self.notes('op-field-2', stale, collection='fixture_field', n2={'text': 'two, edited'})
+
+    def test_revision_older_than_a_purge_is_refused(self):
+        store = self.core.store
+        def source(state, rev):
+            state.setdefault('inputs', {})['input-purgeable'] = {
+                'source_id': 'input-purgeable', 'path': 'inputs/purgeable.md', 'operation_id': 'op-purgeable',
+                'content_sha256': 'synthetic'}
+            state.write_bytes('inputs/purgeable.md', b'Fictional line to purge')
+            return {'source_id': 'input-purgeable'}
+        store.transact('op-purgeable', {}, None, source)
+        def withdraw(state, rev):
+            old = state['inputs'].pop('input-purgeable')
+            state.remove(old['path'])
+            state.setdefault('withdrawn_inputs', {})['input-purgeable'] = {'source_id': 'input-purgeable',
+                                                                            'path': old['path']}
+            return {'status': 'withdrawn'}
+        stale = self.rev()
+        store.transact('op-withdraw', {}, None, withdraw)
+        self.notes('op-before-purge', stale, n1={'text': 'accepted'})  # Untouched since stale: accepted.
+        self.assertEqual(store.purge_withdrawn()['purged_sources'], 1)
+        with self.assertRaisesRegex(Conflict, r'^Workspace revision changed\.$'):
+            self.notes('op-after-purge', stale, n2={'text': 'refused'})
+        self.notes('op-current', self.rev(), n2={'text': 'accepted'})
+
+    def test_retries_stop_after_the_last_attempt_with_a_plain_conflict(self):
+        import postgres_store
+        from unittest import mock
+        rival = self.core.store.sibling('core')
+        calls = []
+        def apply(state, rev):
+            # Each attempt loses the race: a rival publication commits before this one can.
+            calls.append(rev)
+            rival.transact(f'op-rival-{len(calls)}', {'n': len(calls)}, None,
+                           lambda s, r: s.setdefault('standing_rules', {}).__setitem__(f'r{len(calls)}', {}) or {})
+            state.setdefault('standing_rules', {})['mine'] = {'text': 'never saved'}
+            return {}
+        with mock.patch.object(postgres_store, 'WRITE_ATTEMPTS', 3), mock.patch.object(postgres_store.time, 'sleep'):
+            with self.assertRaises(Conflict) as raised:
+                self.core.store.transact('op-loser', {}, self.rev(), apply)
+        self.assertIs(type(raised.exception), Conflict)  # The logged error category stays "Conflict".
+        self.assertIn('Concurrent workspace publication', str(raised.exception))
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(len(set(calls)), 3)  # Every attempt ran on freshly loaded state.
+        self.assertNotIn('mine', self.core.store.read()[1]['standing_rules'])
+        self.assertIsNone(self.core.store.receipt('op-loser'))
+        self.assert_gapless()
+
+    def test_a_write_with_source_guards_is_not_run_again_after_a_race(self):
+        guarded = self.core.store.sibling('evolution')
+        guarded.source_guards = {'core': self.rev()}  # As Evolution pins Core evidence for one validation.
+        rival = guarded.sibling('evolution')
+        calls = []
+        def apply(state, rev):
+            calls.append(rev)
+            rival.transact(f'op-rival-{len(calls)}', {}, None,
+                           lambda s, r: s.setdefault('standing_rules', {}).__setitem__(f'r{len(calls)}', {}) or {})
+            state.setdefault('standing_rules', {})['mine'] = {'text': 'never saved'}
+            return {}
+        with self.assertRaisesRegex(Conflict, 'Concurrent workspace publication') as raised:
+            guarded.transact('op-guarded', {}, guarded.read()[0], apply)
+        self.assertIs(type(raised.exception), Conflict)
+        self.assertEqual(len(calls), 1)
+        self.assertNotIn('mine', guarded.read()[1]['standing_rules'])
+
+    def assert_gapless(self):
+        """Every publication has the next workspace sequence number, one event each, and each
+        scope revision's parent is that scope's previous revision."""
+        import psycopg
+        with psycopg.connect(os.environ['GIZMO_TEST_PG_DSN']) as conn:
+            conn.execute("SELECT set_config('gizmo.workspace', %s, false)", (self.workspace,))
+            top = conn.execute('SELECT seq FROM gizmo_pg_workspaces WHERE workspace=%s', (self.workspace,)).fetchone()[0]
+            rows = conn.execute('SELECT scope,revision,seq,parent FROM gizmo_pg_revisions WHERE workspace=%s AND seq>0 '
+                                'ORDER BY seq', (self.workspace,)).fetchall()
+            events = conn.execute('SELECT seq,scope,revision FROM gizmo_pg_events WHERE workspace=%s ORDER BY seq',
+                                  (self.workspace,)).fetchall()
+            heads = dict(conn.execute('SELECT scope,revision FROM gizmo_pg_revisions WHERE workspace=%s AND seq=0',
+                                      (self.workspace,)).fetchall())
+            current = dict(conn.execute('SELECT scope,revision FROM gizmo_pg_scopes WHERE workspace=%s',
+                                        (self.workspace,)).fetchall())
+        self.assertEqual([seq for _, _, seq, _ in rows], list(range(1, top + 1)))
+        self.assertEqual(events, [(seq, scope, revision) for scope, revision, seq, _ in rows])
+        for scope, revision, _, parent in rows:
+            self.assertEqual(parent, heads[scope])
+            heads[scope] = revision
+        self.assertEqual(heads, current)
+
+
+class RaceErrorTests(unittest.TestCase):
+    """Race errors are plain Conflicts outside a write too: logs and retry policies key on the type name."""
+    def test_snapshot_authorization_race_is_a_plain_conflict(self):
+        from types import SimpleNamespace
+        from postgres_store import PostgresSnapshot
+        snapshot = PostgresSnapshot.__new__(PostgresSnapshot)
+        snapshot._store = SimpleNamespace(root='synthetic-root', workspace='synthetic-workspace', guard_token=lambda: 2)
+        snapshot._file_cache_token = 1
+        with self.assertRaises(Conflict) as raised:
+            snapshot._assert_cache_current()
+        self.assertIs(type(raised.exception), Conflict)
+        self.assertEqual(type(raised.exception).__name__, 'Conflict')
+
+
 if __name__=='__main__':unittest.main()

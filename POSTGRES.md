@@ -72,17 +72,25 @@ the event sequence see one gapless history. Conflicts are checked per record:
 
 - A write conflicts only when a record or source file it changes was published
   after the `expected_revision` it names. A stale revision is accepted when
-  nothing the write changes moved since; writes to different records never
-  conflict. A write that changes a record someone else changed since its revision
-  is refused with "Workspace revision changed". An unknown revision, or one older
-  than a purge, is refused too. Captures that only add a record ignore the
-  revision, as before.
+  nothing the write changes moved since. A write that changes a record someone
+  else changed since its revision is refused with "Workspace revision changed",
+  and so is a write that recreates a record deleted since. An unknown revision,
+  or one older than a purge, is refused too. Each top-level field outside the
+  collections counts as one record, so two writes that change the same field
+  conflict. Captures that only add a record ignore the revision, as before.
 - When another publication in the scope commits between a write's load and its
   commit, the server validates and applies the write again on the new state, so
   its domain checks always read what is current, and commits only if nothing
-  committed in between. It tries up to 24 times with jittered backoff before
-  returning the conflict. Evolution writes pin Core evidence for their checks and
-  are not re-run: a race with another Evolution write still returns a conflict.
+  committed in between. It tries up to 24 times, sleeping a random time between
+  attempts that grows from at most 5 ms to at most 250 ms: about 4.6 s of sleep
+  at worst, 2.3 s on average, plus one state load and one run of the write per
+  attempt. Any lock the caller holds stays held meanwhile. After the last attempt
+  it returns the conflict. A race found while loading state is retried for every
+  write. Evolution writes pin Core evidence for their checks, so once one has run
+  it is not run again: a race with another Evolution write at commit still
+  returns a conflict.
+- Race errors raised outside a write, such as "Workspace changed while loading;
+  retry." from a read, are ordinary conflicts (`Conflict`); retry the call.
 - A retry with the same operation ID returns the original receipt.
 
 Records are a collection and record ID (a task, an input, a claim, a contract

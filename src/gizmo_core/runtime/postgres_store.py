@@ -25,8 +25,14 @@ SCOPES = ('core', 'evolution', 'work')
 WRITE_ATTEMPTS = 24
 
 
-class _Raced(Conflict):
-    """Another publication committed while a load, a snapshot read or a write was in progress."""
+def _raced(message):
+    """A Conflict raised because another publication committed while a load, a
+    snapshot read or a write was in progress. PostgresStore.transact retries it on
+    fresh state; everywhere else it is an ordinary Conflict of the same type, so
+    logs and retry policies that key on the error type see no difference."""
+    error = Conflict(message)
+    error.retry_on_fresh_state = True
+    return error
 
 ROLES = {'operator', 'reader', 'proposer', 'reviewer'}
 COLLECTIONS = {
@@ -135,7 +141,7 @@ class PostgresSnapshot(Snapshot):
     def _assert_cache_current(self):
         token=read_session.memo('postgres_permission_epoch',(str(self._store.root),self._store.workspace),self._store.guard_token)
         if self._file_cache_token is not None and token!=self._file_cache_token:
-            raise _Raced('Snapshot authorization changed; acquire a fresh snapshot.')
+            raise _raced('Snapshot authorization changed; acquire a fresh snapshot.')
         return token
 
     def _fetch_files(self, condition='', params=()):
@@ -483,7 +489,7 @@ class PostgresStore:
                         for key,fp,rev,parent,result,withdrawn in receipt_rows}
             after = conn.execute('SELECT seq FROM gizmo_pg_workspaces WHERE workspace=%s', (self.workspace,)).fetchone()
             if before != after:
-                raise _Raced('Workspace changed while loading; retry.')
+                raise _raced('Workspace changed while loading; retry.')
         if self.scope == 'evolution' and (type(state.get('evolution_format',1)) is not int or state.get('evolution_format',1) not in range(1,6)):
             raise Conflict('Unsupported evolution workspace format.')
         return revision, revision, PostgresSnapshot(self,revision,state,seq), receipts
@@ -727,9 +733,11 @@ class PostgresStore:
             try:
                 return self._transact_once(operation_id, payload, expected_revision, apply, fingerprint,
                                            _identity_guard, progress)
-            except _Raced as raced:
+            except Conflict as error:
+                if not getattr(error, 'retry_on_fresh_state', False):
+                    raise
                 if attempt == WRITE_ATTEMPTS - 1 or (progress['applied'] and not rerun):
-                    raise Conflict(str(raced)) from None
+                    raise Conflict(str(error)) from None
                 request_metrics.count('write_retries')
                 time.sleep(random.uniform(0, min(0.25, 0.005 * 2 ** attempt)))  # Jittered backoff spreads contenders.
 
@@ -773,7 +781,7 @@ class PostgresStore:
                 current = conn.execute('SELECT revision FROM gizmo_pg_scopes WHERE workspace=%s AND scope=%s',
                                        (self.workspace,self.scope)).fetchone()[0]
                 if current != base:
-                    raise _Raced('Concurrent workspace publication; reload and revalidate.')
+                    raise _raced('Concurrent workspace publication; reload and revalidate.')
                 if expected_revision is not None and expected_revision != base:
                     self._check_untouched(conn, expected_revision, changes, removed, state._changes)
                 for scope,guard in (self.source_guards or {}).items():
@@ -819,8 +827,8 @@ class PostgresStore:
         """Refuse a write based on expected when a record or file it changes changed after expected.
 
         Per-record optimistic concurrency: a stale expected revision is accepted when
-        nothing this write changes was published after it, so writes to different
-        records never conflict. Runs under the workspace row lock, after the scope
+        nothing this write changes (records, deletions, files) was published after it
+        and no purge ran since. Runs under the workspace row lock, after the scope
         revision was found unchanged since this write's load.
         """
         row = conn.execute('SELECT seq FROM gizmo_pg_revisions WHERE workspace=%s AND scope=%s AND revision=%s',

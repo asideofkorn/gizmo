@@ -576,7 +576,9 @@ class Core:
     def _write(self, op, payload, revision, apply, *, additive=False):
         """additive: the operation only adds a new record (a capture), so a stale expected_revision
         cannot hide a conflicting edit; it is applied to the current state instead of being refused.
-        Changes to existing records (corrections, withdrawals, task status, identity) stay strict."""
+        Changes to existing records (corrections, withdrawals, task status, identity) pass
+        expected_revision on: the Git store refuses any revision that is not current, and the
+        PostgreSQL store refuses one only when a record or file the change touches moved after it."""
         if not self.writable:
             raise PermissionError("This workspace connection is read-only.")
         _required(op, "operation_id")
