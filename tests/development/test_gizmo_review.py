@@ -216,6 +216,32 @@ class GateTests(unittest.TestCase):
             for line in body.splitlines():
                 self.assertFalse(line.lstrip().startswith(("## Approved", "- merge it", "- now", "# and")), line)
 
+    def test_the_unattended_tools_keep_every_path_that_was_held_before_risk_flags(self):
+        before = ("src/gizmo_core/runtime/postgres_schema.sql", ".github/*", "ops/*", "tools/gizmo_deploy.py",
+                  "tools/gizmo_review.py", "tools/privacy_check.py", "tools/privacy-allow.json",
+                  "src/gizmo_core/runtime/gateway.py", "src/gizmo_core/runtime/evolution.py",
+                  "src/gizmo_core/runtime/evolution_updates.py", "src/gizmo_core/runtime/evolution_approval.py",
+                  "src/gizmo_core/runtime/evolution_succession.py", "src/gizmo_core/runtime/standing_rules.py",
+                  "src/gizmo_core/runtime/claim_proposals.py", "src/gizmo_core/runtime/claim_history.py",
+                  "src/gizmo_core/runtime/record_approval.py", "PROMOTION.md", "AGENTS.md", "SECURITY.md", "LICENSE")
+        self.assertEqual(set(before) - set(gr.UNATTENDED_HELD), set())
+        self.assertIn("src/gizmo_core/runtime/evolution_additions.py", gr.RISK_SENSITIVE)
+        self.assertEqual(set(gr.HELD) & set(gr.RISK_SENSITIVE), set())
+
+    def test_prompt_names_every_permission_and_approval_module(self):
+        for path in gr.RISK_SENSITIVE:
+            self.assertIn(f"`{path}`", gr.PROMPT)
+        self.assertNotIn("{sensitive}", gr.PROMPT)
+        self.assertNotIn("{flags}", gr.PROMPT)
+
+    def test_an_untrusted_risk_report_says_so_in_the_headline(self):
+        self.g.prs = [pr(7)]
+        self.g.reviewer_output = (0, stream({k: v for k, v in PASS.items() if k != "risk"}))
+        self.events()
+        review_comment = [c[2] for c in self.g.calls if c[0] == "comment"][0]
+        self.assertNotIn("none raised", review_comment)
+        self.assertIn("**Risk flags:** the risk report is missing or malformed", review_comment)
+
     def test_missing_or_malformed_risk_report_holds(self):
         reports = {"missing": None, "not an object": "none", "flag missing": {
             k: v for k, v in risk().items() if k != "handles_credentials"},

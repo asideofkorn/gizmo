@@ -567,6 +567,35 @@ class PinAndOutput(Base):
         self.assertFalse(self.published()[0][4])
         self.assertTrue(any("held paths" in n for n in self.fixer.notes))
 
+    def test_permission_and_approval_code_stays_off_limits_to_the_fixer(self):
+        gateway = "src/gizmo_core/runtime/gateway.py"
+        for path in gf.gizmo_review.RISK_SENSITIVE:
+            self.assertEqual(gf.held_files([path, "tests/x.py"]), [path])
+        for prompt in (gf.Fixer(root=Path("/nonexistent")).command(problem())[-1],
+                       gf.Fixer(root=Path("/nonexistent")).command(problem(), revision="0123abc")[-1]):
+            for path in gf.gizmo_review.RISK_SENSITIVE:
+                self.assertIn(f"`{path}`", prompt)
+        self.fixer.branch = ([commit()], [gateway, "tests/development/test_x.py"])
+        row = gf.run(self.fixer)
+        self.assertEqual(row["held"], [gateway])
+        self.assertFalse(self.published()[0][4])  # opened without the label, as before risk flags
+
+    def test_a_pull_request_the_gate_held_waits_for_the_owner_and_is_never_closed_as_stale(self):
+        held = {**PASSED_REVIEW, "held": True}
+        self.fixer.found = [problem("aaaa111111", 9)]
+        self.fixer.pulls = [pull(7, opened=T0 - gf.STALE_AFTER - timedelta(days=3))]
+        self.assertEqual(gf.next_step(self.fixer.pulls[0], problem(), held, [], T0),
+                         (None, "the review gate held it for the owner"))
+        self.fixer.reviews = {7: held}
+        gf.run(self.fixer)
+        self.assertEqual([c for c in self.fixer.calls if c[0] == "close"], [])
+        gate = self.fixer.root / "review"
+        gate.mkdir(parents=True, exist_ok=True)
+        (gate / "state.json").write_text(json.dumps({"reviews": {
+            "k1": {"verdict": "pass", "review_id": "rv-3", "head": "head7", "at": "2026-12-09T10:00:00+00:00",
+                   "held_noted": "head7"}}}))
+        self.assertTrue(gf.Fixer(root=self.fixer.root, clock=lambda: T0).review_of(pull(7))["held"])
+
     def test_no_publish_runs_the_session_but_pushes_and_records_nothing(self):
         row = gf.run(self.fixer, publish=False)
         self.assertEqual((row["outcome"], row["published"]), ("pr", False))

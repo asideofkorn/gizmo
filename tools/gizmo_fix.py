@@ -58,7 +58,8 @@ import gizmo_review  # noqa: E402
 import privacy_check  # noqa: E402
 
 ROOT = Path(os.environ.get("GIZMO_LOCAL_ROOT", "~/.gizmo/local-postgres")).expanduser()
-REPOSITORY, OWNER, LABEL, HELD = gizmo_review.REPOSITORY, gizmo_review.OWNER, gizmo_review.LABEL, gizmo_review.HELD
+REPOSITORY, OWNER, LABEL = gizmo_review.REPOSITORY, gizmo_review.OWNER, gizmo_review.LABEL
+HELD = gizmo_review.UNATTENDED_HELD  # the always-held paths and the permission and approval code
 PYTHON = gizmo_review.PYTHON
 FIXER = {"model": "claude-opus-5-5", "effort": "medium", "max_turns": 120, "timeout_seconds": 3600,
          "claude": str(Path("~/.local/bin/claude").expanduser())}
@@ -315,6 +316,8 @@ def next_step(pr, problem, review, attempts, at, conflict=False):
         return None, "the owner reopened it after the fixer closed it, so it waits for the owner"
     if any(a.get("held") for a in mine):
         return None, "a revision touched held paths, so it waits for the owner"
+    if review and review.get("held"):
+        return None, "the review gate held it for the owner"
     status = (problem or {}).get("status")
     if status in CLOSED_STATUSES:
         return "close", f"its problem is marked {status}"
@@ -548,7 +551,8 @@ class Fixer:
         except (OSError, ValueError):
             verdict = {}
         return {"verdict": found[-1].get("verdict"), "review_id": found[-1].get("review_id"),
-                "summary": verdict.get("summary") or "", "findings": verdict.get("findings") or []}
+                "summary": verdict.get("summary") or "", "findings": verdict.get("findings") or [],
+                **({"held": True} if found[-1].get("held_noted") else {})}
 
     def identity(self):
         def get(key):

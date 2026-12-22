@@ -66,6 +66,16 @@ HELD = ("src/gizmo_core/runtime/postgres_schema.sql", ".github/*", "ops/*", "too
         "tools/gizmo_review.py", "tools/gizmo_fix.py", "tools/gizmo_feature.py",
         "tools/privacy_check.py", "tools/privacy-allow.json", "PROMOTION.md",
         "AGENTS.md", "SECURITY.md", "LICENSE")
+# The code that decides what a connection, profile or agent may call, approve or replace. The gate holds a PR here
+# only when a flag is raised, and the reviewer prompt names every one of them. The unattended fixer and feature
+# builder still treat them as held (UNATTENDED_HELD): this list leaves the owner's merge for supervised work, not
+# for sessions nobody watches.
+RISK_SENSITIVE = ("src/gizmo_core/runtime/gateway.py", "src/gizmo_core/runtime/evolution.py",
+                  "src/gizmo_core/runtime/evolution_updates.py", "src/gizmo_core/runtime/evolution_approval.py",
+                  "src/gizmo_core/runtime/evolution_succession.py", "src/gizmo_core/runtime/evolution_additions.py",
+                  "src/gizmo_core/runtime/standing_rules.py", "src/gizmo_core/runtime/claim_proposals.py",
+                  "src/gizmo_core/runtime/claim_history.py", "src/gizmo_core/runtime/record_approval.py")
+UNATTENDED_HELD = HELD + RISK_SENSITIVE
 # What the reviewer must answer for every PR, with evidence. Any one raised holds the PR for the owner.
 RISK_FLAGS = {
     "widens_permissions": "widens what a connection, role, profile or agent is allowed to do",
@@ -143,14 +153,16 @@ the change does it at all, even correctly and as described, and `evidence` names
 it, or what you checked to rule it out. A raised flag is not a finding and does not fail the review; it
 means the owner merges the PR himself. When unsure, raise it.
 {flags}
-The permission levels live in `src/gizmo_core/runtime/gateway.py`: any change there that lets a profile,
-token scope or connection call a tool or reach data it could not before raises `widens_permissions`.
+Permission and approval code lives in {sensitive}. Any change there that lets a profile, token scope,
+connection or agent call a tool, reach data, or approve, replace or retire something it could not before, or
+that lowers the approval a change needs, raises `widens_permissions`.
 
 Report findings with evidence you observed, not guesses. Severity: blocker (wrong behavior, data loss,
 security or authority problem, broken tests), major (a real defect with a narrower impact, or a missing
 test for risky behavior), minor (everything else). Verdict `fail` if there is any blocker or major finding,
 otherwise `pass`. An empty findings list with `pass` is a fine answer when you found nothing."""
-PROMPT = PROMPT.replace("{flags}", "\n".join(f"- `{flag}`: the change {what}" for flag, what in RISK_FLAGS.items()))
+PROMPT = PROMPT.replace("{flags}", "\n".join(f"- `{flag}`: the change {what}" for flag, what in RISK_FLAGS.items())
+                        ).replace("{sensitive}", ", ".join(f"`{path}`" for path in RISK_SENSITIVE))
 
 
 def now():
@@ -439,7 +451,11 @@ def comment_for(review):
         lines += ["", f"- **{f['severity']}** `{where}`: {f['problem']}", f"  Evidence: {f['evidence']}"]
     check = verdict.get("risk_check") or check_risk(verdict.get("risk"))
     raised = check["raised"]
-    lines += ["", "**Risk flags:** " + (", ".join(f"`{flag}`" for flag in raised) if raised else "none raised")]
+    headline = ", ".join(f"`{flag}`" for flag in raised) if raised else "none raised"
+    if check["problem"]:
+        headline = "the risk report is missing or malformed, so the owner merges this PR" + (
+            f"; raised: {headline}" if raised else "")
+    lines += ["", "**Risk flags:** " + headline]
     lines += [f"- `{flag}`: {one_line(evidence)}" for flag, evidence in raised.items()]
     if check["problem"]:
         lines += [f"- {one_line(check['problem'])}"]
