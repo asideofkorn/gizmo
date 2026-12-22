@@ -541,25 +541,74 @@ class SharedStateTests(unittest.TestCase):
     def setUp(self):
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.g = FakeGate(Path(temp.name))
-        self.fixer = gf.Fixer(root=Path(temp.name), clock=lambda: T0)
+        self.root = Path(temp.name)
+        self.g = FakeGate(self.root)
+        self.fixer = gf.Fixer(root=self.root, clock=lambda: T0)
 
     def change(self, number=7, branch=FIX_BRANCH, files=("src/x.py",), labels=(gr.LABEL,), head="h1"):
         c = pr(number, files=files, labels=labels, head=head)
-        c.update(headRefName=branch, createdAt=(T0 - timedelta(hours=1)).isoformat())
+        c.update(headRefName=branch, createdAt=(T0 - timedelta(hours=1)).isoformat(), mergeable="MERGEABLE")
         return c
 
     def gate(self, change, diff, verdict, others=()):
+        """One pass of a fresh gate that knows only what is on disk, so anything kept only in memory is lost."""
+        fresh = FakeGate(self.root)
+        fresh.calls, fresh.notes = self.g.calls, self.g.notes
+        self.g = fresh
         self.g.prs = [*others, change]
         self.g.diffs[change["number"]] = diff
         self.g.reviewer_output = (0, stream(verdict))
         return [e["event"] for e in gr.run(self.g) if e.get("pr") == change["number"]]
 
-    def step(self, change, stale=False):
-        review = self.fixer.review_of(change)
+    def fixer_view(self, change, stale=False):
+        """The pull request exactly as the fixer's real pull_requests returns it: only the fields it requests."""
+        view = {field: change[field] for field in gf.PR_FIELDS.split(",")}
         if stale:
-            change = {**change, "createdAt": (T0 - gf.STALE_AFTER - timedelta(days=1)).isoformat()}
-        return gf.next_step(change, PROBLEM, review, [], T0)
+            view["createdAt"] = (T0 - gf.STALE_AFTER - timedelta(days=1)).isoformat()
+        return view
+
+    def step(self, change, stale=False):
+        view = self.fixer_view(change, stale)
+        fixer = gf.Fixer(root=self.root, clock=lambda: T0)
+        return gf.next_step(view, PROBLEM, fixer.review_of(view), [], T0)
+
+    def test_two_branches_at_one_commit_each_keep_their_own_hold_and_comment(self):
+        first = self.change()
+        self.assertEqual(self.gate(first, "a", FLAGGED), ["reviewed", "held_for_owner"])
+        second = self.change(number=8, branch="claude/same-commit")  # same head and diff: the review is cached
+        self.assertEqual(self.gate(second, "a", PASS), ["held_for_owner"])
+        self.assertEqual(self.g.calls[-1][:2], ("comment", 8))
+        self.assertIn("lets the reader profile write", self.g.calls[-1][2])
+        self.assertTrue(any("#8" in n for n in self.g.notes))
+        self.assertEqual(sorted(gr.load_state(self.g.folder)["held_prs"]), ["7", "8"])  # on disk, not in memory
+        moved = self.change(number=8, branch="claude/same-commit", head="h2")
+        self.assertEqual(self.gate(moved, "b", PASS), ["reviewed", "held_for_owner"])
+        self.assertNotIn("merge", self.g.kinds())
+
+    def test_damaged_state_merges_nothing_and_is_kept_aside(self):
+        c = self.change(branch="claude/x")
+        self.assertEqual(self.gate(c, "a", FLAGGED), ["reviewed", "held_for_owner"])
+        path = self.g.folder / "state.json"
+        for damage in ("{not json", json.dumps({"reviews": [], "noted": {}}),
+                       json.dumps({"reviews": {}, "noted": {}, "held_prs": {"7": "x"}})):
+            path.write_text(damage)
+            for _ in range(2):
+                self.g.prs, self.g.reviewer_output = [self.change(branch="claude/x", head="h9")], (0, stream(PASS))
+                self.assertEqual([e["event"] for e in gr.run(self.g)], ["state_damaged"], damage)
+            self.assertEqual((self.g.folder / "state.json.damaged").read_text(), damage)
+            self.assertEqual(path.read_text(), damage)  # left in place: every pass refuses until it is repaired
+            self.assertTrue(gf.Fixer(root=self.root, clock=lambda: T0).review_of(self.fixer_view(c))["held"])
+        self.assertEqual(len([n for n in self.g.notes if "damaged" in n]), 3)  # once per distinct damage
+        self.assertNotIn("merge", self.g.kinds())
+        self.assertEqual(self.g.kinds().count("review"), 1)
+
+    def test_the_fixer_sees_path_holds_in_its_own_pull_request_shape(self):
+        c = self.change(files=("src/gizmo_core/runtime/standing_rules.py",))
+        self.assertEqual(self.gate(c, "a", PASS), ["reviewed", "held_for_owner"])
+        self.assertEqual(self.step(c, stale=True), HELD_STEP)
+        with self.assertRaises(ValueError):
+            gr.owner_hold(gr.load_state(self.g.folder), {k: v for k, v in self.fixer_view(c).items()
+                                                         if k != "files"}, None)
 
     def test_pass_with_a_flag(self):
         c = self.change()

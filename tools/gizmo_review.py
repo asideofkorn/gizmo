@@ -182,6 +182,30 @@ def now():
     return datetime.now(timezone.utc)
 
 
+class StateDamaged(Exception):
+    """state.json exists but can't be read or isn't the shape the gate writes."""
+
+
+def load_state(folder):
+    """The gate's state, which the fixer reads too. Missing means a fresh gate; unreadable or misshapen raises
+    StateDamaged, because the holds it records are an authority decision and must not silently reset."""
+    path = Path(folder) / "state.json"
+    if not path.exists():
+        return {"schema": 1, "reviews": {}, "noted": {}, "held_prs": {}, "pr_notes": {}}
+    try:
+        state = json.loads(path.read_text())
+    except (OSError, ValueError) as exc:
+        raise StateDamaged(f"unreadable: {type(exc).__name__}") from exc
+    tables = ("reviews", "noted", "held_prs", "pr_notes")
+    if not (isinstance(state, dict) and isinstance(state.get("reviews"), dict) and isinstance(state.get("noted"), dict)
+            and all(isinstance(state.get(t, {}), dict) for t in tables)
+            and all(isinstance(v, dict) for t in ("reviews", "held_prs", "pr_notes") for v in state.get(t, {}).values())):
+        raise StateDamaged("not the shape the gate writes")
+    state.setdefault("held_prs", {})
+    state.setdefault("pr_notes", {})
+    return state
+
+
 def sandboxed_settings():
     """SETTINGS plus a sandboxed shell with no way out, for sessions that run code from a pull request."""
     return {**SETTINGS, "sandbox": json.loads(json.dumps(SANDBOX))}
@@ -221,10 +245,7 @@ class Gate:
 
     # ---- state, log, notifications -------------------------------------------------------------------
     def state(self):
-        try:
-            return json.loads((self.folder / "state.json").read_text())
-        except (OSError, ValueError):
-            return {"schema": 1, "reviews": {}, "noted": {}}
+        return load_state(self.folder)
 
     def save(self, state):
         self.folder.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -466,8 +487,10 @@ def owner_hold(state, pr, review):
 
     `review` is the gate's stored record for the PR's current diff, or None when that diff has no review yet. A
     failed review is not a hold: it is a failed review, which its author fixes or closes, and the holds apply
-    once a review passes. Path and label holds come from the PR as it is now (a PR without its file list, as
-    the fixer reads it, has no path reasons) and end when the path or label is gone. A risk hold is sticky."""
+    once a review passes. Path and label holds come from the PR as it is now (so the PR must carry its file list;
+    without one this refuses to answer) and end when the path or label is gone. A risk hold is sticky."""
+    if "files" not in pr:
+        raise ValueError("owner_hold needs the PR's files to see its path holds")
     if review is not None and review.get("verdict") != "pass":
         return []
     reasons = []
@@ -598,6 +621,22 @@ def review(g, pr, diff, key):
     return record
 
 
+def damaged_state(g, exc):
+    """Fail closed: no review or merge this pass. The damaged file is copied aside and the owner told, once per
+    distinct damage; it stays in place, so every pass refuses until the owner repairs or removes it."""
+    path, aside = g.folder / "state.json", g.folder / "state.json.damaged"
+    try:
+        content = path.read_bytes()
+        if not aside.exists() or aside.read_bytes() != content:
+            temporary = g.folder / "state.json.damaged.tmp"
+            temporary.write_bytes(content)
+            os.replace(temporary, aside)
+            g.notify("Review gate state is damaged; nothing merges until it is repaired")
+    except OSError:
+        pass
+    return g.log("state_damaged", detail=str(exc))
+
+
 def run(g):
     """One pass: review at most one new diff, then merge whatever is ready."""
     if g.disabled():
@@ -605,26 +644,29 @@ def run(g):
     with g.locked() as held:
         if not held:
             return [g.log("busy")]
-        state = g.state()
+        try:
+            state = g.state()
+        except StateDamaged as exc:
+            return [damaged_state(g, exc)]
         events = []
         reviewed_this_pass = False
-        for pr in sorted(g.pull_requests(), key=lambda p: p["number"]):
-            if not eligible(pr):
-                continue
+
+        def handle(pr):
+            nonlocal reviewed_this_pass
             number, head = pr["number"], pr["headRefOid"]
             diff = g.diff(number)
             key = hashlib.sha256(diff.encode()).hexdigest()
             stored = state["reviews"].get(key)
             if stored is None:
                 if reviewed_this_pass:
-                    continue
+                    return
                 used = g.reviews_today()
                 if used >= DAILY_CAP:
                     if state["noted"].get(f"cap-{g.clock().astimezone().date()}") is None:
                         state["noted"][f"cap-{g.clock().astimezone().date()}"] = True
                         g.notify(f"Daily review limit ({DAILY_CAP}) reached; PRs wait for tomorrow")
                     events.append(g.log("waiting_daily_cap", pr=number, used=used))
-                    continue
+                    return
                 reviewed_this_pass = True
                 record = review(g, pr, diff, key)
                 if record["verdict"] is None:
@@ -632,13 +674,13 @@ def run(g):
                     g.notify(f"Review of #{number} produced no verdict")
                     events.append(g.log("review_failed", pr=number, review=record["review_id"],
                                         exit_code=record["exit_code"], pin=record["model_pin_honoured"]))
-                    continue
+                    return
                 stored = {"verdict": record["verdict"]["verdict"], "review_id": record["review_id"],
                           "head": head, "at": record["finished_at"], "risk": record["verdict"]["risk_check"]}
                 state["reviews"][key] = stored
                 earlier = held_entry(state, pr)
                 sticky_hold(state, pr, stored, g.clock)
-                g.save(state)
+                g.save(state)  # before anything can fail: the review and any hold it sets are kept
                 body = comment_for(record)
                 if earlier:
                     body += (f"\n\nAn earlier review (`{earlier.get('review_id')}`) held this PR or its branch for "
@@ -653,38 +695,47 @@ def run(g):
             if stored.get("status_head") != head:
                 g.set_status(head, state_name, f"{stored['verdict']}: review {stored['review_id']}")
                 stored["status_head"] = head
-                g.save(state)
             if stored["verdict"] != "pass":
-                continue
+                return
             why = owner_hold(state, pr, stored)
             if why:
-                if stored.get("held_noted") != head:
+                notes = state["pr_notes"].setdefault(str(number), {})
+                if notes.get("held_noted") != head:
                     post(g, number, "Review passed, but the owner merges this PR:\n" +
                          "\n".join(f"- {reason}" for reason in why), events)
                     g.notify(f"#{number} passed review and waits for you")
-                    stored["held_noted"] = head  # noted even if the comment failed: the hold doesn't depend on it
-                    g.save(state)
+                    notes["held_noted"] = head  # noted even if the comment failed: the hold doesn't depend on it
                 check = stored.get("risk") if isinstance(stored.get("risk"), dict) else {}
                 events.append(g.log("held_for_owner", pr=number, paths=held_paths(pr), label=hold_labelled(pr),
                                     risk=sorted(check.get("raised") or {}), sticky=bool(held_entry(state, pr)),
                                     risk_problem=check.get("problem") if check else "no risk report"))
-                continue
+                return
             merge_state = pr.get("mergeStateStatus")
             if merge_state == "BEHIND":
                 g.update_branch(number)
                 events.append(g.log("updated_branch", pr=number))
-                continue
+                return
             if merge_state != "CLEAN" or not checks_passed(pr):
                 events.append(g.log("waiting_checks", pr=number, merge_state=merge_state))
-                continue
+                return
             try:
                 g.merge(number, head)
             except subprocess.CalledProcessError as exc:
                 events.append(g.log("merge_refused", pr=number, detail=(exc.stderr or "")[-300:]))
-                continue
+                return
             g.notify(f"Auto-merged #{number}: {pr['title'][:60]}")
             events.append(g.log("merged", pr=number, head=head, review=stored["review_id"]))
             g.deploy()
+
+        for pr in sorted(g.pull_requests(), key=lambda p: p["number"]):
+            if not eligible(pr):
+                continue
+            before = json.dumps(state, sort_keys=True)
+            try:
+                handle(pr)
+            finally:  # every change to the state is saved, whatever path the PR took
+                if json.dumps(state, sort_keys=True) != before:
+                    g.save(state)
         return events
 
 

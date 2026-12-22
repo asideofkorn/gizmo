@@ -40,11 +40,14 @@ def commit(sig="aaaa111111", message=None):
 
 
 def pull(number=7, sig="aaaa111111", labels=(gf.LABEL,), mergeable="MERGEABLE", opened=T0 - timedelta(hours=2),
-         author=gf.OWNER, fork=False, branch=None):
-    return {"number": number, "headRefName": branch or f"fix/problem-{sig}-20261209-100000-{sig[:8]}",
-            "headRefOid": f"head{number}", "body": f"Fixes problem `{sig}`", "author": {"login": author},
-            "isCrossRepository": fork, "labels": [{"name": name} for name in labels], "mergeable": mergeable,
-            "createdAt": opened.isoformat()}
+         author=gf.OWNER, fork=False, branch=None, files=("src/gizmo_core/runtime/core.py",)):
+    """A pull request in exactly the shape the fixer's real pull_requests returns: the fields in PR_FIELDS."""
+    shaped = {"number": number, "headRefName": branch or f"fix/problem-{sig}-20261209-100000-{sig[:8]}",
+              "headRefOid": f"head{number}", "body": f"Fixes problem `{sig}`", "author": {"login": author},
+              "isCrossRepository": fork, "labels": [{"name": name} for name in labels], "mergeable": mergeable,
+              "createdAt": opened.isoformat(), "files": [{"path": path} for path in files]}
+    assert set(shaped) == set(gf.PR_FIELDS.split(",")), "pull() must match the fields the fixer requests"
+    return shaped
 
 
 FAILED_REVIEW = {"verdict": "fail", "review_id": "rv-1", "summary": "The limit check is skipped for empty notes.",
@@ -501,7 +504,7 @@ class Upkeep(Base):
         (gate / "ledger" / "rv-1").mkdir(parents=True)
         (gate / "ledger" / "rv-1" / "review.json").write_text(json.dumps({"verdict": {
             "verdict": "fail", "summary": FAILED_REVIEW["summary"], "findings": FAILED_REVIEW["findings"]}}))
-        (gate / "state.json").write_text(json.dumps({"reviews": {
+        (gate / "state.json").write_text(json.dumps({"noted": {}, "reviews": {
             "k1": {"verdict": "fail", "review_id": "rv-1", "head": "old", "status_head": "head7", "at": "2026-12-09T10:00:00+00:00"},
             "k2": {"verdict": "pass", "review_id": "rv-gone", "head": "head8", "at": "2026-12-09T11:00:00+00:00",
                    "risk": {"raised": {}, "problem": None}}}}))
@@ -593,15 +596,15 @@ class PinAndOutput(Base):
         gate = self.fixer.root / "review"
         gate.mkdir(parents=True, exist_ok=True)
         flagged = {"raised": {"exposes_network": "binds every interface"}, "problem": None}
-        (gate / "state.json").write_text(json.dumps({"reviews": {
+        (gate / "state.json").write_text(json.dumps({"noted": {}, "reviews": {
             "k1": {"verdict": "pass", "review_id": "rv-3", "head": "head7", "at": "2026-12-09T10:00:00+00:00",
                    "risk": flagged}}}))
         self.assertTrue(gf.Fixer(root=self.fixer.root, clock=lambda: T0).review_of(pull(7))["held"])
-        (gate / "state.json").write_text(json.dumps({"reviews": {  # a clean report holds nothing
+        (gate / "state.json").write_text(json.dumps({"noted": {}, "reviews": {  # a clean report holds nothing
             "k1": {"verdict": "pass", "review_id": "rv-3", "head": "head7", "at": "2026-12-09T10:00:00+00:00",
                    "risk": {"raised": {}, "problem": None}}}}))
         self.assertNotIn("held", gf.Fixer(root=self.fixer.root, clock=lambda: T0).review_of(pull(7)))
-        (gate / "state.json").write_text(json.dumps({"held_prs": {"7": {"risk": ["a flag"], "review_id": "rv-3"}},
+        (gate / "state.json").write_text(json.dumps({"noted": {}, "held_prs": {"7": {"risk": ["a flag"], "review_id": "rv-3"}},
                                                      "reviews": {
             "k1": {"verdict": "pass", "review_id": "rv-3", "head": "old7", "at": "2026-12-09T10:00:00+00:00",
                    "risk": flagged}}}))
