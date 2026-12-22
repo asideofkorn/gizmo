@@ -15,11 +15,12 @@ of this repository, labelled LABEL and not HOLD_LABEL), so none stays open witho
 - closed, with a comment and the branch kept, when its problem was marked expected, wontfix or fixed, when it
   has been open longer than STALE_AFTER, or when its review failed and the problem is no longer worth a session
   or its revisions are used up;
-- brought up to date without a model when it conflicts with main only in CHANGELOG.md: the scheduler merges main
-  in its own clone, keeping both sides' changelog lines, and pushes;
+- brought up to date without a model when it conflicts with main only in CHANGELOG.md and both sides only added
+  lines there: the scheduler merges main in its own clone, keeps both sides' entries, and pushes;
 - revised when its review failed (or it conflicts beyond the changelog): the run's one session goes to that
   branch with the reviewer's findings, at most MAX_REVISIONS times per pull request, before any new problem.
-A pull request without LABEL or with HOLD_LABEL waits for the owner and is left alone.
+A pull request without LABEL or with HOLD_LABEL waits for the owner and is left alone. So does one the owner
+reopened after the fixer closed it, and one whose revision touched a held path.
 
 The fixer is a pinned, headless Claude Code session (model, effort, turns and time fixed in FIXER, no
 fallback) in its own throwaway clone of main with its own virtual environment. Its shell runs inside
@@ -71,12 +72,13 @@ MIN_OCCURRENCES = 3
 THRESHOLD_SOURCES = {"call", "latency"}
 # Revision sessions one pull request gets after failed reviews (or conflicts a plain merge can't settle).
 MAX_REVISIONS = 2
-# A pull request that merges does so within hours. One still open after this long is closed, so its problem can
-# be tried afresh instead of being skipped for having an open pull request.
+# A pull request that merges does so within hours. One still open this long after it was opened or last revised
+# is closed, so its problem can be tried afresh instead of being skipped for having an open pull request.
 STALE_AFTER = timedelta(days=7)
 CLOSED_STATUSES = ("expected", "wontfix", "fixed")
-# Both sides of a changelog conflict are kept: every change adds its own Unreleased entry in the same place.
-UNION_MERGED = "CHANGELOG.md"
+# Every change adds its own Unreleased entry in the same place, so two changes conflict there. When both sides
+# only added lines, both sets are kept; any other changelog conflict is left for a session.
+CHANGELOG = "CHANGELOG.md"
 PRIVATE_TERMS = Path("~/.gizmo/private-terms.txt").expanduser()
 # After an attempt, a problem waits before it is tried again. A merged or closed PR waits until the problem
 # happens again after the attempt.
@@ -306,12 +308,18 @@ def next_step(pr, problem, review, attempts, at, conflict=False):
     names = {label.get("name") for label in pr.get("labels") or []}
     if LABEL not in names or gizmo_review.HOLD_LABEL in names:
         return None, "waits for the owner"
+    mine = [a for a in attempts if a.get("pr") == pr["number"]]
+    if any(a.get("outcome") == "closed" for a in mine):
+        return None, "the owner reopened it after the fixer closed it, so it waits for the owner"
+    if any(a.get("held") for a in mine):
+        return None, "a revision touched held paths, so it waits for the owner"
     status = (problem or {}).get("status")
     if status in CLOSED_STATUSES:
         return "close", f"its problem is marked {status}"
-    opened = _parse(pr.get("createdAt"))
-    if opened and at - opened > STALE_AFTER:
-        return "close", f"it has been open for more than {STALE_AFTER.days} days without merging"
+    # Stale counts from the fixer's last work on it, so a pull request just revised gets its new review.
+    active = max([t for t in [_parse(pr.get("createdAt")), *(_parse(a.get("at")) for a in mine)] if t], default=None)
+    if active and at - active > STALE_AFTER:
+        return "close", f"it has not merged within {STALE_AFTER.days} days of being opened or last revised"
     failed = bool(review) and review.get("verdict") == "fail"
     blocked = ("its review failed" if failed else "it conflicts with main in more than the changelog" if conflict
                else None)
@@ -354,25 +362,55 @@ def findings_text(review, merge):
     return "\n".join(lines) + "\n"
 
 
+def _within(short, long):
+    """Whether `short` is `long` with lines left out: every line of it appears in `long`, in order."""
+    rest = iter(long)
+    return all(line in rest for line in short)
+
+
+def settle_changelog(base, ours, theirs, union):
+    """The merged changelog when both sides only added lines to `base`, or None. `union` is Git's union merge of
+    the three; it is accepted only if it holds each side whole, in order, and nothing more."""
+    if not (_within(base, ours) and _within(base, theirs)):
+        return None  # one side edited or removed a line: a union would keep the old line beside the new one
+    if not (_within(ours, union) and _within(theirs, union) and len(union) == len(ours) + len(theirs) - len(base)):
+        return None
+    return union
+
+
 def merge_main(checkout, main, identity):
-    """Merge commit `main` into the branch checked out in `checkout`, keeping both sides of UNION_MERGED. Returns
-    "current" (nothing to merge), "merged" (committed) or "conflict" (left in place, uncommitted). Run it only
-    on a checkout no session has touched yet."""
+    """Merge commit `main` into the branch checked out in `checkout`. Returns "current" (nothing to merge),
+    "merged" (committed) or "conflict" (left in place, uncommitted). A conflict in CHANGELOG alone is settled
+    here when both sides only added lines. Run it only on a checkout no session has touched yet."""
     name, email = identity
     git = ["git", "-C", str(checkout), "-c", "core.hooksPath=/dev/null", "-c", f"user.name={name}",
            "-c", f"user.email={email}"]
-    if subprocess.run([*git, "merge-base", "--is-ancestor", main, "HEAD"], capture_output=True).returncode == 0:
+
+    def out(*args, check=True):
+        return subprocess.run([*git, *args], capture_output=True, text=True, check=check)
+
+    if out("merge-base", "--is-ancestor", main, "HEAD", check=False).returncode == 0:
         return "current"
-    attributes = Path(subprocess.run([*git, "rev-parse", "--path-format=absolute", "--git-path", "info/attributes"],
-                                     capture_output=True, text=True, check=True).stdout.strip())
-    rule = f"/{UNION_MERGED} merge=union\n"
-    if not attributes.is_file() or rule not in attributes.read_text():
-        attributes.parent.mkdir(parents=True, exist_ok=True)
-        with open(attributes, "a") as handle:
-            handle.write(rule)
-    merged = subprocess.run([*git, "merge", "-q", "--no-ff", "--no-edit", "-m", "Merge main into the fix", main],
-                            capture_output=True)
-    return "merged" if merged.returncode == 0 else "conflict"
+    if out("merge", "-q", "--no-ff", "--no-edit", "-m", "Merge main into the fix", main, check=False).returncode == 0:
+        return "merged"
+    if out("diff", "--name-only", "--diff-filter=U").stdout.split("\n")[:-1] != [CHANGELOG]:
+        return "conflict"
+    stages = [out("show", f":{stage}:{CHANGELOG}", check=False) for stage in (1, 2, 3)]
+    if any(stage.returncode for stage in stages):
+        return "conflict"
+    base, ours, theirs = (stage.stdout for stage in stages)
+    with tempfile.TemporaryDirectory() as scratch:
+        paths = [Path(scratch) / label for label in ("ours", "base", "theirs")]
+        for path, text in zip(paths, (ours, base, theirs)):
+            path.write_text(text)
+        union = subprocess.run(["git", "merge-file", "-p", "--union", *map(str, paths)], capture_output=True, text=True)
+    settled = settle_changelog(*(text.splitlines() for text in (base, ours, theirs, union.stdout)))
+    if union.returncode != 0 or settled is None:
+        return "conflict"
+    (Path(checkout) / CHANGELOG).write_text("\n".join(settled) + "\n")
+    out("add", CHANGELOG)
+    out("commit", "-q", "-m", "Merge main into the fix")
+    return "merged"
 
 
 def check_branch(sig, commits, files, revision=False):
@@ -550,7 +588,8 @@ class Fixer:
 
     def prepare_revision(self, problem, pr, review, workdir):
         """A standalone clone of the pull request's branch with main merged in (conflicts left for the session)
-        and the reviewer's findings beside the brief. Returns main's commit and the pull request's head."""
+        and the reviewer's findings beside the brief. Returns main's commit and the commit the session starts
+        from: the scheduler's own merge commit when there is one, so that it never counts as the session's work."""
         self.refresh_source()
         branch, ref = pr["headRefName"], f"refs/fix/pr-{pr['number']}"
         self.git("fetch", "-q", "--no-tags", "origin", f"+refs/heads/{branch}:{ref}")
@@ -560,9 +599,11 @@ class Fixer:
         self.git("update-ref", "-d", ref, check=False)
         subprocess.run(["git", "-C", str(workdir), "checkout", "-q", "-b", branch, head], check=True)
         merge = merge_main(workdir, main, self.identity())
+        start = subprocess.run(["git", "-C", str(workdir), "rev-parse", "HEAD"], capture_output=True, text=True,
+                               check=True).stdout.strip()
         self.equip(problem, workdir)
         (workdir / FINDINGS_NAME).write_text(findings_text(review, merge))
-        return main, head
+        return main, start
 
     def update_from_main(self, pr):
         """Merge main into a conflicting pull request's branch in the trusted clone, with no model, and push it.
@@ -612,8 +653,8 @@ class Fixer:
             return "timeout", out
 
     def collect(self, workdir, branch, ref, base, since=None):
-        """Fetch the session's branch into the trusted clone and read it there: the commits after `since` (a
-        revised pull request's earlier head; `base` when there is none) and the files changed against `base`."""
+        """Fetch the session's branch into the trusted clone and read it there: the commits after `since` (where
+        a revision session started; `base` when there is none) and the files changed against `base`."""
         self.git("fetch", "-q", "--no-tags", f"file://{workdir}", f"+refs/heads/{branch}:{ref}")
         # First parents only: after a merge of main, main's own commits are not this branch's work.
         raw = self.git("log", "--first-parent", "--format=%H%x1f%B%x1e", f"{since or base}..{ref}")
@@ -785,11 +826,18 @@ def attempt(fixer, problem, at, revision=None):
                 fixer.notify(f"Fixer output for {sig} was not published: {reasons[0][:80]}")
             elif revision:
                 number, held = revision["pr"]["number"], held_files(files)
-                fixer.push(ref, branch)
-                fixer.comment(number, body)
-                result = {"outcome": "revised", "branch": branch, "held": held}
-                if held:
-                    fixer.notify(f"Fixer revised #{number} for {sig}; it now touches held paths and waits for you")
+                try:
+                    fixer.push(ref, branch)
+                except subprocess.CalledProcessError:
+                    result = {"outcome": "failed", "reason": "the push to the pull request's branch was refused"}
+                else:  # the branch has moved: from here the revision counts, whatever else goes wrong
+                    result = {"outcome": "revised", "branch": branch, "held": held}
+                    try:
+                        fixer.comment(number, body)
+                    except subprocess.CalledProcessError:
+                        result["comment"] = "failed"
+                    if held:
+                        fixer.notify(f"Fixer revised #{number} for {sig}; it now touches held paths and waits for you")
             else:
                 held = held_files(files)
                 number, url = fixer.publish(ref, branch, title, body, label=not held)

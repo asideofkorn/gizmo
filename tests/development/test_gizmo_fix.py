@@ -335,8 +335,75 @@ class Upkeep(Base):
         reasons = dict(self.closed())
         self.assertEqual(sorted(reasons), [7, 8])
         self.assertIn("its problem is marked expected", reasons[7])
-        self.assertIn("open for more than 7 days", reasons[8])
+        self.assertIn("not merged within 7 days", reasons[8])
         self.assertEqual(row["skipped"], [{"signature": "bbbb222222", "reason": "recent_closed"}])
+
+    def test_a_pull_request_the_owner_reopened_is_never_closed_again(self):
+        self.fixer.found = [problem("aaaa111111", 9)]
+        self.fixer.pulls = [pull(7, opened=T0 - gf.STALE_AFTER - timedelta(hours=1))]
+        gf.run(self.fixer)
+        self.assertEqual([number for number, _ in self.closed()], [7])
+        for hours in (1, 2):  # the owner reopened it: it stays open, and nothing restarts the problem's wait
+            self.fixer.clock = lambda h=hours: T0 + timedelta(hours=h)
+            self.assertEqual(gf.run(self.fixer)["event"], "idle")
+        self.assertEqual([number for number, _ in self.closed()], [7])
+        self.assertEqual(len(self.fixer.state()["attempts"]["aaaa111111"]), 1)
+        self.assertEqual(self.called("fixer"), [])
+        used_up = FakeFixer(Path(self.tmp.name) / "other")
+        used_up.pulls, used_up.reviews = [pull(7)], {7: FAILED_REVIEW}
+        for hours in range(gf.MAX_REVISIONS + 3):
+            used_up.clock = lambda h=hours: T0 + timedelta(hours=h)
+            gf.run(used_up)
+        self.assertEqual([c[1] for c in used_up.calls if c[0] == "close"], [7])
+
+    def test_a_revision_restarts_the_week_and_is_not_closed_before_its_review(self):
+        self.fixer.pulls = [pull(7, opened=T0 - gf.STALE_AFTER + timedelta(minutes=30))]
+        self.fixer.reviews = {7: FAILED_REVIEW}
+        self.assertEqual(gf.run(self.fixer)["outcome"], "revised")
+        self.fixer.reviews = {}  # the new head has no review yet
+        self.fixer.clock = lambda: T0 + timedelta(hours=1)
+        self.assertEqual(gf.run(self.fixer)["event"], "idle")
+        self.assertEqual(self.closed(), [])
+        self.fixer.clock = lambda: T0 + gf.STALE_AFTER + timedelta(hours=1)
+        gf.run(self.fixer)
+        self.assertIn("not merged within 7 days", self.closed()[0][1])
+
+    def test_a_revision_that_touches_held_paths_waits_for_the_owner(self):
+        self.fixer.pulls, self.fixer.reviews = [pull(7)], {7: FAILED_REVIEW}
+        self.fixer.branch = ([commit(message="Tighten the gate")], ["tools/gizmo_review.py", "tests/development/test_x.py"])
+        row = gf.run(self.fixer)
+        self.assertEqual((row["outcome"], row["held"]), ("revised", ["tools/gizmo_review.py"]))
+        self.assertTrue(any("waits for you" in n for n in self.fixer.notes))
+        self.fixer.clock = lambda: T0 + timedelta(days=30)
+        self.assertEqual(gf.run(self.fixer)["event"], "idle")
+        self.assertEqual(self.closed(), [])
+        self.assertEqual(len(self.called("fixer")), 1)
+
+    def test_a_pushed_revision_counts_even_when_the_comment_fails_and_a_refused_push_is_recorded(self):
+        def refuse(*args):
+            raise subprocess.CalledProcessError(1, "gh")
+        self.fixer.pulls, self.fixer.reviews = [pull(7)], {7: FAILED_REVIEW}
+        self.fixer.comment = refuse
+        row = gf.run(self.fixer)
+        self.assertEqual((row["outcome"], row["comment"]), ("revised", "failed"))
+        self.assertEqual(len(self.called("push")), 1)
+        self.assertEqual(len(gf.revisions(self.fixer.state()["attempts"]["aaaa111111"], 7)), 1)
+        self.fixer.push = refuse
+        self.fixer.clock = lambda: T0 + timedelta(hours=1)
+        row = gf.run(self.fixer)
+        self.assertEqual((row["outcome"], row["reason"]), ("failed", "the push to the pull request's branch was refused"))
+        self.assertEqual(len(gf.revisions(self.fixer.state()["attempts"]["aaaa111111"], 7)), 2)
+
+    def test_a_changelog_is_settled_only_when_both_sides_purely_added_lines(self):
+        base = ["## Unreleased", "", "- Old."]
+        ours, theirs = ["## Unreleased", "", "- Fix.", "- Old."], ["## Unreleased", "", "- Other.", "- Old."]
+        union = ["## Unreleased", "", "- Fix.", "- Other.", "- Old."]
+        self.assertEqual(gf.settle_changelog(base, ours, theirs, union), union)
+        edited = ["## Unreleased", "", "- Old, with a note."]
+        self.assertIsNone(gf.settle_changelog(base, ours, edited, ["## Unreleased", "", "- Fix.", "- Old.", "- Old, with a note."]))
+        self.assertIsNone(gf.settle_changelog(base, ours, ["## Unreleased", ""], union))  # main removed a line
+        self.assertIsNone(gf.settle_changelog(base, ours, theirs, union + ["- Fix."]))  # a union with anything extra
+        self.assertIsNone(gf.settle_changelog(base, ours, theirs, ["## Unreleased", "", "- Fix.", "- Old."]))
 
     def test_pull_requests_that_wait_for_the_owner_or_are_not_the_fixers_are_left_alone(self):
         old = T0 - timedelta(days=30)
@@ -582,6 +649,22 @@ class KeepingUp(unittest.TestCase):
         self.assertEqual(self.fixer.git("worktree", "list").count("\n"), 1)
         self.assertEqual(self.fixer.git("for-each-ref", "refs/fix"), "")
 
+    def test_main_editing_a_neighbouring_changelog_line_is_not_merged_without_a_session(self):
+        self.main_moves({"CHANGELOG.md": "# Changes\n\n## Unreleased\n\n- An older entry, now with an upgrade note.\n"})
+        before = self.at_origin("rev-parse", self.BRANCH).strip()
+        self.assertEqual(self.fixer.update_from_main(self.pr), "conflict")
+        self.assertEqual(self.at_origin("rev-parse", self.BRANCH).strip(), before)
+
+    def test_a_changelog_edit_elsewhere_on_main_merges_cleanly_without_duplicates(self):
+        git("checkout", "-q", self.BRANCH, cwd=self.seed)
+        self.write({"CHANGELOG.md": "# Changes\n\n## Unreleased\n\n- The fix's entry.\n- An older entry.\n\n## 0.1\n\n- First.\n"},
+                   "Add a released section", self.BRANCH)
+        git("checkout", "-q", "main", cwd=self.seed)
+        self.main_moves({"CHANGELOG.md": "# Changes\n\n## Unreleased\n\n- An older entry.\n", "tests/test_a.py": "A = 3\n"})
+        self.assertEqual(self.fixer.update_from_main(self.pr), "merged")
+        changelog = self.at_origin("show", f"{self.BRANCH}:CHANGELOG.md")
+        self.assertEqual(changelog.count("- An older entry."), 1)
+
     def test_a_conflict_in_code_is_not_pushed(self):
         git("checkout", "-q", self.BRANCH, cwd=self.seed)
         self.write({"tests/test_a.py": "A = 'the fix'\n"}, "Change the same line", self.BRANCH)
@@ -597,17 +680,20 @@ class KeepingUp(unittest.TestCase):
                          "tests/test_a.py": "A = 2\n"})
         workdir = Path(self.tmp.name) / "session" / "checkout"
         workdir.parent.mkdir()
-        main, head = self.fixer.prepare_revision(problem(), self.pr, FAILED_REVIEW, workdir)
-        self.assertEqual((main, head), (self.at_origin("rev-parse", "main").strip(),
-                                        self.at_origin("rev-parse", self.BRANCH).strip()))
+        main, start = self.fixer.prepare_revision(problem(), self.pr, FAILED_REVIEW, workdir)
+        self.assertEqual(main, self.at_origin("rev-parse", "main").strip())
+        merge = subprocess.run(["git", "log", "--format=%H %s", "-1"], cwd=workdir, capture_output=True, text=True).stdout
+        self.assertEqual(merge.strip(), f"{start} Merge main into the fix")  # the scheduler's merge is the start
+        nothing, _ = self.fixer.collect(workdir, self.BRANCH, "refs/fix/fx-idle", main, start)
+        self.assertEqual(gf.check_branch("aaaa111111", nothing, ["tests/test_b.py"], revision=True), ["no commits"])
         self.assertIn("Empty notes bypass the limit.", (workdir / gf.FINDINGS_NAME).read_text())
         self.assertNotIn("left conflicts", (workdir / gf.FINDINGS_NAME).read_text())
         self.assertEqual((workdir / "tests" / "test_a.py").read_text(), "A = 2\n")
         (workdir / "tests" / "test_b.py").write_text("B = 2\n")
         git("add", "tests/test_b.py", cwd=workdir)
         git("commit", "-q", "-m", "Check the limit for empty notes", cwd=workdir)
-        commits, files = self.fixer.collect(workdir, self.BRANCH, "refs/fix/fx-test", main, head)
-        self.assertEqual([c["message"] for c in commits], ["Check the limit for empty notes", "Merge main into the fix"])
+        commits, files = self.fixer.collect(workdir, self.BRANCH, "refs/fix/fx-test", main, start)
+        self.assertEqual([c["message"] for c in commits], ["Check the limit for empty notes"])
         self.assertEqual(files, ["CHANGELOG.md", "tests/test_b.py"])  # the pull request's change, not main's
         self.assertEqual(gf.check_branch("aaaa111111", commits, files, revision=True), [])
         self.fixer.push("refs/fix/fx-test", self.BRANCH)
