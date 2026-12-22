@@ -2,7 +2,7 @@
 
 Gizmo gives AI agents a durable memory they can share across apps and sessions. It runs locally and speaks MCP, so Claude, ChatGPT/Codex and other clients read and write the same workspace. It keeps what you said in your own words, the people, places and things it is about, your commitments and decisions, and the evidence behind each fact. That way the next agent can carry on without reconstructing everything from a conversation.
 
-**Status:** `0.9.0.dev8`, pre-release. Licensed under [Apache-2.0](LICENSE). This repository is where Gizmo is developed. It holds code and fictional test data only. Workspaces, credentials and private evaluation data live outside it.
+**Status:** `0.9.0`, pre-release. Licensed under [Apache-2.0](LICENSE). This repository is where Gizmo is developed. It holds code and fictional test data only. Workspaces, credentials and private evaluation data live outside it.
 
 ## What it does
 
@@ -28,38 +28,18 @@ Every tool call is checked against the connection's permission level:
 
 ## Quick start
 
-Requires Python 3.12+. PostgreSQL 17 is the recommended store; the older Git-backed store still works for existing workspaces.
+Needs Python 3.12+ and Git. Install, then create a workspace:
 
 ```sh
-python3.12 -m venv .venv
-.venv/bin/python -m pip install '.[postgres]'
+pipx install git+https://github.com/asideofkorn/gizmo
+gizmo-core quickstart
 ```
 
-Create a PostgreSQL workspace by following [POSTGRES.md](POSTGRES.md) (a private local cluster on a Unix socket, then `gizmo-core-postgres init`). Then connect a client in one of two ways.
+`quickstart` creates a private workspace folder outside any repository (`~/.local/share/gizmo/workspace` unless you pass `--workspace`), checks that it opens, and prints the MCP configuration to paste into your app, plus the `claude mcp add` command for Claude Code. It asks no questions and is safe to run again; `--json` prints the same as one object for an agent doing the install.
 
-**One app.** The app starts its own server over stdio:
+Restart the app and ask it to call `discover`, then tell it something to remember. Ask what it knows about that, and the answer cites the saved source ID.
 
-```json
-{
-  "mcpServers": {
-    "gizmo": {
-      "command": "/absolute/path/to/.venv/bin/gizmo-core",
-      "args": ["--workspace", "/absolute/path/to/workspace", "--write", "serve"]
-    }
-  }
-}
-```
-
-**Several apps sharing one server.** Recommended. Run one server on a Unix socket inside an owner-only (0700) folder, and have each app launch the small standard-library relay:
-
-```sh
-gizmo-core --workspace /absolute/path/to/workspace --write --apply serve-socket --socket "$HOME/.gizmo/run/core.sock"
-python3 /absolute/path/to/gizmo_relay.py --socket "$HOME/.gizmo/run/core.sock"   # what each app launches
-```
-
-The relay reconnects after a server restart and replays the app's handshake, so a deploy doesn't need app restarts. If the new server offers other tools, the relay tells the app to list them again. See [POSTGRES.md](POSTGRES.md#shared-local-server).
-
-Start a session by asking the agent to call `discover`. The server's instructions tell agents how to save, cite and correct. Use a workspace directory outside this repository.
+This first-try workspace uses the Git-backed store: no database to set up, and no network port. PostgreSQL is recommended for everyday use. [docs/QUICKSTART.md](docs/QUICKSTART.md) covers other ways to install, sharing one server between several apps, and moving to PostgreSQL.
 
 ## Remote access
 
@@ -136,6 +116,7 @@ Alerts and summaries say what happened: a kind, counts, a reason, a client ID an
 - **Fixer.** `tools/gizmo_fix.py` turns open problems into `agent-ready` pull requests with no one in the loop. Plain code picks the most frequent open or regressed problem that has no open PR and no recent attempt; problems marked expected, wontfix or fixed are never picked, a failed or slow call seen fewer than 3 times in two weeks waits, and write conflicts the app retries are skipped until one reaches 20 occurrences in two weeks. A pinned fixer (Opus 5.5, medium effort, no fallback, 120 turns and 60 minutes) works in its own throwaway clone. Its shell runs in Claude Code's sandbox, with writes limited to that clone, no network and no credentials. It writes a failing test on fictional data, then the fix, and commits with `Fixes problem <signature>`, or reports that the failure is a correct refusal or that it can't fix it. The scheduler, not the fixer, publishes. It reads the commits in its own clone, checks them and runs the privacy check over the tree, the commit messages and the PR text. Then it pushes and opens the PR for the review gate. A PR that touches a held path is opened without the label, and you are notified. Each run also looks after the PRs the fixer opened, so none stays open without a next step. When a review fails, the run's session goes to that PR's branch with the reviewer's findings, read from the gate's own files, and the new commits are checked and pushed for a new review; a PR gets at most 2 such revisions, and they come before any new problem. A revision that could not be prepared, read or pushed is tried again after a day and doesn't count. When a PR conflicts with main only in CHANGELOG.md and both sides only added lines there, the scheduler merges main itself, keeping both sides' entries, with no session; any other conflict goes to a revision session. A PR is closed with a comment, and its branch kept, when its problem was marked expected, wontfix or fixed, when it has not merged within 7 days of being opened or last revised, or when its review failed and the problem is below the threshold or the revisions are used up; the problem then waits a week. PRs without `agent-ready` or labelled `hold-for-owner` wait for you and are left alone, and so are a PR you reopened after the fixer closed it and a PR whose revision touched a held path. At most 8 fixer sessions a day, revisions included; `automerge.disabled` stops it. `ops/install.sh fixer` runs it hourly, and `gizmo_fix.py run --no-publish` runs one session without pushing anything.
 - **Feature builder.** `tools/gizmo_feature.py` builds feature requests the owner approved, where the fixer works from failures. A request is a workspace input of type `feature-request` that holds only the product specification, since it becomes a public pull request; plans and notes about the owner's own setup stay in other workspace records. Nothing is built until the owner runs `gizmo_feature.py approve <input ID>`, which reads the input through the `reader` profile, refuses anything but a full feature request, runs the privacy check over its text and pins it by SHA-256. Plain code picks the oldest approved request, and only while no feature PR is open. A pinned builder (Opus 5.5, medium effort, no fallback, 250 turns and 150 minutes) works in the fixer's sandbox and commits with `Builds feature <ID>`, or reports a partial build or why it couldn't build it. It may change held paths the feature needs, but never the gates themselves (the review, fix, feature, deploy and privacy tools, `.github/`, AGENTS.md, SECURITY.md, LICENSE). The scheduler checks and publishes as the fixer's does, labelled `agent-ready` for review and `hold-for-owner` so the owner merges it; `approve --auto-merge` drops the hold for a full build. Each session's commits are kept as patches in its ledger folder. A request is attempted once until approved again. At most 1 builder session a day, separate from the fixer's 8; `automerge.disabled` stops it. `ops/install.sh feature` runs it hourly, and `gizmo_feature.py run --no-publish` runs one session without pushing anything.
 - **Decision judge (shadow mode).** `tools/gizmo_judge.py` predicts how the owner would answer questions that wait for them: open PRs without `agent-ready` or held by the gate, problems the fixer handed back, and new problems nobody has triaged yet (fix, expected or wontfix), asked before the fixer spends a session on them. The judge is pinned (Fable 5.2, medium effort, no fallback, 60 turns and 30 minutes) and at most 10 a day. It has no shell and no write tools: Read and Grep in a throwaway checkout, and the Gizmo read tools from the `reader` profile without `--write`. It can only read GitHub. It answers decide (with citations), ask or hold, and the answer only goes to `judge/predictions.jsonl`. `gizmo_judge.py report` compares predictions with what the owner actually did. See [docs/JUDGE.md](docs/JUDGE.md). `ops/install.sh judge` runs it hourly.
+- **Invariant checks.** `tools/gizmo_invariants.py check` reads the workspace through the `reader` profile and reports every break of four principles: each current observation, decision, improvement proposal and claim cites a source that resolves; no current record rests only on withdrawn sources; no value approved at the explicit or standing level was replaced or retired by a change at a lower level; and every change made under a standing rule names a rule in force at the time and cites the evidence it requires. The runtime refuses each of these when a change is saved, but withdrawing an input leaves the records that cite it in place, and a bug, an older release or a restore could leave the others, so the check reads the stored data. On PostgreSQL the reader's view leaves out every record that cites a withdrawn source, so the check also reads, read-only through the same connection, the stored records' and tasks' IDs, kinds and sources and the sources denied to the reader; both backends give the same answers. Records and claims that reads withhold are counted, not reported as violations. It exits 1 on a violation, and `--save` keeps the result for the weekly report's Invariants section. `gizmo_invariants.py sample --count N --seed S --since YYYY-MM-DD` draws a repeatable random sample of the changes made at the agent's own approval level, for a later review. Both print JSON with IDs, kinds, domains and counts only, never record text. Neither is scheduled yet.
 - **Upgrades.** Read every [CHANGELOG.md](CHANGELOG.md) entry between your build and the target, and back up first.
 
 ## Development

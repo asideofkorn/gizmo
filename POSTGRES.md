@@ -1,11 +1,17 @@
 # Local PostgreSQL workspace
 
 PostgreSQL is an explicit backend for Core, Evolution and generic Work together.
-The existing Git backend remains available for existing workspaces. A PostgreSQL
+The Git backend remains available for existing workspaces and for the first-try
+workspace that `gizmo-core quickstart` creates. A PostgreSQL
 root contains `postgres.json`; an invalid or unavailable database fails closed,
 without falling back to Git. No operational Git repository is required.
 
 ## Install and start
+
+Moving from a first-try workspace made by `gizmo-core quickstart`? Follow these steps, then
+[docs/QUICKSTART.md](docs/QUICKSTART.md#moving-to-postgresql) says how to switch your apps. With a pipx
+install, add the driver with `pipx install --force 'gizmo-core[postgres] @ git+https://github.com/asideofkorn/gizmo'`
+and clone the repository for `local-postgres.sh`, which the package doesn't include.
 
 Install PostgreSQL 17 using your operating system package manager. On macOS,
 `brew install postgresql@17` installs binaries; do not enable a shared service.
