@@ -56,7 +56,7 @@ REVIEWER_FEATURE = {**REVIEWER, "max_turns": 150, "timeout_seconds": 5400}
 FEATURE_PREFIX = "feature/"
 # Reviewed like any agent-ready PR, but only the owner merges it.
 HOLD_LABEL = "hold-for-owner"
-DAILY_CAP = 10
+DAILY_CAP = 30
 PYTHON = "/opt/homebrew/bin/python3.12"
 # Always held, whatever the review says: the gates and policy files the owner merges himself. No flag, label or
 # verdict shrinks this list; only a change to this file, which is itself on it, can. The fixer and the feature
