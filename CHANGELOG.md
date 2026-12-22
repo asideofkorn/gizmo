@@ -14,6 +14,9 @@ storage compatibility and rollback so the notes remain useful across jumps.
 
 ## Unreleased
 
+- **Check Gizmo's guiding principles from the stored data.** `tools/gizmo_invariants.py check` reads the workspace through the `reader` profile and lists every current record or claim without a source that resolves, every current record resting only on withdrawn sources, every approved value replaced or retired at a lower approval level, and every standing-rule change that names no rule in force or lacks the evidence the rule requires. On PostgreSQL, whose reader view hides every record citing a withdrawn source, it reads the stored records' and tasks' IDs, kinds and sources and the reader's denied set read-only, so both backends give the same answers. It exits 1 on a violation; `--save` writes the result to `invariants/latest.json` in the local root, and `gizmo_report.py report` shows the latest count in a new Invariants section when that file exists. `gizmo_invariants.py sample` draws a seeded, repeatable sample of the agent's own recent changes for review. Output is content-free: IDs, kinds, domains, invariant names and counts. See the README's [Running it day to day](README.md#running-it-day-to-day).
+  - **Upgrade note:** a new tool only; no storage, config, runtime or worker skill change. Nothing schedules it yet.
+
 - **The review gate reviews up to 30 pull requests a day, up from 10.** Several pull requests in review at once, each needing a second review after its findings were fixed, used the day's ten by mid-morning and left finished work waiting for the next day. The limit still exists to bound the cost of a loop that keeps failing review; the kill switch, eligibility rules and merge conditions are unchanged.
   - **Upgrade note:** no storage, config or worker skill change. Going back to the previous build restores the limit of 10.
 
