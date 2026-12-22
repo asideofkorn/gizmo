@@ -128,9 +128,14 @@ class EvolutionGatewayTests(unittest.TestCase):
                        sources=[moved], approval='standing', standing_rule={'rule_id': made, 'evidence': {'notice': moved}})
         self.assertEqual(changed['approval'], 'standing')
 
-    def test_contract_field_is_proposed_on_write_and_approved_only_by_an_attended_operator(self):
+    def test_contract_fields_are_added_on_write_and_unattended_and_reviewed_only_attended(self):
         from core import Core
         from test_evolution import owner_word
+        tools = {'add_contract_fields', 'review_contract_fields'}
+        self.assertLessEqual(tools, self.names(writable=True))
+        self.assertLessEqual(tools, self.names(writable=True, unattended=True))
+        self.assertFalse(tools & self.names())
+        self.assertFalse(tools & self.names(evolution_worker_id='fixture-worker'))
         core = Core(self.root, writable=True)
         saved = core.capture_input(operation_id='fixture-source', title='Fictional source', input_type='observation',
             content='Tidal Atlas is requested.', author='Fixture source', captured='2026-12-03', coverage='full',
@@ -144,26 +149,26 @@ class EvolutionGatewayTests(unittest.TestCase):
             return asyncio.run(run())
         operator = gateway.build_server(self.root, True, True)
         agent = gateway.build_server(self.root, True, False)
-        unattended = gateway.build_server(self.root, True, True, unattended=True)
+        unattended = gateway.build_server(self.root, True, False, unattended=True)
         call(operator, 'bootstrap_domain', operation_id='fixture-boot', domain='library', reason='Fictional contract',
              contract={'predicates': {'loan': {'value_type': 'object', 'cardinality': 'one', 'temporal': False,
                                                'fields': {'stage': 'string'}, 'required': ['stage']}}})
         claim = call(agent, 'capture_claim', operation_id='fixture-claim', domain='library', subject='Tidal Atlas',
                      predicate='loan', value={'stage': 'requested'}, sources=[source])['claim_id']
-        with self.assertRaisesRegex(Exception, 'add_fields'):
+        with self.assertRaisesRegex(Exception, 'add_contract_fields'):
             call(agent, 'update_claim', operation_id='fixture-early', claim_id=claim, sources=[source],
                  reason='Fictional', changes={'shelf': 'B2'})
-        proposed = call(agent, 'nominate_domain', operation_id='fixture-propose', domain='library',
-                        reason='Loans keep a shelf mark', add_fields={'loan': {'shelf': 'string'}})
-        self.assertEqual(proposed['status'], 'awaiting_review')
-        review = {'operation_id': 'fixture-review', 'candidate_id': proposed['candidate_id'], 'approve': True,
-                  'reason': 'Fictional owner said yes', **approval}
-        with self.assertRaisesRegex(Exception, 'user present'):
-            call(unattended, 'review_domain_change', **review)
-        self.assertEqual(call(operator, 'review_domain_change', **review)['version'], 2)
-        updated = call(agent, 'update_claim', operation_id='fixture-shelf', claim_id=claim, sources=[source],
+        added = call(unattended, 'add_contract_fields', operation_id='fixture-add', domain='library', predicate='loan',
+                     fields={'shelf': 'string'}, reason='Loans keep a shelf mark', existing_fields=['stage'])
+        self.assertEqual(added['status'], 'provisional')
+        updated = call(unattended, 'update_claim', operation_id='fixture-shelf', claim_id=claim, sources=[source],
                        reason='Fictional', changes={'shelf': 'B2'})
         self.assertEqual(updated['changed_fields'], ['shelf'])
+        review = {'operation_id': 'fixture-review', 'reason': 'Fictional owner said yes', **approval,
+                  'decisions': [{'field_id': added['added'][0]['field_id'], 'decision': 'accept'}]}
+        with self.assertRaisesRegex(Exception, 'user present'):
+            call(unattended, 'review_contract_fields', **review)
+        self.assertEqual(call(agent, 'review_contract_fields', **review)['versions'], {'library': 2})
 
     def test_stdio_discovery_and_cli_share_separate_revision(self):
         async def check():

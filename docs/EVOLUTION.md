@@ -46,44 +46,52 @@ field (next section).
 
 No claim can carry a field the contract doesn't declare, so drafting never sees a need for one:
 `update_claim` refuses the field, and `nominate_domain` returns `no_model_gap` because every saved claim
-fits. Both refusals point here. The path for an optional field on an existing predicate:
+fits. Both point here. An agent adds an optional field to an existing object predicate when a claim needs
+it, and it is usable at once and provisional, as a new predicate saved through `capture_claim` is. The owner
+reviews it afterwards.
 
-1. **An agent proposes it** on an ordinary local `--write` connection:
-   `nominate_domain(domain, reason, expected_revision, add_fields={predicate: {field: type}})`, for example
-   `{"record": {"source_link": {"type": "object", "fields": {"source_id": "string", "revision": "string",
-   "locator": "string"}, "required": ["source_id", "revision", "locator"]}}}`. Types are the ones a contract
-   declares; at most 8 fields per call.
-2. **Core builds and checks the candidate.** It adds the fields to the contract in force, none of them
-   required, and runs the server-side preservation check over every claim in the domain, as the evaluation
-   step does. No drafting or evaluation worker is needed: the change is fully stated, and a worker's draft
-   could only differ by changing something else. The result is a candidate with `change:
-   add_optional_fields`, `status: awaiting_review`, its `validation` and a `next_step`. Proposing the same
-   fields again returns the same candidate. `discover_evolution(domain)` lists it.
-3. **Only additions.** Refused with what to do instead: a predicate the contract doesn't have, a predicate
-   whose value is a single value (making it an object is a type change), a field the predicate already
-   declares (a type change or rename), and a domain with no contract in force. Those changes go through
-   capturing claims in the new shape and ordinary drafting. A field is never required through this path,
-   so every claim that fits today still fits.
-4. **The owner approves it at the Mac**, on the operator connection (`--write --execute`):
-   `review_domain_change(candidate_id, approve=true, reason, expected_revision, approved_by,
-   approval_sources)`. Save the question and the owner's yes with `capture_input` first and cite it, as for
-   any explicit approval. Without `approved_by` and `approval_sources` the approval is refused. Workers,
-   unattended connections (`--unattended`) and hosted connections (`serve-http`, which serves neither tool)
-   can't put it in force. Declining needs no saved words; the same fields can't then be proposed again
-   unchanged.
-5. **`update_claim` then accepts the field** on existing claims, with the usual sources, approval levels and
-   standing rules, and `get_claim_history` shows the version that added it.
+1. **Check the predicate's fields.** `query_domain(domain, include_contract=True)` shows them, with
+   provisional ones under `provisional_fields`. Use one that already holds what you need.
+2. **Add the field.** `add_contract_fields(domain, predicate, fields={name: type}, reason, existing_fields,
+   expected_revision, not_same_as)`. `existing_fields` must name every current field of the predicate,
+   provisional ones included; if it doesn't, the call is refused with the current list. An exact duplicate
+   name is refused. A name close to an existing one (same letters apart from case, `_`, `-` or a final `s`,
+   one containing the other, or two edits apart) is refused unless that field is in `not_same_as`. Types are
+   the ones a contract declares, including one closed nested object; at most 8 fields a call, never required.
+3. **Use it.** `update_claim` and `capture_claim` accept the field at once, with the usual sources, approval
+   levels and standing rules. A claim the user approved still changes only with their word. `query_domain`
+   keeps such claims under `matches` and marks them with `provisional_fields`; `get_claim_history` shows the
+   version that set the field.
+4. **The owner reviews it.** `discover` shows how many fields wait in each domain under `fields_to_review`,
+   and `discover_evolution(domain)` lists them with their `field_id` under the contract's
+   `provisional_fields`. Save the question and the owner's answer with `capture_input`, then call
+   `review_contract_fields(decisions=[{field_id, decision: accept|reject}], reason, approved_by,
+   approval_sources, expected_revision)`, up to 16 fields, all applied or none.
+   - **Accept** writes a new contract version declaring the accepted fields (`authority:
+     owner_field_review`, `approval: explicit`), one version per domain per call.
+   - **Reject** takes the field out of the contract. Claims that hold a value in it keep the value and stay
+     readable: `query_domain` lists them under `provisional` with reason `rejected_field`, and the result
+     counts them. Their other fields still update. To bring one back into `matches`, save it again without
+     the field and retire the old claim with `replaced_by`. The rejected name can't be added again on that
+     predicate.
 
-- **What stays current.** The candidate rests on the contract version it was built on, not on the claims:
-  claims saved meanwhile don't make it stale. Promoting any other contract version or rolling back
-  supersedes it; propose it again. While a sealed batch is open for the domain, its candidate goes first.
-- **The record of the yes.** The contract version and the candidate record `approval: explicit`.
-  `query_domain(include_contract=True)` shows `approved_by` and `approval_sources` from a separate record,
-  `contract_approvals`. Withdrawing or purging the owner's words removes that record and shows
-  `approval_evidence: withdrawn`, but never takes the contract out of force; `rollback_domain` does that.
-- **Storage.** No format change. A nested object field sets the same evolution format marker (5) that a
-  version 4 draft sets, so an older runtime refuses a contract it can't check. An older runtime treats an
-  open added-field candidate as stale and never promotes it.
+- **Who can.** Adding: any local `--write` connection, the unattended one included, as for `capture_claim`.
+  Workers and hosted connections (`serve-http`) can't. Reviewing: an attended local `--write` connection with
+  the owner's saved words; the operator profile is not needed. Unattended, worker and hosted connections
+  can't review.
+- **Only additions.** A new predicate comes from capturing claims. Removing, renaming, retyping or requiring a
+  field, and making a single-value predicate an object, are refused here and go through `nominate_domain`,
+  drafting and operator review.
+- **Drafted contracts.** Provisional fields count as part of the contract in force. A drafted candidate that
+  leaves one out fails evaluation if a claim uses it. Adding a field makes an earlier draft stale, as a new
+  claim does.
+- **The record of the yes.** `query_domain(include_contract=True)` shows `approved_by` and `approval_sources`
+  from a separate record, `contract_approvals`. Withdrawing or purging the owner's words removes that record
+  and shows `approval_evidence: withdrawn`, but never takes the version out of force; `rollback_domain` does
+  that, as for any version.
+- **Storage.** No format change. Each field is a record in `contract_fields`, kept apart from the contract
+  versions. An older runtime ignores it and lists claims that use a provisional field as provisional. A
+  nested object field sets the same evolution format marker (5) that a version 4 draft sets.
 
 An update is the agent's own unless it carries the user's approval (next section). It never relabels
 the claim's origin, contributor or authors.

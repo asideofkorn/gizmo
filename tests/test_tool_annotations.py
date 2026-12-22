@@ -88,7 +88,8 @@ class ToolAnnotationTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("capture_input", read)
         write = await self.observed_tools(("--write",))
         self.check_annotations(write, read_names, additive=("capture_input", "capture_image", "capture_task"),
-                               destructive=("withdraw_input", "withdraw_record", "nominate_domain"))
+                               destructive=("withdraw_input", "withdraw_record", "nominate_domain",
+                                            "add_contract_fields", "review_contract_fields"))
         self.assertNotIn("execute_operation", write)
         self.assertNotIn("review_domain_change", write)
         self.assertNotIn("close_evolution_batch", write)

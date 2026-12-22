@@ -1,4 +1,5 @@
-"""Adding an optional field to a predicate of a domain contract through the reviewed path. Fictional sources only."""
+"""Provisional optional fields on a predicate of a domain contract, reviewed by the owner afterwards.
+Fictional sources only."""
 import unittest
 
 import test_evolution
@@ -32,165 +33,214 @@ class ContractFieldTests(unittest.TestCase):
             expected_revision=self.core.discover()['revision'])
         return {'source_id': saved['result']['source_id'], 'revision': saved['revision'], 'locator': 'line 1'}
 
-    def propose(self, add_fields=None, engine=None):
-        return (engine or self.agent).nominate_domain(self.op(), 'library', 'Loans should link the saved notice',
-                                                      self.rev(), add_fields=add_fields or {'loan': {'notice': LINK}})['result']
+    def add(self, fields=None, existing=('stage', 'title'), engine=None, **kwargs):
+        return (engine or self.agent).add_contract_fields(
+            self.op(), 'library', kwargs.pop('predicate', 'loan'), fields or {'notice': LINK},
+            'Loans should link the saved notice', list(existing), self.rev(), **kwargs)['result']
 
-    def approve(self, candidate, engine=None, **approval):
-        approval = approval or owner_word(self.core, 'Fixture agent: Add a notice link to loans? Fictional owner: Yes.')
-        return (engine or self.e).review_domain_change(self.op(), candidate, True, 'The owner said yes', self.rev(),
-                                                       **approval)['result']
+    def review(self, decisions, engine=None, **approval):
+        approval = approval or owner_word(self.core, 'Fixture agent: Keep the new loan fields? Fictional owner: Yes.')
+        return (engine or self.agent).review_contract_fields(self.op(), decisions, 'The owner looked at them',
+                                                             approval['approved_by'], approval['approval_sources'],
+                                                             self.rev())['result']
 
-    def update(self, changes, **kwargs):
-        return self.agent.update_claim(self.op(), self.claim, [self.note('The notice is saved.')], 'Link the notice',
-                                       self.rev(), changes=changes, **kwargs)['result']
+    def update(self, changes, claim=None, **kwargs):
+        return self.agent.update_claim(self.op(), claim or self.claim, [self.note('The notice is saved.')],
+                                       'Link the notice', self.rev(), changes=changes, **kwargs)['result']
 
     def contract(self):
         return self.agent.query_domain('library', include_contract=True)['contract']
 
+    def read(self, claim=None):
+        view = self.agent.query_domain('library')
+        return next(c for c in view['matches'] + view['provisional'] if c['claim_id'] == (claim or self.claim))
+
     def notice(self):
         return {'source_id': self.source['source_id'], 'revision': self.source['revision'], 'locator': 'line 1'}
 
-    def test_no_model_gap_and_update_refusal_point_to_add_fields(self):
+    def test_no_model_gap_and_update_refusal_point_to_add_contract_fields(self):
         result = self.agent.nominate_domain(self.op(), 'library', 'Check the contract', self.rev())['result']
         self.assertEqual(result['status'], 'no_model_gap')
-        self.assertIn('add_fields', result['next_step'])
-        with self.assertRaisesRegex(ValueError, r"does not declare notice on 'loan'.*nominate_domain.*add_fields"):
+        self.assertIn('add_contract_fields', result['next_step'])
+        with self.assertRaisesRegex(ValueError, r"does not fit the library contract: it does not declare notice on 'loan'.*add_contract_fields"):
             self.update({'notice': self.notice()})
-        # A wrong type on a declared field keeps the ordinary refusal.
         with self.assertRaisesRegex(ValueError, 'does not fit the library contract'):
-            self.update({'stage': 3})
+            self.update({'stage': 3})  # a wrong type on a declared field keeps the ordinary refusal
 
-    def test_proposal_waits_for_the_owner_then_update_claim_accepts_the_field(self):
-        candidate = self.propose()
-        self.assertEqual((candidate['status'], candidate['change'], candidate['drafted_by']),
-                         ('awaiting_review', 'add_optional_fields', 'core'))
-        self.assertTrue(candidate['validation']['passed'])
-        self.assertEqual(candidate['validation']['preserved_claim_ids'], [self.claim])
-        self.assertEqual(candidate['validation']['contract_diff']['changed_predicates'], ['loan'])
-        self.assertEqual(candidate['contract']['predicates']['loan']['required'], ['title', 'stage'])
-        self.assertIn('review_domain_change', candidate['next_step'])
-        # The same proposal again is the same candidate, and nothing is in force yet.
-        self.assertEqual(self.propose()['candidate_id'], candidate['candidate_id'])
-        self.assertEqual(self.contract()['version'], 1)
-        self.assertIn(candidate['candidate_id'],
-                      [c['candidate_id'] for c in self.agent.discover_evolution('library')['candidates']])
-        with self.assertRaisesRegex(ValueError, candidate['candidate_id'] + ".*awaits the owner's review"):
-            self.update({'notice': self.notice()})
+    def test_added_field_is_usable_at_once_and_marked_provisional(self):
+        added = self.add()
+        self.assertEqual((added['status'], [a['field'] for a in added['added']]), ('provisional', ['notice']))
+        field_id = added['added'][0]['field_id']
+        contract = self.contract()
+        self.assertEqual(contract['version'], 1)  # no reviewed version yet
+        self.assertEqual(contract['contract']['predicates']['loan']['fields']['notice'], LINK)
+        self.assertEqual(contract['contract']['predicates']['loan']['required'], ['title', 'stage'])
+        self.assertEqual(contract['provisional_fields']['loan']['notice']['field_id'], field_id)
         # A nested field marks the workspace so older runtimes refuse a contract they can't check.
         self.assertEqual(self.e.store.read()[1]['evolution_format'], 5)
-
-        # Claims saved meanwhile don't make the proposal stale: it rests on the contract in force.
-        self.agent.capture_claim(self.op(), 'library', 'Quiet Harbor', 'loan', {'title': 'Quiet Harbor', 'stage': 'lent'},
-                                 [self.source], self.rev())
-        approval = owner_word(self.core, 'Fixture agent: Add a notice link to loans? Fictional owner: Yes.')
-        promoted = self.approve(candidate['candidate_id'], **approval)
-        self.assertEqual((promoted['version'], promoted['approval'], promoted['approved_by']),
-                         (2, 'explicit', approval['approved_by']))
-        contract = self.contract()
-        self.assertEqual(contract['contract']['predicates']['loan']['fields']['notice'], LINK)
-        self.assertEqual((contract['approval'], contract['approved_by'], contract['approval_sources'], contract['added_fields']),
-                         ('explicit', approval['approved_by'], approval['approval_sources'], {'loan': {'notice': LINK}}))
-
-        # update_claim now takes the field, with the normal evidence and approval rules, and history shows it.
+        # update_claim takes it now, with the normal evidence rules, and history shows it.
         result = self.update({'notice': self.notice()})
         self.assertEqual((result['version'], result['changed_fields'], result['approval']), (2, ['notice'], 'none'))
-        view = self.agent.query_domain('library', subject='Tidal Atlas')
-        current = next(c for c in view['matches'] if c['claim_id'] == self.claim)
+        current = self.read()
         self.assertEqual(current['value'], {**VALUE, 'notice': self.notice()})
-        self.assertEqual(current['field_updates']['notice']['version'], 2)
+        self.assertEqual(current['provisional_fields'], ['notice'])
+        self.assertIn(self.claim, [c['claim_id'] for c in self.agent.query_domain('library')['matches']])
         history = self.agent.get_claim_history(self.claim)
         self.assertEqual([v['value'] for v in history['versions']], [VALUE, {**VALUE, 'notice': self.notice()}])
-        self.assertEqual(history['fields']['notice']['version'], 2)
-        # A claim without the field still fits; the user's word sets it at explicit.
-        word = owner_word(self.core, 'Fixture agent: Is the note "hold"? Fictional owner: Yes.', approval['approved_by'])
-        noted = self.agent.nominate_domain(self.op(), 'library', 'Loans keep a desk note', self.rev(),
-                                           add_fields={'loan': {'desk_note': NOTE}})['result']
-        self.approve(noted['candidate_id'])
-        self.assertEqual(self.update({'desk_note': 'hold'}, approval='explicit', **word)['approval'], 'explicit')
+        # capture_claim takes it too, and a claim without it still matches unmarked.
+        other = self.agent.capture_claim(self.op(), 'library', 'Quiet Harbor', 'loan',
+                                         {'title': 'Quiet Harbor', 'stage': 'lent', 'notice': self.notice()},
+                                         [self.source], self.rev())['result']['claim_id']
+        self.assertEqual(self.read(other)['provisional_fields'], ['notice'])
+        plain = self.agent.capture_claim(self.op(), 'library', 'Salt Road', 'loan', {'title': 'Salt Road', 'stage': 'lent'},
+                                         [self.source], self.rev())['result']['claim_id']
+        self.assertNotIn('provisional_fields', self.read(plain))
+        # discover tells every client that fields wait for review.
+        self.assertEqual(self.core.discover()['fields_to_review']['provisional_fields'], {'library': 1})
 
-    def test_only_additive_optional_fields_can_be_proposed(self):
+    def test_a_provisional_field_does_not_loosen_an_approved_claim(self):
+        word = owner_word(self.core, 'Fixture agent: Is it ready? Fictional owner: Yes.')
+        self.update({'stage': 'ready'}, approval='explicit', **word)
+        self.add({'desk_note': NOTE})
+        with self.assertRaisesRegex(PermissionError, 'changes only with their word'):
+            self.update({'desk_note': 'hold'})
+        again = owner_word(self.core, 'Fixture agent: Note "hold"? Fictional owner: Yes.', word['approved_by'])
+        self.assertEqual(self.update({'desk_note': 'hold'}, approval='explicit', **again)['approval'], 'explicit')
+
+    def test_the_agent_must_check_existing_fields_and_near_duplicates(self):
+        with self.assertRaisesRegex(ValueError, r"declares these fields now.*stage, title.*existing_fields"):
+            self.add(existing=['title'])
+        self.add({'desk_note': NOTE})
+        with self.assertRaisesRegex(ValueError, r"desk_note\*"):
+            self.add({'notice': LINK})  # the provisional field is now part of what to restate
+        existing = ['desk_note', 'stage', 'title']
+        with self.assertRaisesRegex(ValueError, r"already declares 'desk_note' \(provisional\)"):
+            self.add({'desk_note': 'string'}, existing)
+        with self.assertRaisesRegex(ValueError, r"'desk_notes' looks like desk_note.*not_same_as"):
+            self.add({'desk_notes': 'string'}, existing)
+        with self.assertRaisesRegex(ValueError, r"'stages' looks like stage"):
+            self.add({'stages': 'string'}, existing)
+        added = self.add({'stage_reason': 'string'}, existing, not_same_as=['stage'])
+        self.assertEqual(added['added'][0]['field'], 'stage_reason')
+
+    def test_only_additive_optional_fields_on_existing_object_predicates(self):
+        many = {name: 'string' for name in ('alpha', 'bravo', 'charlie', 'delta', 'echo', 'foxtrot', 'golf', 'hotel',
+                                            'india')}
         refusals = {
-            "no predicate 'hold'": {'hold': {'notice': 'string'}},
-            "single number value": {'copies': {'notice': 'string'}},
-            'already declares stage': {'loan': {'stage': 'number'}},
-            'Field types allow': {'loan': {'notice': {'type': 'string', 'required': True}}},
-            'add_fields maps': {'loan': {}},
-            'at most 8 fields': {'loan': {f'f{i}': 'string' for i in range(9)}},
+            "no predicate 'hold'": ({'notice': 'string'}, 'hold'),
+            'single number value': ({'notice': 'string'}, 'copies'),
+            "already declares 'stage'": ({'stage': 'number'}, 'loan'),
+            'Field types allow': ({'notice': {'type': 'string', 'required': True}}, 'loan'),
+            'fields maps each': ({}, 'loan'),
+            'at most 8 fields': (many, 'loan'),
         }
-        for message, add_fields in refusals.items():
+        for message, (fields, predicate) in refusals.items():
             with self.subTest(message), self.assertRaisesRegex(ValueError, message):
-                self.propose(add_fields)
+                self.agent.add_contract_fields(self.op(), 'library', predicate, fields, 'Fictional', ['stage', 'title'],
+                                               self.rev())
         with self.assertRaisesRegex(ValueError, 'no contract in force'):
-            self.agent.nominate_domain(self.op(), 'archive', 'Add a field', self.rev(),
-                                       add_fields={'loan': {'notice': 'string'}})
-        self.assertEqual(self.agent.discover_evolution('library')['candidates'], [])
+            self.agent.add_contract_fields(self.op(), 'archive', 'loan', {'notice': 'string'}, 'Fictional', [], self.rev())
+        self.assertNotIn('provisional_fields', self.contract())
 
-    def test_connections_that_cannot_propose_or_put_it_in_force(self):
+    def test_which_connections_may_add_and_review(self):
         with self.assertRaisesRegex(PermissionError, 'Workers'):
-            self.propose(engine=self.w)
-        candidate = self.propose()['candidate_id']
+            self.add(engine=self.w)
+        unattended = Evolution(self.root, writable=True, unattended=True)
+        field_id = self.add(engine=unattended)['added'][0]['field_id']  # like capture_claim: allowed, provisional
         approval = owner_word(self.core)
-        unattended_operator = Evolution(self.root, writable=True, can_execute=True, unattended=True)
-        for engine, message in ((self.agent, 'operator review profile'), (self.w, 'operator review profile'),
-                                (unattended_operator, 'needs the user present')):
+        for engine, message in ((unattended, 'needs the user present'), (self.w, 'Workers'),
+                                (Evolution(self.root), 'Read-only')):
             with self.subTest(message), self.assertRaisesRegex(PermissionError, message):
-                self.approve(candidate, engine=engine, **approval)
-        self.assertEqual(self.contract()['version'], 1)
+                self.review([{'field_id': field_id, 'decision': 'accept'}], engine=engine, **approval)
+        # An ordinary attended save connection is enough: no operator profile.
+        self.assertEqual(self.review([{'field_id': field_id, 'decision': 'accept'}], **approval)['versions'], {'library': 2})
 
-    def test_approval_needs_the_owners_saved_yes(self):
-        candidate = self.propose()['candidate_id']
-        with self.assertRaisesRegex(PermissionError, "needs the owner's yes"):
-            self.e.review_domain_change(self.op(), candidate, True, 'Looks fine', self.rev())
+    def test_review_needs_the_owners_saved_words_and_is_all_or_nothing(self):
+        ids = [row['field_id'] for row in self.add({'notice': LINK, 'desk_note': NOTE})['added']]
         approval = owner_word(self.core)
         record = self.core.record_feedback(operation_id='fb', domain='library', subject='loans', text='Fine.',
                                            sources=[self.source['source_id']],
                                            expected_revision=self.core.discover()['revision'])['result']['source_id']
         not_words = [{'source_id': record, 'revision': self.core.discover()['revision'], 'locator': 'line 1'}]
         with self.assertRaises(ValueError):
-            self.approve(candidate, approved_by=approval['approved_by'], approval_sources=not_words)
+            self.review([{'field_id': ids[0], 'decision': 'accept'}], approved_by=approval['approved_by'],
+                        approval_sources=not_words)
         with self.assertRaisesRegex(ValueError, 'entity handle'):
-            self.approve(candidate, approved_by='the user', approval_sources=approval['approval_sources'])
-        with self.assertRaisesRegex(ValueError, 'go with approve=true'):
-            self.e.review_domain_change(self.op(), candidate, False, 'No', self.rev(), **approval)
-        self.assertEqual(self.contract()['version'], 1)
-        # Declining needs no saved yes, and the same field can't be proposed again unchanged.
-        self.assertEqual(self.e.review_domain_change(self.op(), candidate, False, 'Not needed', self.rev())['result']['status'],
-                         'rejected')
-        with self.assertRaisesRegex(ValueError, 'owner declined this field: Not needed'):
-            self.propose()
+            self.review([{'field_id': ids[0], 'decision': 'accept'}], approved_by='the user',
+                        approval_sources=approval['approval_sources'])
+        with self.assertRaisesRegex(ValueError, 'Unknown field ID'):
+            self.review([{'field_id': ids[0], 'decision': 'accept'}, {'field_id': 'cf-missing', 'decision': 'reject'}],
+                        **approval)
+        with self.assertRaisesRegex(ValueError, 'distinct'):
+            self.review([{'field_id': ids[0], 'decision': 'keep'}], **approval)
+        contract = self.contract()
+        self.assertEqual((contract['version'], sorted(contract['provisional_fields']['loan'])), (1, ['desk_note', 'notice']))
 
-    def test_a_contract_change_meanwhile_supersedes_the_proposal(self):
-        first = self.propose()['candidate_id']
-        other = self.propose({'loan': {'desk_note': NOTE}})['candidate_id']
-        self.approve(other)
-        states = {c['candidate_id']: c['status'] for c in self.agent.discover_evolution('library')['candidates']}
-        self.assertEqual((states[first], states[other]), ('superseded', 'promoted'))
-        with self.assertRaisesRegex(ValueError, 'complete evaluation'):
-            self.approve(first)
-        # Proposed again on the new contract, it goes through; a rollback supersedes a waiting one.
-        again = self.propose()['candidate_id']
-        self.assertNotEqual(again, first)
-        self.e.rollback_domain(self.op(), 'library', 1, 'Back to the first contract', self.rev())
-        states = {c['candidate_id']: c['status'] for c in self.agent.discover_evolution('library')['candidates']}
-        self.assertEqual(states[again], 'superseded')
-        # Back on the first contract, the promoted field is a new proposal; the promoted candidate keeps its record.
-        revived = self.propose({'loan': {'desk_note': NOTE}})['candidate_id']
-        states = {c['candidate_id']: c['status'] for c in self.agent.discover_evolution('library')['candidates']}
-        self.assertNotIn(revived, (first, other))
-        self.assertEqual((states[other], states[revived]), ('promoted', 'awaiting_review'))
-        self.assertEqual(self.approve(revived)['version'], 3)
-
-    def test_withdrawing_the_owners_yes_keeps_the_contract_in_force(self):
+    def test_accepting_several_fields_writes_one_reviewed_version(self):
+        ids = [row['field_id'] for row in self.add({'notice': LINK, 'desk_note': NOTE})['added']]
+        self.update({'notice': self.notice()})
         approval = owner_word(self.core)
-        self.approve(self.propose()['candidate_id'], **approval)
+        result = self.review([{'field_id': i, 'decision': 'accept'} for i in ids], **approval)
+        self.assertEqual((result['versions'], [f['status'] for f in result['fields']]), ({'library': 2}, ['accepted'] * 2))
+        contract = self.contract()
+        self.assertEqual((contract['version'], contract['authority'], contract['approval'], contract['approved_by']),
+                         (2, 'owner_field_review', 'explicit', approval['approved_by']))
+        self.assertEqual(set(contract['contract']['predicates']['loan']['fields']), {'title', 'stage', 'notice', 'desk_note'})
+        self.assertNotIn('provisional_fields', contract)
+        self.assertNotIn('provisional_fields', self.read())
+        self.assertNotIn('fields_to_review', self.core.discover())
+        with self.assertRaisesRegex(ValueError, 'already accepted'):
+            self.review([{'field_id': ids[0], 'decision': 'reject'}])
+        # Rolling back to the first contract drops the reviewed fields like any other version.
+        self.e.rollback_domain(self.op(), 'library', 1, 'Back to the first contract', self.rev())
+        self.assertEqual(self.read()['reason'], 'object_fields')
+
+    def test_rejecting_a_field_keeps_claims_readable_and_saved_values(self):
+        ids = {row['field']: row['field_id'] for row in self.add({'notice': LINK, 'desk_note': NOTE})['added']}
+        self.update({'notice': self.notice()})
+        result = self.review([{'field_id': ids['notice'], 'decision': 'reject'},
+                              {'field_id': ids['desk_note'], 'decision': 'accept'}])
+        rejected = next(f for f in result['fields'] if f['field'] == 'notice')
+        self.assertEqual((rejected['status'], rejected['claims_holding_a_value']), ('rejected', 1))
+        self.assertIn('rejected_field', rejected['note'])
+        current = self.read()
+        self.assertEqual((current['reason'], current['value']['notice']), ('rejected_field', self.notice()))
+        self.assertEqual(self.contract()['rejected_fields'], {'loan': ['notice']})
+        self.assertNotIn('notice', self.contract()['contract']['predicates']['loan']['fields'])
+        # The claim's other fields still change; the rejected name can't be added again or set on a fitting claim.
+        self.assertEqual(self.update({'stage': 'ready'})['changed_fields'], ['stage'])
+        with self.assertRaisesRegex(ValueError, "owner rejected 'notice'"):
+            self.add({'notice': 'string'}, ['desk_note', 'stage', 'title'])
+        plain = self.agent.capture_claim(self.op(), 'library', 'Salt Road', 'loan', {'title': 'Salt Road', 'stage': 'lent'},
+                                         [self.source], self.rev())['result']['claim_id']
+        with self.assertRaisesRegex(ValueError, "the owner rejected notice on 'loan'"):
+            self.update({'notice': self.notice()}, claim=plain)
+
+    def test_withdrawing_the_owners_yes_keeps_the_accepted_fields_in_force(self):
+        approval = owner_word(self.core)
+        self.review([{'field_id': self.add()['added'][0]['field_id'], 'decision': 'accept'}], **approval)
         self.core.withdraw_input(self.op(), approval['approval_sources'][0]['source_id'], 'Fictional withdrawal',
                                  self.core.discover()['revision'])
         contract = self.contract()
         self.assertEqual((contract['version'], contract['approval'], contract['approval_evidence']), (2, 'explicit', 'withdrawn'))
         self.assertNotIn('approval_sources', contract)
-        self.assertIn('notice', contract['contract']['predicates']['loan']['fields'])
         self.assertEqual(self.update({'notice': self.notice()})['version'], 2)
+
+    def test_a_drafted_contract_must_keep_claims_that_use_a_provisional_field(self):
+        self.add({'desk_note': NOTE})
+        self.update({'desk_note': 'hold'})
+        self.agent.capture_claim(self.op(), 'library', 'Tidal Atlas', 'branch', 'North', [self.source], self.rev())
+        job = self.w.list_evolution_work()['eligible'][0]
+        attempt = self.w.claim_evolution_work(self.op(), job['work_id'])['result']['attempt']
+        without = {'predicates': {**LOAN['predicates'],
+                                  'branch': {'value_type': 'string', 'cardinality': 'one', 'temporal': False}}}
+        self.w.submit_evolution_result(self.op(), job['work_id'], attempt, {'contract': without, 'rationale': 'Fictional'})
+        candidate = self.agent.discover_evolution('library')['candidates'][-1]['candidate_id']
+        job = self.w.list_evolution_work()['eligible'][0]
+        attempt = self.w.claim_evolution_work(self.op(), job['work_id'])['result']['attempt']
+        validation = self.w.submit_evolution_result(self.op(), job['work_id'], attempt,
+                                                    {'candidate_id': candidate})['result']['validation']
+        self.assertEqual((validation['passed'], validation['lost_claim_ids']), (False, [self.claim]))
 
 
 if __name__ == '__main__':

@@ -95,8 +95,9 @@ def prepared(engine, state, claim, sources, changes, value, as_of, correction=Fa
         shown, issue = projected(claim | {'value': after}, contract)
         if issue:
             import evolution_fields
-            undeclared = evolution_fields.refusal(state, claim['domain'], shown['predicate'],
-                                                  contract['predicates'].get(shown['predicate']), shown['value'])
+            undeclared = evolution_fields.refusal(engine._active(state, claim['domain']), claim['domain'],
+                                                  shown['predicate'], contract['predicates'].get(shown['predicate']),
+                                                  shown['value'])
             if undeclared:
                 raise ValueError(undeclared)
             raise ValueError(f"This change does not fit the {claim['domain']} contract ({ISSUES.get(issue, issue)}). "
