@@ -35,11 +35,14 @@ gizmo-core quickstart [--workspace PATH] [--json]
 2. If that folder is already a Gizmo workspace, it reuses it without changing its files or permissions
    (if the folder is readable by others, the output says so and how to make it private). For a PostgreSQL
    workspace (`postgres.json`), the variable its `dsn_env` names (by default `GIZMO_POSTGRES_DSN`) must be
-   set in the shell, and the printed configuration passes it to the app as `env`. Quickstart reads the
-   connection string the way libpq does, in keyword or `postgresql://` form, and refuses one that holds a
-   `password`, an `sslpassword` or a password in the URI, or that it can't read: keep the password in a
-   libpq password or service file instead. Only that one variable reaches the app, so a password in
-   `PGPASSWORD` doesn't; the output notes this when `PGPASSWORD` is set. Otherwise it
+   set in the shell, and the workspace needs the PostgreSQL driver (the `[postgres]` extra, see
+   [Install](#install)). Quickstart never prints the connection string itself, so whatever it holds stays
+   out of the output: the JSON configuration has `env` with a placeholder,
+   `"GIZMO_POSTGRES_DSN": "<the value of GIZMO_POSTGRES_DSN in your shell>"`, to replace with the value,
+   and the Claude Code command passes `--env=GIZMO_POSTGRES_DSN="$GIZMO_POSTGRES_DSN"`, which your shell
+   fills in when you run it there. Only that one variable reaches the app, so a password in `PGPASSWORD`
+   doesn't; the output notes this when `PGPASSWORD` is set. A libpq password or service file keeps the
+   password out of the connection string altogether. Otherwise it
    refuses a folder that isn't empty, a path that isn't a folder, and any path inside a Git repository (a
    work tree, a `.git` folder or a bare repository), so workspace records can't end up committed or pushed
    with other code.
@@ -53,7 +56,8 @@ gizmo-core quickstart [--workspace PATH] [--json]
    in the app.
 5. Prints the client configuration (below). With `--json` it prints one object instead: `ok`, `workspace`,
    `status` (`created` or `existing`), `store`, `revision`, `version`, `command`, `args`, `env`,
-   `mcp_servers`, `claude_code` and `notes` (a list, usually empty). On failure it exits 1 with `{"ok": false, "error": ...}`, and the error
+   `mcp_servers`, `claude_code` and `notes` (a list of things to act on, such as replacing a placeholder;
+   usually empty). On failure it exits 1 with `{"ok": false, "error": ...}`, and the error
    says what to do. A refused folder is left as it was.
 
 It never prompts and is safe to run again; run it any time to print the configuration again.
@@ -112,8 +116,8 @@ cite and correct.
 2. Check the new workspace: `gizmo-core --workspace NEW call get_backend_identity` reports
    `"backend": "postgresql"`.
 3. With the connection variable set in the shell, run `gizmo-core quickstart --workspace NEW` to check the
-   workspace and print a configuration that passes the variable to the app, then update each app and
-   restart it.
+   workspace and print the configuration, then update each app (replacing the connection string
+   placeholder with its value) and restart it.
 
 There is no importer from a Git workspace to PostgreSQL yet, so records saved in the first-try workspace
 stay there. It keeps working and stays readable: connect it read-only (leave out `--write`) to look things

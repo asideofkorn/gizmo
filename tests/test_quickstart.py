@@ -1,6 +1,8 @@
 """The first-run path: `gizmo-core quickstart`, then an MCP client saves a fact and gets it back cited."""
 import asyncio
-from contextlib import redirect_stdout
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
+import importlib
+import importlib.util
 import io
 import json
 import os
@@ -54,6 +56,14 @@ def save_and_cite(command, args, env):
             assert not context.isError, context.content
             return source_id, context.structuredContent
     return asyncio.run(run())
+
+
+def expand_claude_code(line, env):
+    """The arguments `claude` would get from the printed Claude Code command, run by a shell with env."""
+    assert line.startswith("claude mcp add "), line
+    shown = subprocess.run(["sh", "-c", "printf '%s\\0' " + line.removeprefix("claude mcp add ")],
+                           capture_output=True, text=True, env=env, check=True).stdout
+    return shown.split("\0")[:-1]
 
 
 class QuickstartTests(unittest.TestCase):
@@ -151,10 +161,8 @@ class QuickstartTests(unittest.TestCase):
         (folder / "postgres.json").write_text(json.dumps({"workspace": "synthetic", "dsn_env": "QS_FICTIONAL_DSN"}))
         error = self.refusal("--workspace", str(folder))
         self.assertIn("Set QS_FICTIONAL_DSN in this shell", error)
-        error = self.refusal("--workspace", str(folder),
-                             env={**self.env, "QS_FICTIONAL_DSN": "host=/nowhere dbname=x password=fictional"})
-        self.assertIn("won't print it", error)
-        self.assertNotIn("password=fictional", error)
+        (folder / "postgres.json").write_text(json.dumps({"workspace": "synthetic", "dsn_env": "X; rm -rf ~"}))
+        self.assertIn("isn't an environment variable name", self.refusal("--workspace", str(folder)))
         self.assertEqual(stat.S_IMODE(folder.stat().st_mode), 0o755)
 
     @unittest.skipUnless(os.environ.get("GIZMO_TEST_PG_DSN"), "needs GIZMO_TEST_PG_DSN")
@@ -172,9 +180,11 @@ class QuickstartTests(unittest.TestCase):
         report = json.loads(done.stdout)
         self.assertEqual((report["status"], report["store"]), ("existing", "postgresql"))
         server = report["mcp_servers"]["mcpServers"]["gizmo"]
-        self.assertEqual(server["env"], {"QS_TEST_DSN": dsn})
-        self.assertEqual(shlex.split(report["claude_code"])[3:5], ["gizmo", f"--env=QS_TEST_DSN={dsn}"])
-        app_env = {k: v for k, v in self.env.items() if k != "QS_TEST_DSN"} | server["env"]
+        self.assertEqual(server["env"], {"QS_TEST_DSN": "<the value of QS_TEST_DSN in your shell>"})
+        self.assertNotIn(dsn, done.stdout)
+        self.assertEqual(expand_claude_code(report["claude_code"], env)[:2], ["gizmo", f"--env=QS_TEST_DSN={dsn}"])
+        # The person replaces the placeholder with the value, as the output tells them to.
+        app_env = {k: v for k, v in self.env.items() if k != "QS_TEST_DSN"} | {"QS_TEST_DSN": dsn}
         source_id, context = save_and_cite(server["command"], server["args"], app_env)
         self.assertIn(source_id, [match.get("source_id") for match in context["matches"]])
 
@@ -287,51 +297,81 @@ class QuickstartTests(unittest.TestCase):
         self.assertIn("readable by others (mode 750)", human.stdout)
         self.assertEqual(snapshot(), before)
 
-    def run_in_process(self, folder, dsn, extra_env=None):
-        """quickstart's main() on a PostgreSQL folder, with the database check stubbed (no server needed)."""
+    def run_in_process(self, folder, dsn, *args, extra_env=None, stub_check=True, modules=None):
+        """quickstart's main() on a PostgreSQL folder; stub_check skips the database (no server needed)."""
         quickstart_module = gizmo_core.load("quickstart")
+        # Import the driver before sys.modules is patched, so restoring it can't leave a second copy whose
+        # exception classes the store's handlers don't match.
+        importlib.util.find_spec("psycopg") and importlib.import_module("psycopg")
         env = {**self.env, "QS_FICTIONAL_DSN": dsn, **(extra_env or {})}
-        out = io.StringIO()
-        with mock.patch.object(quickstart_module, "_check", return_value="fictional-revision"), \
-                mock.patch.dict(os.environ, env, clear=True), redirect_stdout(out):
+        out, err = io.StringIO(), io.StringIO()
+        with ExitStack() as stack:
+            if stub_check:
+                stack.enter_context(mock.patch.object(quickstart_module, "_check", return_value="fictional-revision"))
+            stack.enter_context(mock.patch.dict(sys.modules, modules or {}))
+            stack.enter_context(mock.patch.dict(os.environ, env, clear=True))
+            stack.enter_context(redirect_stdout(out))
+            stack.enter_context(redirect_stderr(err))
             try:
-                quickstart_module.main(["--json", "--workspace", str(folder)])
+                quickstart_module.main([*args, "--workspace", str(folder)])
                 code = 0
             except SystemExit as exc:
                 code = exc.code
-        return code, out.getvalue()
+        return code, out.getvalue() + err.getvalue()
 
-    def test_connection_strings_are_parsed_for_secrets(self):
+    def postgres_folder(self):
         folder = self.root / "pg"
         folder.mkdir()
         os.chmod(folder, 0o755)
         (folder / "postgres.json").write_text(json.dumps({"workspace": "synthetic", "dsn_env": "QS_FICTIONAL_DSN"}))
-        secret = "fictional-s3cret"
-        refused = [f"postgresql://gizmo:{secret}@localhost/x", f"postgres://gizmo:{secret}@h1,h2/x",
-                   f"postgresql://localhost/x?password={secret}", f"postgresql:///x?host=/tmp&sslpassword={secret}",
-                   f"postgresql:///x?pass%77ord={secret}", f"host=/tmp password = '{secret} x'",
-                   f"host=/tmp sslpassword={secret}", f"PASSWORD={secret}", secret, f"host=/tmp {secret}"]
-        for dsn in refused:
+        return folder
+
+    def test_the_connection_string_is_never_printed(self):
+        folder = self.postgres_folder()
+        secret = "Fict-s3cret"
+        awkward = [f"postgresql://gizmo:pa?ss{secret}@127.0.0.1:1/x", f"postgresql://gizmo:pa#ss{secret}@127.0.0.1:1/x",
+                   f"postgresql://gizmo:pa%40{secret}@127.0.0.1:1/x", f"postgresql://gi@zmo:{secret}@127.0.0.1:1/x",
+                   f"postgresql://gizmo:{secret}@127.0.0.1:1,127.0.0.1:2/x", f"postgresql://gizmo:@127.0.0.1:1/{secret}",
+                   f"postgresql://127.0.0.1:1/x?password={secret}", f"postgresql:///x?host=/nowhere&sslpassword={secret}",
+                   f"host=/nowhere password='{secret} with spaces' dbname=x", f"host=/nowhere password='it\\'s {secret}'",
+                   f"host=/nowhere password= dbname={secret}", f"host=/nowhere passfile=/nowhere/{secret} dbname=x",
+                   f"service={secret}", f"host=/nowhere sslpassword={secret}", f"PASSWORD={secret}", secret,
+                   f'host="/no where" password="{secret}" $(true) `true`']
+        placeholder = {"QS_FICTIONAL_DSN": "<the value of QS_FICTIONAL_DSN in your shell>"}
+        for dsn in awkward:
             with self.subTest(dsn=dsn):
-                code, out = self.run_in_process(folder, dsn)
-                self.assertEqual(code, 1, out)
-                self.assertFalse(json.loads(out)["ok"])
+                code, out = self.run_in_process(folder, dsn, "--json")
+                self.assertEqual(code, 0, out)
                 self.assertNotIn(secret, out)
-        accepted = ["host=/tmp dbname=passwords", "host=/tmp user='password reset' dbname=x",
-                    "postgresql:///passwords?host=/tmp", "postgresql://gizmo@localhost/x", "service=fictional",
-                    "postgresql://gizmo:@localhost/x"]
-        for dsn in accepted:
-            with self.subTest(dsn=dsn):
+                report = json.loads(out)
+                self.assertEqual(report["mcp_servers"]["mcpServers"]["gizmo"]["env"], placeholder)
+                self.assertIn("quickstart never prints it", " ".join(report["notes"]))
+                # Run where the variable is set, the Claude Code command passes the exact value.
+                expanded = expand_claude_code(report["claude_code"], {**self.env, "QS_FICTIONAL_DSN": dsn})
+                self.assertEqual(expanded[:2], ["gizmo", f"--env=QS_FICTIONAL_DSN={dsn}"])
                 code, out = self.run_in_process(folder, dsn)
                 self.assertEqual(code, 0, out)
-                report = json.loads(out)
-                self.assertEqual(report["mcp_servers"]["mcpServers"]["gizmo"]["env"], {"QS_FICTIONAL_DSN": dsn})
-        # A password in PGPASSWORD is never printed; the output says the app won't get it.
-        code, out = self.run_in_process(folder, "service=fictional", {"PGPASSWORD": secret})
+                self.assertNotIn(secret, out)
+                self.assertIn("<the value of QS_FICTIONAL_DSN in your shell>", out)
+                # And when the database check really runs and fails, its error doesn't carry the string either.
+                for args in (["--json"], []):
+                    code, out = self.run_in_process(folder, dsn, *args, stub_check=False)
+                    self.assertEqual(code, 1, out)
+                    self.assertNotIn(secret, out)
+                    self.assertNotIn("Traceback", out)
+        # PGPASSWORD's value isn't printed either; the output says the app won't get it.
+        code, out = self.run_in_process(folder, "service=fictional", "--json", extra_env={"PGPASSWORD": secret})
         self.assertEqual(code, 0, out)
         self.assertNotIn(secret, out)
         self.assertIn("PGPASSWORD is set", " ".join(json.loads(out)["notes"]))
         self.assertEqual(stat.S_IMODE(folder.stat().st_mode), 0o755)  # reused without a chmod
+
+    def test_a_postgres_workspace_without_the_driver_gets_advice(self):
+        folder = self.postgres_folder()
+        code, out = self.run_in_process(folder, "host=/nowhere dbname=x", "--json", stub_check=False,
+                                        modules={"psycopg": None})
+        self.assertEqual(code, 1, out)
+        self.assertIn("gizmo-core[postgres]", json.loads(out)["error"])
 
     def test_messages_fit_the_situation(self):
         subprocess.run(["git", "init", "-q", str(self.home)], check=True, env=self.env)

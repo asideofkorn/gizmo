@@ -19,7 +19,6 @@ import stat
 import subprocess
 import sys
 import tempfile
-from urllib.parse import unquote
 
 from core_version import DESCRIPTION
 
@@ -88,54 +87,14 @@ POSTGRES_HELP = ("See https://github.com/asideofkorn/gizmo/blob/main/POSTGRES.md
                  "folder for a first-try workspace that needs no database.")
 
 
-# Connection parameters that carry a secret. libpq reads both from a keyword string or a URI query.
-SECRET_PARAMETERS = {"password", "sslpassword"}
+def placeholder(variable):
+    """What the printed configuration holds in place of a connection string. The value itself is never
+    printed, so a password in it can't reach the output whatever form the string takes."""
+    return f"<the value of {variable} in your shell>"
 
 
-def _keyword_parameters(dsn):
-    """The parameter names in a libpq keyword/value connection string, or None if it doesn't parse."""
-    names, i, size = [], 0, len(dsn)
-    while True:
-        while i < size and dsn[i].isspace():
-            i += 1
-        if i == size:
-            return names
-        match = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)\s*=\s*").match(dsn, i)
-        if not match:
-            return None
-        names.append(match.group(1).lower())
-        i = match.end()
-        if i < size and dsn[i] == "'":
-            i += 1
-            while i < size and dsn[i] != "'":
-                i += 2 if dsn[i] == "\\" else 1
-            if i >= size:
-                return None
-            i += 1
-        else:
-            while i < size and not dsn[i].isspace():
-                i += 2 if dsn[i] == "\\" else 1
-
-
-def _secrets_in(dsn):
-    """Which secrets a connection string holds, as libpq would read it; None if it isn't one libpq reads."""
-    scheme, sep, rest = dsn.partition("://")
-    if sep and scheme.lower() in {"postgresql", "postgres"}:
-        authority = re.split(r"[/?]", rest, maxsplit=1)[0]
-        found = []
-        if "@" in authority and authority.rsplit("@", 1)[0].partition(":")[2]:
-            found.append("a password before the @")
-        query = rest.partition("?")[2]
-        for pair in filter(None, query.split("&")):
-            if unquote(pair.partition("=")[0]).lower() in SECRET_PARAMETERS:
-                found.append(unquote(pair.partition("=")[0]).lower())
-        return found
-    names = _keyword_parameters(dsn)
-    return None if not names else [name for name in names if name in SECRET_PARAMETERS]
-
-
-def _postgres_environment(path):
-    """The environment an app needs to start the server on this PostgreSQL workspace: its DSN variable."""
+def _postgres_variable(path):
+    """The variable that holds this PostgreSQL workspace's connection string, checked to be set."""
     try:
         config = json.loads((path / "postgres.json").read_text())
     except (OSError, ValueError) as exc:
@@ -145,21 +104,14 @@ def _postgres_environment(path):
         raise SetupError(f"{path}/postgres.json is not a Gizmo PostgreSQL workspace configuration (it names no "
                          "workspace). " + POSTGRES_HELP)
     variable = config.get("dsn_env", "GIZMO_POSTGRES_DSN")
-    dsn = os.environ.get(variable) if isinstance(variable, str) else None
-    if not dsn:
+    if not isinstance(variable, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", variable):
+        raise SetupError(f"{path}/postgres.json names a dsn_env that isn't an environment variable name. "
+                         + POSTGRES_HELP)
+    if not os.environ.get(variable):
         raise SetupError(f"{path} is a PostgreSQL workspace, and the app will need its connection string. Set "
                          f"{variable} in this shell, as POSTGRES.md shows, and run quickstart again so it can "
-                         "check the workspace and print a configuration that passes it on.")
-    secrets = _secrets_in(dsn)
-    if secrets is None:
-        raise SetupError(f"{variable} doesn't hold a connection string quickstart can read (keyword=value pairs "
-                         "or a postgresql:// URI), so it won't print it into an app's configuration. Fix "
-                         f"{variable} and run quickstart again.")
-    if secrets:
-        raise SetupError(f"{variable} holds a secret ({', '.join(secrets)}), and quickstart won't print it into "
-                         "an app's configuration. Keep the password in a libpq password file or service file and "
-                         "leave it out of the connection string, then run quickstart again.")
-    return {variable: dsn}
+                         "check the workspace.")
+    return variable
 
 
 def _is_workspace(path):
@@ -253,6 +205,11 @@ def _check(path):
     from core import Core
     try:
         return Core(path, writable=True).discover()["revision"]
+    except ImportError as exc:
+        raise SetupError(f"{path} is a PostgreSQL workspace, and this install has no PostgreSQL driver ({exc}). "
+                         "Install Gizmo with the postgres extra (pipx install --force "
+                         "'gizmo-core[postgres] @ git+https://github.com/asideofkorn/gizmo') and run quickstart "
+                         "again. Nothing was changed.") from exc
     except (ValueError, PermissionError, OSError) as exc:
         raise SetupError(f"{path} didn't open as a writable Gizmo workspace: {exc}. Nothing was changed. "
                          "Fix that, or pass --workspace with a new folder.") from exc
@@ -268,16 +225,19 @@ def _command():
     return str(Path(sys.argv[0]).absolute())
 
 
-def client_config(workspace, environment=None):
+def client_config(workspace, variables=()):
+    """The configuration to paste. A connection variable appears by name only: the JSON holds a placeholder
+    for the person to replace, and the Claude Code command expands it from their shell when they run it."""
     command = _command()
     args = ["--workspace", str(workspace), "--write", "serve"]
-    environment = environment or {}
+    environment = {name: placeholder(name) for name in variables}
     server = {"command": command, "args": args, **({"env": environment} if environment else {})}
     # The name comes before --env, whose values run up to the `--` that ends Claude Code's own options.
-    claude = ["claude", "mcp", "add", "gizmo", *[f"--env={name}={value}" for name, value in environment.items()],
-              "--", command, *args]
+    # Variable names are checked identifiers, so "$NAME" is safe to leave for the shell.
+    claude = " ".join([shlex.join(["claude", "mcp", "add", "gizmo"]),
+                       *[f'--env={name}="${name}"' for name in variables], "--", shlex.join([command, *args])])
     return {"command": command, "args": args, "env": environment,
-            "mcp_servers": {"mcpServers": {"gizmo": server}}, "claude_code": shlex.join(claude)}
+            "mcp_servers": {"mcpServers": {"gizmo": server}}, "claude_code": claude}
 
 
 def main(argv=None):
@@ -291,7 +251,7 @@ def main(argv=None):
     workspace = (args.workspace or default_workspace()).expanduser().resolve()
     try:
         status = prepare(workspace)
-        environment = _postgres_environment(workspace) if (workspace / "postgres.json").is_file() else {}
+        variables = [_postgres_variable(workspace)] if (workspace / "postgres.json").is_file() else []
         revision = _check(workspace)
     except (SetupError, OSError) as exc:
         message = str(exc) if isinstance(exc, SetupError) else (
@@ -300,15 +260,19 @@ def main(argv=None):
             print(json.dumps({"ok": False, "error": message}))
             raise SystemExit(1)
         parser.exit(1, f"gizmo-core quickstart: {message}\n")
-    store = "postgresql" if environment else "git"
-    config = client_config(workspace, environment)
+    store = "postgresql" if variables else "git"
+    config = client_config(workspace, variables)
     mode = stat.S_IMODE(workspace.stat().st_mode)
     notes = []
     if mode & 0o077:
         notes.append(f"The workspace folder is readable by others (mode {mode:o}); quickstart leaves an existing "
                      f"workspace as it is. To make it private: chmod 700 {shlex.quote(str(workspace))}")
-    if environment and os.environ.get("PGPASSWORD"):
-        notes.append(f"PGPASSWORD is set in this shell, and the configuration passes only {next(iter(environment))} "
+    for name in variables:
+        notes.append(f"Replace {placeholder(name)} in the JSON with your connection string, the value of {name} "
+                     f"(quickstart never prints it). The Claude Code command reads {name} from your shell, so run "
+                     "it where that is set.")
+    if variables and os.environ.get("PGPASSWORD"):
+        notes.append(f"PGPASSWORD is set in this shell, and the configuration passes only {variables[0]} "
                      "to the app. If the database needs that password, put it in a libpq password file.")
     if args.json:
         print(json.dumps({"ok": True, "workspace": str(workspace), "status": status, "store": store,
