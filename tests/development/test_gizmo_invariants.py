@@ -14,6 +14,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
+import fixtures
 import gizmo_core
 import gizmo_invariants
 import test_postgres_runtime
@@ -135,6 +136,70 @@ class InvariantTests(test_standing_approval.Fixture, unittest.TestCase):
         self.observe('Fictional finding about the lamp check', [task])
         code, out = self.run_main('check')
         self.assertEqual((code, json.loads(out)['checked']['records']), (0, 4))
+
+    def seed_domain_files(self):
+        """The fictional inventory and recipe files of fixtures.synthetic_workspace, written through the store."""
+        with TemporaryDirectory() as folder, patch.object(fixtures, '_git'), patch.object(fixtures, '_commit'):
+            seeded = fixtures.synthetic_workspace(Path(folder), 'fixture')
+            files = {str(path.relative_to(seeded)): path.read_bytes() for path in sorted(seeded.rglob('*'))
+                     if path.is_file() and path.name != '.gizmo-workspace'}
+
+        def apply(state, revision):
+            for path, raw in files.items():
+                state.write_bytes(path, raw)
+            return {'files': len(files)}
+        self.core.store.transact(self.op(), {'tool': 'fixture_seed'}, self.core.discover()['revision'], apply)
+
+    def every_kind_of_reference(self, include_dependents):
+        """For every kind of reference a record can cite, a record citing only that, then the input withdrawn.
+
+        Returns {kind: (invariant reported, withheld)} for each citing record, and the same for two claims.
+        """
+        self.seed_domain_files()
+        note = self.note('The globe stand creaks.')
+        observed = self.observe('Fictional finding about the globe stand', [note['source_id']])
+        task = self.core.capture_task(self.op(), note['source_id'], note['revision'], 'Fictional stand check',
+                                      self.core.discover()['revision'])['result']['task_id']
+        cited = {'input': note['source_id'], 'record': observed['source_id'], 'task': task,
+                 'inventory_item': 'cup', 'inventory_location': 'shelf-a', 'recipe': 'soup@r1',
+                 'url': 'https://example.invalid/globe', 'external': 'external:fictional-ticket-2'}
+        records = {kind: self.observe(f'Fictional finding citing a {kind}', [source])['source_id']
+                   for kind, source in cited.items()}
+        records['observation_of_the_input'] = observed['source_id']
+        claims = {kind: self.agent.capture_claim(self.op(), 'library', f'Globe {kind}', 'loan',
+                                                 test_standing_approval.VALUE, [binding], self.rev())['result']['claim_id']
+                  for kind, binding in (('input', note), ('record', observed))}
+        code, out = self.run_main('check')
+        self.assertEqual((code, json.loads(out)['violations']), (0, 0))
+        self.core.withdraw_input(self.op(), note['source_id'], 'Fictional withdrawal', self.core.discover()['revision'],
+                                 include_dependents=include_dependents)
+        core, evolution, _ = self.state()
+        result, sources = self.result(core, evolution), gizmo_invariants.Sources(core, *self.extra)
+        reported = {v['id']: v['invariant'] for v in result['details']}
+        self.assertEqual(len(reported), len(result['details']))
+        outcome = {kind: (reported.get(record), record in sources.withheld) for kind, record in records.items()
+                   if record in core['events']}
+        outcome.update({'claim_' + kind: (reported.get(claim), sources.claim(
+            evolution['claims'][claim]['versions'][-1]['sources'][0]) != 'live') for kind, claim in claims.items()})
+        self.assertEqual(set(reported) - set(records.values()), set())  # nothing else in the workspace is reported
+        return outcome
+
+    def test_every_kind_of_reference_after_its_input_is_withdrawn(self):
+        only = ('not_only_withdrawn', True)
+        self.assertEqual(self.every_kind_of_reference(include_dependents=False), {
+            'input': only, 'record': only, 'task': only, 'observation_of_the_input': only,
+            'inventory_item': (None, False), 'inventory_location': (None, False), 'recipe': (None, False),
+            'url': (None, False), 'external': (None, False),
+            'claim_input': (None, True), 'claim_record': (None, True)})
+
+    def test_every_kind_of_reference_after_its_input_and_dependents_are_withdrawn(self):
+        only = ('not_only_withdrawn', True)
+        # The records citing the input and the task go with it; what cites them is left resting on tombstones.
+        self.assertEqual(self.every_kind_of_reference(include_dependents=True), {
+            'record': only, 'task': only,
+            'inventory_item': (None, False), 'inventory_location': (None, False), 'recipe': (None, False),
+            'url': (None, False), 'external': (None, False),
+            'claim_input': (None, True), 'claim_record': (None, True)})
 
     def test_standing_evidence_on_a_withheld_record_is_not_missing(self):
         core, evolution, _ = self.state()

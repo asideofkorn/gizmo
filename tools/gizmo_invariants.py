@@ -22,18 +22,20 @@ to withdraw them too, so not_only_withdrawn can break in normal use. This reads 
 so a bug, an older release, a restore or a hand edit can't leave a violation unnoticed.
 
 What it reads, so both backends give the same answers: the reader's view of Core on PostgreSQL leaves out every
-record that cites a withdrawn or reader-denied source, directly or through another record, while the Git store
-and evolution state on either backend leave nothing out. A check of that view could never find a record resting
-on withdrawn sources, and would mistake a claim citing a hidden record for one citing nothing. So on PostgreSQL
-this reads, through the reader connection and read-only, the stored Core inputs, records and withdrawal
-tombstones, keeping only the fields the checks need (IDs, kinds, sources, domains, approval, dates, input type,
-coverage and author), plus the store's set of sources denied to the reader. The Git store's state is already
-that. From there both backends follow the same rules: a record is withheld when it cites a withdrawn or denied
-source or a withheld record. A record whose every resolving source is withdrawn, or rests only on withdrawn
-sources itself, breaks not_only_withdrawn. A claim or standing-rule evidence citing a withheld record or denied
-source still resolves. A claim resting on any withdrawn, denied or withheld source is not a violation: it is
-counted as withheld (PostgreSQL reads withhold it). A claim that still rests on a correction saved before
-approval levels recorded no sources; it is counted as needing a relabel.
+record and task that cites a withdrawn or reader-denied source, directly or through another record, while the
+Git store and evolution state on either backend leave nothing out. So every Core lookup is made against what is
+stored. On PostgreSQL this reads, through the reader connection and read-only, the stored Core inputs, records,
+tasks and withdrawal tombstones, keeping only the fields the checks need (IDs, kinds, sources, a task's input,
+domains, approval, dates, input type, coverage and author), plus the store's set of sources denied to the reader.
+The Git store's state is already that. Inventory and recipe tables, and tasks still kept as pending inventory
+observations, are files; the reader's filter leaves files alone, so they are read from the reader's view on both
+backends. From there both backends follow the same rules, with the hidden set worked out once: a record or task
+is withheld when it cites a withdrawn or denied source or a withheld record or task. A record whose every
+resolving source is withdrawn, or rests only on withdrawn sources itself (a task rests on its input), breaks
+not_only_withdrawn. A claim or standing-rule evidence citing a withheld record or denied source still resolves.
+A claim resting on any withdrawn, denied or withheld source is not a violation: it is counted as withheld
+(PostgreSQL reads withhold it). A claim that still rests on a correction saved before approval levels recorded no
+sources; it is counted as needing a relabel.
 
 sample draws a seeded random sample of the changes made at the agent's own approval level (claim versions and
 claim changes at level none, and Core records that carry no approval of the owner's) on or after --since, for a
@@ -81,10 +83,11 @@ def _runtime():
 
 
 # ---- reading -----------------------------------------------------------------------------------------------
-STORED = ("inputs", "events", "withdrawn_inputs", "withdrawn_records")
+STORED = ("inputs", "events", "personal_tasks", "withdrawn_inputs", "withdrawn_records")
 # The only fields the checks and the sample read; everything else, record text included, is dropped on reading.
 FIELDS = {"inputs": ("type", "coverage", "author"),
-          "events": ("kind", "sources", "superseded_by", "saved_at", "domain", "status", "approval")}
+          "events": ("kind", "sources", "superseded_by", "saved_at", "domain", "status", "approval"),
+          "personal_tasks": ("source_id",)}
 
 
 def load(workspace):
@@ -129,8 +132,14 @@ def assemble(module, stored, visible, revision, denied, evolution):
 
 
 def _domain_sources(module, core, visible, revision):
-    """Sources a record may cite that live in a domain's own files, as Core resolves them when it saves one."""
-    quick = set(core.get("inputs", {})) | set(core.get("events", {}))
+    """Sources a record may cite that live in a domain's own files, as Core resolves them when it saves one.
+
+    Inventory items, locations and observations, recipe revisions, and tasks still kept as pending inventory
+    observations are files, not Core records. The PostgreSQL reader's filter leaves files alone (it refuses only
+    a path bound to a withdrawn or denied input, which these never are), so reading them from the reader's view
+    reads what is stored, on both backends. Tasks saved as Core records come from the stored rows instead.
+    """
+    quick = set(core.get("inputs", {})) | set(core.get("events", {})) | set(core.get("personal_tasks", {}))
     unknown = {source for row in core.get("events", {}).values() for source in row.get("sources") or []
                if isinstance(source, str) and source not in quick and not URL.match(source) and not EXTERNAL.match(source)}
     if not unknown:
@@ -181,6 +190,10 @@ class Sources:
     def __init__(self, core, domain_sources=frozenset(), denied=frozenset()):
         self.core, self.domain_sources, self.denied = core, frozenset(domain_sources), frozenset(denied)
         self.events = core.get("events", {})
+        # What each stored Core record cites: a record its sources, a task the input it came from.
+        self.cites = {**{key: [s for s in row.get("sources") or [] if isinstance(s, str)] for key, row in self.events.items()},
+                      **{key: [row["source_id"]] if isinstance(row.get("source_id"), str) else []
+                         for key, row in core.get("personal_tasks", {}).items()}}
         self.tombstones = set(core.get("withdrawn_inputs", {})) | set(core.get("withdrawn_records", {}))
         self.withheld = self._reach(self.tombstones | self.denied)
         self.only_withdrawn = self._resting_on(self.tombstones)
@@ -190,15 +203,14 @@ class Sources:
 
     def resolves(self, source):
         return isinstance(source, str) and (
-            source in self.tombstones or source in self.denied or self.stored(source)
+            source in self.tombstones or source in self.denied or source in self.cites or self.stored(source)
             or source in self.domain_sources or bool(URL.match(source) or EXTERNAL.match(source)))
 
     def _reach(self, start):
         """start, and every record citing one of them, directly or through another record: what reads withhold."""
         reached = set(start)
         while True:
-            more = {key for key, row in self.events.items() if key not in reached
-                    and any(isinstance(s, str) and s in reached for s in row.get("sources") or [])}
+            more = {key for key, cited in self.cites.items() if key not in reached and set(cited) & reached}
             if not more:
                 return reached
             reached |= more
@@ -208,8 +220,8 @@ class Sources:
         reached = set(start)
         while True:
             more = set()
-            for key, row in self.events.items():
-                resolving = [s for s in row.get("sources") or [] if self.resolves(s)]
+            for key, cited in self.cites.items():
+                resolving = [s for s in cited if self.resolves(s)]
                 if key not in reached and resolving and all(s in reached for s in resolving):
                     more.add(key)
             if not more:
