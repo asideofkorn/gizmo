@@ -309,6 +309,10 @@ def review(engine, state, decisions, reason, approved_by, approval_sources):
                                      'provisional one can only be rolled back.')
                 contract['predicates'][row['predicate']] = copy.deepcopy(row['type'])
                 continue
+            if spec is None and any(other['kind'] == PREDICATE and other['predicate'] == row['predicate']
+                                    for other in rows(state, domain, PROVISIONAL)):
+                raise ValueError(f'{row["field"]!r} is on {row["predicate"]!r}, which is itself provisional. Confirm '
+                                 'the predicate in the same review, or confirm the field later.')
             if not spec or spec['value_type'] != 'object':
                 raise ValueError(f'The {domain} contract no longer has {row["predicate"]!r} as an object predicate, so '
                                  f'{row["field"]!r} can only be rolled back.')
@@ -332,6 +336,13 @@ def review(engine, state, decisions, reason, approved_by, approval_sources):
             'domain': domain, 'version': number, 'approval': approval_levels.EXPLICIT, 'approved_by': approved_by,
             'approval_sources': copy.deepcopy(approval_sources), 'addition_ids': ids, 'recorded_at': now()}
         versions[domain] = number
+    # Rolling back a provisional predicate rolls back the provisional fields added to it, so none is left over.
+    chosen = {row['addition_id'] for row, _ in found}
+    for row, decision in list(found):
+        if row['kind'] == PREDICATE and decision == 'roll_back':
+            found.extend((other, 'roll_back') for other in rows(state, row['domain'], PROVISIONAL)
+                         if other['kind'] == FIELD and other['predicate'] == row['predicate']
+                         and other['addition_id'] not in chosen)
     results = []
     for row, decision in found:
         status = CONFIRMED if decision == 'confirm' else ROLLED_BACK

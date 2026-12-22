@@ -140,6 +140,17 @@ class ContractAdditionTests(unittest.TestCase):
         self.add({'note': NOTE}, existing=['mark', 'room'], predicate='shelf')
         self.assertIn('note', self.contract()['provisional_fields']['shelf'])
 
+    def test_fields_on_a_provisional_predicate_follow_its_review(self):
+        shelf = self.add_shelf()['added'][0]['addition_id']
+        note = self.add({'note': NOTE}, existing=['mark', 'room'], predicate='shelf')['added'][0]['addition_id']
+        with self.assertRaisesRegex(ValueError, 'itself provisional'):
+            self.review([{'addition_id': note, 'decision': 'confirm'}])
+        result = self.review([{'addition_id': shelf, 'decision': 'roll_back'}])
+        self.assertEqual(sorted((a['kind'], a['status']) for a in result['additions']),
+                         [('field', 'rolled_back'), ('predicate', 'rolled_back')])
+        states = self.e.store.read()[1]['contract_additions']
+        self.assertEqual({row['status'] for row in states.values()}, {'rolled_back'})
+
     def test_a_retry_with_the_same_operation_id_is_idempotent(self):
         first = self.add(operation_id='op-addition-retry')
         again = self.add(operation_id='op-addition-retry')
