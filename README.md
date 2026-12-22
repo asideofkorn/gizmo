@@ -2,7 +2,7 @@
 
 Gizmo gives AI agents a durable memory they can share across apps and sessions. It runs locally and speaks MCP, so Claude, ChatGPT/Codex and other clients read and write the same workspace. It keeps what you said in your own words, the people, places and things it is about, your commitments and decisions, and the evidence behind each fact. That way the next agent can carry on without reconstructing everything from a conversation.
 
-**Status:** `0.9.0.dev8`, pre-release. Licensed under [Apache-2.0](LICENSE). This repository is where Gizmo is developed. It holds code and fictional test data only. Workspaces, credentials and private evaluation data live outside it.
+**Status:** `0.9.0`, pre-release. Licensed under [Apache-2.0](LICENSE). This repository is where Gizmo is developed. It holds code and fictional test data only. Workspaces, credentials and private evaluation data live outside it.
 
 ## What it does
 
@@ -28,38 +28,18 @@ Every tool call is checked against the connection's permission level:
 
 ## Quick start
 
-Requires Python 3.12+. PostgreSQL 17 is the recommended store; the older Git-backed store still works for existing workspaces.
+Needs Python 3.12+ and Git. Install, then create a workspace:
 
 ```sh
-python3.12 -m venv .venv
-.venv/bin/python -m pip install '.[postgres]'
+pipx install git+https://github.com/asideofkorn/gizmo
+gizmo-core quickstart
 ```
 
-Create a PostgreSQL workspace by following [POSTGRES.md](POSTGRES.md) (a private local cluster on a Unix socket, then `gizmo-core-postgres init`). Then connect a client in one of two ways.
+`quickstart` creates a private workspace folder outside any repository (`~/.local/share/gizmo/workspace` unless you pass `--workspace`), checks that it opens, and prints the MCP configuration to paste into your app, plus the `claude mcp add` command for Claude Code. It asks no questions and is safe to run again; `--json` prints the same as one object for an agent doing the install.
 
-**One app.** The app starts its own server over stdio:
+Restart the app and ask it to call `discover`, then tell it something to remember. Ask what it knows about that, and the answer cites the saved source ID.
 
-```json
-{
-  "mcpServers": {
-    "gizmo": {
-      "command": "/absolute/path/to/.venv/bin/gizmo-core",
-      "args": ["--workspace", "/absolute/path/to/workspace", "--write", "serve"]
-    }
-  }
-}
-```
-
-**Several apps sharing one server.** Recommended. Run one server on a Unix socket inside an owner-only (0700) folder, and have each app launch the small standard-library relay:
-
-```sh
-gizmo-core --workspace /absolute/path/to/workspace --write --apply serve-socket --socket "$HOME/.gizmo/run/core.sock"
-python3 /absolute/path/to/gizmo_relay.py --socket "$HOME/.gizmo/run/core.sock"   # what each app launches
-```
-
-The relay reconnects after a server restart and replays the app's handshake, so a deploy doesn't need app restarts. If the new server offers other tools, the relay tells the app to list them again. See [POSTGRES.md](POSTGRES.md#shared-local-server).
-
-Start a session by asking the agent to call `discover`. The server's instructions tell agents how to save, cite and correct. Use a workspace directory outside this repository.
+This first-try workspace uses the Git-backed store: no database to set up, and no network port. PostgreSQL is recommended for everyday use. [docs/QUICKSTART.md](docs/QUICKSTART.md) covers other ways to install, sharing one server between several apps, and moving to PostgreSQL.
 
 ## Remote access
 
@@ -138,6 +118,7 @@ Alerts and summaries say what happened: a kind, counts, a reason, a client ID an
 - **Bets.** A bet is a larger piece of work approved once: a workspace input of type `bet` that may describe several changes and must say how the owner would know it worked (a line or heading starting with "Success"). `gizmo_feature.py approve-bet <input ID>` reads, privacy-checks and pins it as `approve` does a request; the bet's own text is never published. A pinned planner (the builder's model and effort, 60 turns and 30 minutes, no fallback) runs read-only in the builder's sandbox, with Read, Grep and Glob over a clone of main and no shell or write tools, and returns at most 6 ordered feature specifications as structured output. Each must pass the privacy check and is kept as its own request in the local root next to the feature ledger. If any is dropped, the bet waits for `approve-plan <bet>` (or a new `approve-bet`, which plans it again). The builder then builds the steps in order, each through the same checks, labels and review as any request, and a step starts only after the one before it merged. A step that isn't built or published, whose PR is closed unmerged, or whose review failed twice stops the bet; `approve-plan` resumes it from that step. At most 1 planner session a day (`planner_daily_cap`, never above 2), recorded in `feature/plan-ledger/` with its pin and cost estimate. `automerge.disabled` stops planning too, and `withdraw <bet>` takes a bet and its queued steps off the queue.
 - **Decision brief.** `tools/gizmo_brief.py brief` lists, in Markdown or `--json`, at most 5 decisions that wait for the owner, most consequential first: stopped bets and plans waiting for approval, PRs the review gate held or that have no `agent-ready` label, and problems the fixer handed back. Each item is answerable in a line and is split into what the owner can do from a phone (merge or close a PR) and what needs the computer (a command on this machine). Where the decision judge has a prediction, it is shown as the recommendation, labelled as a prediction. It carries IDs, public PR titles, counts and fixed-template reasons, never record content, PR bodies, fixer reports or judge reasoning. It reads only and takes no action; nothing proceeds when the owner doesn't answer. See [docs/BRIEF.md](docs/BRIEF.md), which also describes the default-proceed setting that is designed but switched off.
 - **Decision judge (shadow mode).** `tools/gizmo_judge.py` predicts how the owner would answer questions that wait for them: open PRs without `agent-ready` or held by the gate, problems the fixer handed back, and new problems nobody has triaged yet (fix, expected or wontfix), asked before the fixer spends a session on them. The judge is pinned (Fable 5.2, medium effort, no fallback, 60 turns and 30 minutes) and at most 10 a day. It has no shell and no write tools: Read and Grep in a throwaway checkout, and the Gizmo read tools from the `reader` profile without `--write`. It can only read GitHub. It answers decide (with citations), ask or hold, and the answer only goes to `judge/predictions.jsonl`. `gizmo_judge.py report` compares predictions with what the owner actually did. See [docs/JUDGE.md](docs/JUDGE.md). `ops/install.sh judge` runs it hourly.
+- **Invariant checks.** `tools/gizmo_invariants.py check` reads the workspace through the `reader` profile and reports every break of four principles: each current observation, decision, improvement proposal and claim cites a source that resolves; no current record rests only on withdrawn sources; no value approved at the explicit or standing level was replaced or retired by a change at a lower level; and every change made under a standing rule names a rule in force at the time and cites the evidence it requires. The runtime refuses each of these when a change is saved, but withdrawing an input leaves the records that cite it in place, and a bug, an older release or a restore could leave the others, so the check reads the stored data. On PostgreSQL the reader's view leaves out every record that cites a withdrawn source, so the check also reads, read-only through the same connection, the stored records' and tasks' IDs, kinds and sources and the sources denied to the reader; both backends give the same answers. Records and claims that reads withhold are counted, not reported as violations. It exits 1 on a violation, and `--save` keeps the result for the weekly report's Invariants section. `gizmo_invariants.py sample --count N --seed S --since YYYY-MM-DD` draws a repeatable random sample of the changes made at the agent's own approval level, for a later review. Both print JSON with IDs, kinds, domains and counts only, never record text. Neither is scheduled yet.
 - **Upgrades.** Read every [CHANGELOG.md](CHANGELOG.md) entry between your build and the target, and back up first.
 
 ## Development

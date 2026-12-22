@@ -17,6 +17,9 @@ change no runtime file are counted apart); review pass rate and the wait from PR
 verdict; how long PRs wait for the owner (unlabelled PRs, and PRs the gate held); the change-failure
 rate (rollbacks per deploy) and time to restore (deploy to rollback); and time from a problem's first
 occurrence to the deploy that marked it fixed. Durations are medians in hours.
+
+Invariants: the violation count from the latest `gizmo_invariants.py check --save`, when its result file
+(invariants/latest.json) exists. The section is left out otherwise.
 """
 import argparse
 from collections import Counter, defaultdict
@@ -239,6 +242,17 @@ def _problem_to_fix(root, start, end):
     return {"fixed": len(spans), "first_seen_to_fix_deployed_hours": _hours(spans)}
 
 
+def invariants(root=ROOT):
+    """The latest invariant check's counts, or None when no check has saved a result."""
+    try:
+        saved = json.loads((root / "invariants" / "latest.json").read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(saved, dict):
+        return None
+    return {key: saved.get(key) for key in ("checked_at", "violations", "by_invariant")}
+
+
 def report(root=ROOT, days=7, today=None, pulls=None):
     today = today or date.today()
     start = (today - timedelta(days=days - 1)).isoformat()
@@ -304,6 +318,7 @@ def report(root=ROOT, days=7, today=None, pulls=None):
                     "last": backups[-1].get("backup") if backups else None},
         "problems": gizmo_problems.summary(root, days, today),
         "flow": flow(root, start, today.isoformat(), pulls),
+        "invariants": invariants(root),
     }
 
 
@@ -329,7 +344,16 @@ def as_text(data):
     if pr["top"]:
         lines.append("Details and a fix brief: `gizmo_problems.py brief <signature>`.")
     lines += flow_text(data["flow"])
+    lines += invariants_text(data.get("invariants"))
     return "\n".join(lines) + "\n"
+
+
+def invariants_text(checked):
+    if not checked:
+        return []
+    named = {name: count for name, count in (checked.get("by_invariant") or {}).items() if count}
+    return ["", f"## Invariants: {checked.get('violations')} violations (checked {checked.get('checked_at')})"] + (
+        [f"By invariant: {named}. Details: `gizmo_invariants.py check`."] if named else [])
 
 
 def flow_text(f):
