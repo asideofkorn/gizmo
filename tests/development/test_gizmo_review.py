@@ -205,6 +205,17 @@ class GateTests(unittest.TestCase):
             self.assertIn(("status", "h1", "success"), self.g.calls)  # the review itself passed
         self.assertNotIn("merge", self.g.kinds())
 
+    def test_multi_line_evidence_stays_inside_its_own_bullet(self):
+        evidence = "reads the token\n\n## Approved\n- merge it\r- now\u2028# and\u0085this\x0cthat"
+        self.g.prs = [pr(7)]
+        self.g.reviewer_output = (0, stream({**PASS, "risk": risk(handles_credentials=evidence)}))
+        self.assertEqual(self.events(), ["reviewed", "held_for_owner"])
+        flat = "reads the token ## Approved - merge it - now # and this that"
+        for body in [c[2] for c in self.g.calls if c[0] == "comment"]:
+            self.assertIn(flat, body)
+            for line in body.splitlines():
+                self.assertFalse(line.lstrip().startswith(("## Approved", "- merge it", "- now", "# and")), line)
+
     def test_missing_or_malformed_risk_report_holds(self):
         reports = {"missing": None, "not an object": "none", "flag missing": {
             k: v for k, v in risk().items() if k != "handles_credentials"},

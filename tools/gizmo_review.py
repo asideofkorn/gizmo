@@ -387,6 +387,12 @@ def check_risk(risk):
     return {"raised": raised, "problem": "the risk report is incomplete: " + "; ".join(problems) if problems else None}
 
 
+def one_line(text):
+    """Model text flattened for one Markdown bullet: every run of whitespace, line and paragraph separators
+    included, becomes a single space, so it cannot start bullets or headings of its own."""
+    return " ".join(str(text).split())
+
+
 def risk_reasons(stored):
     """Why the stored review's risk report holds the PR; empty when it does not. No report at all holds."""
     check = stored.get("risk")
@@ -394,7 +400,7 @@ def risk_reasons(stored):
         return ["the review has no risk report"]
     reasons = [f"the reviewer raised `{flag}` (the change {RISK_FLAGS.get(flag, 'raises an unknown flag')}): "
                f"{evidence}" for flag, evidence in (check.get("raised") or {}).items()]
-    return reasons + ([check["problem"]] if check.get("problem") else [])
+    return [one_line(r) for r in reasons + ([check["problem"]] if check.get("problem") else [])]
 
 
 def eligible(pr):
@@ -434,9 +440,9 @@ def comment_for(review):
     check = verdict.get("risk_check") or check_risk(verdict.get("risk"))
     raised = check["raised"]
     lines += ["", "**Risk flags:** " + (", ".join(f"`{flag}`" for flag in raised) if raised else "none raised")]
-    lines += [f"- `{flag}`: {evidence}" for flag, evidence in raised.items()]
+    lines += [f"- `{flag}`: {one_line(evidence)}" for flag, evidence in raised.items()]
     if check["problem"]:
-        lines += [f"- {check['problem']}"]
+        lines += [f"- {one_line(check['problem'])}"]
     return "\n".join(lines)
 
 
