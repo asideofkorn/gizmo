@@ -1,5 +1,6 @@
-"""Eligibility, held paths, budget, kill switch and merging, with GitHub and the reviewer faked."""
+"""Eligibility, held paths, risk flags, budget, kill switch and merging, with GitHub and the reviewer faked."""
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -21,8 +22,13 @@ def stream(verdict, model=MODEL, used=None):
     return "\n".join(json.dumps(r) for r in rows)
 
 
-PASS = {"verdict": "pass", "summary": "Tried to break it; nothing found.", "findings": []}
-FAIL = {"verdict": "fail", "summary": "Retry loses a write.", "findings": [
+def risk(**raised):
+    return {flag: {"raised": flag in raised, "evidence": raised.get(flag, "checked the diff; it does not")}
+            for flag in gr.RISK_FLAGS}
+
+
+PASS = {"verdict": "pass", "summary": "Tried to break it; nothing found.", "findings": [], "risk": risk()}
+FAIL = {"verdict": "fail", "summary": "Retry loses a write.", "risk": risk(), "findings": [
     {"severity": "blocker", "file": "src/gizmo_core/runtime/core.py", "line": 12, "problem": "Lost write",
      "evidence": "test_retry fails: expected 2 records, got 1"}]}
 
@@ -159,6 +165,81 @@ class GateTests(unittest.TestCase):
         self.assertIn(gr.HOLD_LABEL, held[2])
         self.assertEqual(self.events(), ["held_for_owner"])  # noted once per head
         self.assertNotIn("merge", self.g.kinds())
+
+    @mock.patch.object(gr, "DAILY_CAP", 100)
+    def test_every_always_held_path_holds(self):
+        for number, path in enumerate(("src/gizmo_core/runtime/postgres_schema.sql", ".github/workflows/x.yml",
+                                       "ops/install.sh", "tools/gizmo_deploy.py", "tools/gizmo_review.py",
+                                       "tools/gizmo_fix.py", "tools/gizmo_feature.py", "tools/privacy_check.py",
+                                       "tools/privacy-allow.json", "PROMOTION.md", "AGENTS.md", "SECURITY.md",
+                                       "LICENSE"), start=10):
+            self.g.prs = [pr(number, files=("src/x.py", path))]
+            self.g.diffs[number] = f"diff touching {path}"
+            self.assertEqual(self.events(), ["reviewed", "held_for_owner"], path)
+            self.assertIn(f"`{path}`", self.g.calls[-1][2])
+        self.assertNotIn("merge", self.g.kinds())
+
+    def test_contract_and_permission_modules_merge_when_no_flag_is_raised(self):
+        modules = ("src/gizmo_core/runtime/evolution.py", "src/gizmo_core/runtime/evolution_additions.py",
+                   "src/gizmo_core/runtime/evolution_approval.py", "src/gizmo_core/runtime/claim_history.py",
+                   "src/gizmo_core/runtime/claim_proposals.py", "src/gizmo_core/runtime/standing_rules.py",
+                   "src/gizmo_core/runtime/record_approval.py", "src/gizmo_core/runtime/gateway.py")
+        self.assertEqual(gr.held_paths(pr(files=modules)), [])
+        self.g.prs = [pr(7, files=modules)]
+        self.assertEqual(self.events(), ["reviewed", "merged"])
+        comment = next(c[2] for c in self.g.calls if c[0] == "comment")
+        self.assertIn("**Risk flags:** none raised", comment)
+
+    def test_each_risk_flag_holds_and_is_named_with_its_evidence(self):
+        for number, flag in enumerate(gr.RISK_FLAGS, start=20):
+            evidence = f"gateway.py:40 lets the reader profile call a write tool ({flag})"
+            self.g.prs = [pr(number, files=("src/gizmo_core/runtime/evolution_additions.py",))]
+            self.g.diffs[number] = f"diff raising {flag}"
+            self.g.reviewer_output = (0, stream({**PASS, "risk": risk(**{flag: evidence})}))
+            self.assertEqual(self.events(), ["reviewed", "held_for_owner"], flag)
+            review_comment, held_comment = [c[2] for c in self.g.calls if c[0] == "comment"][-2:]
+            self.assertIn(f"`{flag}`", review_comment)
+            self.assertIn(f"`{flag}`", held_comment)
+            self.assertIn(evidence, held_comment)
+            self.assertIn(gr.RISK_FLAGS[flag], held_comment)
+            self.assertIn(("status", "h1", "success"), self.g.calls)  # the review itself passed
+        self.assertNotIn("merge", self.g.kinds())
+
+    def test_missing_or_malformed_risk_report_holds(self):
+        reports = {"missing": None, "not an object": "none", "flag missing": {
+            k: v for k, v in risk().items() if k != "handles_credentials"},
+            "unknown flag": {**risk(), "changes_billing": {"raised": False, "evidence": "no"}},
+            "raised not a boolean": {**risk(), "exposes_network": {"raised": "no", "evidence": "checked"}},
+            "no evidence": {**risk(), "publishes_as_owner": {"raised": False}}}
+        for number, (name, report) in enumerate(reports.items(), start=30):
+            verdict = {k: v for k, v in PASS.items() if k != "risk"}
+            if report is not None:
+                verdict["risk"] = report
+            self.g.prs = [pr(number)]
+            self.g.diffs[number] = f"diff {name}"
+            self.g.reviewer_output = (0, stream(verdict))
+            self.assertEqual(self.events(), ["reviewed", "held_for_owner"], name)
+            held = self.g.calls[-1][2]
+            self.assertIn("risk report", held, name)
+        self.assertNotIn("merge", self.g.kinds())
+        self.assertTrue(any("unknown risk flag `changes_billing`" in c[2] for c in self.g.calls if c[0] == "comment"))
+
+    def test_a_stored_review_from_before_risk_reports_holds(self):
+        self.g.save({"schema": 1, "noted": {}, "reviews": {hashlib.sha256(b"diff for 7").hexdigest(): {
+            "verdict": "pass", "review_id": "rv-old", "head": "h1", "at": T0.isoformat()}}})
+        self.g.prs = [pr(7)]
+        self.assertEqual(self.events(), ["held_for_owner"])
+        self.assertIn("no risk report", self.g.calls[-1][2])
+
+    def test_a_blocker_fails_whatever_the_flags_say(self):
+        for number, report in ((40, risk()), (41, risk(handles_credentials="reads a token from the env"))):
+            self.g.prs = [pr(number)]
+            self.g.diffs[number] = f"diff {number}"
+            self.g.reviewer_output = (0, stream({**FAIL, "verdict": "pass", "risk": report}))
+            self.assertEqual(self.events(), ["reviewed"])
+            self.assertIn(("status", "h1", "failure"), self.g.calls)
+        self.assertNotIn("merge", self.g.kinds())
+        self.assertFalse(any("owner merges" in c[2] for c in self.g.calls if c[0] == "comment"))
 
     def test_hold_label_alone_is_not_reviewed(self):
         self.g.prs = [pr(7, labels=(gr.HOLD_LABEL,))]

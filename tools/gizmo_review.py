@@ -17,8 +17,12 @@ as the status `review/adversarial` and as a PR comment. The review is keyed by t
 the branch from main does not cost another review.
 
 The gate merges only when the review passed, the required checks passed, GitHub reports the PR
-mergeable, the head commit is the reviewed one, the PR touches no HELD path and carries no HOLD_LABEL; then
-it deploys. A PR touching a held path or labelled HOLD_LABEL is reviewed but left for the owner. Feature
+mergeable, the head commit is the reviewed one, the PR touches no HELD path, carries no HOLD_LABEL and the
+reviewer raised no RISK_FLAGS; then it deploys. What waits for the owner is decided by risk, not by file:
+HELD is the short list of gates and policy files the owner always merges himself, and for everything else
+the reviewer reports, with evidence, whether the change does any of the things in RISK_FLAGS. Any raised
+flag, a missing or malformed risk report, or an unknown flag holds the PR; the code applies that rule, not
+the model's verdict. A held PR is reviewed and left for the owner with a comment naming why. Feature
 pull requests (branches under FEATURE_PREFIX, opened by tools/gizmo_feature.py) are larger, so their review
 gets REVIEWER_FEATURE's turns and time. Creating KILL_SWITCH stops all reviews and
 merges. At most DAILY_CAP reviews start per local day.
@@ -53,14 +57,23 @@ FEATURE_PREFIX = "feature/"
 HOLD_LABEL = "hold-for-owner"
 DAILY_CAP = 10
 PYTHON = "/opt/homebrew/bin/python3.12"
+# Always held, whatever the review says: the gates and policy files the owner merges himself. No flag, label or
+# verdict shrinks this list; only a change to this file, which is itself on it, can. The fixer and the feature
+# builder are here because they are gates too: they decide what is published and whether it is labelled for
+# auto-merge, and run the privacy check before anything leaves the machine. Everything else, the contract and
+# approval modules and the gateway's permission levels included, is held only when the reviewer raises a flag.
 HELD = ("src/gizmo_core/runtime/postgres_schema.sql", ".github/*", "ops/*", "tools/gizmo_deploy.py",
-        "tools/gizmo_review.py", "tools/privacy_check.py", "tools/privacy-allow.json",
-        "src/gizmo_core/runtime/gateway.py", "src/gizmo_core/runtime/evolution.py",
-        "src/gizmo_core/runtime/evolution_updates.py", "src/gizmo_core/runtime/evolution_approval.py",
-        "src/gizmo_core/runtime/evolution_succession.py", "src/gizmo_core/runtime/standing_rules.py",
-        "src/gizmo_core/runtime/claim_proposals.py", "src/gizmo_core/runtime/claim_history.py",
-        "src/gizmo_core/runtime/record_approval.py", "PROMOTION.md",
+        "tools/gizmo_review.py", "tools/gizmo_fix.py", "tools/gizmo_feature.py",
+        "tools/privacy_check.py", "tools/privacy-allow.json", "PROMOTION.md",
         "AGENTS.md", "SECURITY.md", "LICENSE")
+# What the reviewer must answer for every PR, with evidence. Any one raised holds the PR for the owner.
+RISK_FLAGS = {
+    "widens_permissions": "widens what a connection, role, profile or agent is allowed to do",
+    "deletes_or_migrates_data": "deletes or irreversibly rewrites stored data, or migrates it",
+    "handles_credentials": "handles credentials or secrets",
+    "exposes_network": "exposes the server on a network",
+    "publishes_as_owner": "changes what is published in the owner's name",
+}
 SETTINGS = {"disableAllHooks": True, "autoMemoryEnabled": False, "claudeMdExcludes": ["**"],
             "enabledPlugins": {}, "disableWorkflows": True}
 # The shell runs in Claude Code's sandbox: writes only inside the checkout, no network, and no reads anywhere in
@@ -77,9 +90,15 @@ SCRATCH = (".venv/", ".tmp/", "pr.diff", "pr.json")
 ALLOWED = ("Read(./**)", "Grep(./**)", "Glob(./**)", "Edit(./**)", "Write(./**)", "Bash(.venv/bin/python:*)",
            "Bash(git diff:*)", "Bash(git log:*)", "Bash(git show:*)", "Bash(git status:*)")
 VERDICT_SCHEMA = {
-    "type": "object", "additionalProperties": False, "required": ["verdict", "summary", "findings"],
+    "type": "object", "additionalProperties": False, "required": ["verdict", "summary", "findings", "risk"],
     "properties": {
         "verdict": {"enum": ["pass", "fail"]},
+        "risk": {"type": "object", "additionalProperties": False, "required": list(RISK_FLAGS),
+                 "properties": {flag: {"type": "object", "additionalProperties": False,
+                                       "required": ["raised", "evidence"],
+                                       "properties": {"raised": {"type": "boolean"},
+                                                      "evidence": {"type": "string", "maxLength": 800}}}
+                                for flag in RISK_FLAGS}},
         "summary": {"type": "string", "maxLength": 1500},
         "findings": {"type": "array", "maxItems": 20, "items": {
             "type": "object", "additionalProperties": False,
@@ -119,10 +138,19 @@ Try to break it:
 - When you suspect a bug, prove it: write a small test in the checkout that fails because of it, and quote
   the failure as evidence.
 
+Report the risk of the change in `risk`, separately from findings: for each flag below, `raised` is true if
+the change does it at all, even correctly and as described, and `evidence` names the file and lines that do
+it, or what you checked to rule it out. A raised flag is not a finding and does not fail the review; it
+means the owner merges the PR himself. When unsure, raise it.
+{flags}
+The permission levels live in `src/gizmo_core/runtime/gateway.py`: any change there that lets a profile,
+token scope or connection call a tool or reach data it could not before raises `widens_permissions`.
+
 Report findings with evidence you observed, not guesses. Severity: blocker (wrong behavior, data loss,
 security or authority problem, broken tests), major (a real defect with a narrower impact, or a missing
 test for risky behavior), minor (everything else). Verdict `fail` if there is any blocker or major finding,
 otherwise `pass`. An empty findings list with `pass` is a fine answer when you found nothing."""
+PROMPT = PROMPT.replace("{flags}", "\n".join(f"- `{flag}`: the change {what}" for flag, what in RISK_FLAGS.items()))
 
 
 def now():
@@ -330,12 +358,43 @@ def summarize(stream, model):
     elif any(f.get("severity") in {"blocker", "major"} for f in verdict["findings"]):
         verdict["verdict"] = "fail"  # the rule holds even if the model's own verdict says otherwise
     usage = final.get("usage") or {}
+    if verdict is not None:
+        verdict["risk_check"] = check_risk(verdict.get("risk"))
     return {"init_model": init.get("model"), "model_usage_models": used,
             "model_pin_honoured": init.get("model") == model and used in ([], [model]),
             "result_subtype": final.get("subtype"), "num_turns": final.get("num_turns"),
             "tokens": {k: usage[k] for k in ("input_tokens", "output_tokens", "cache_creation_input_tokens",
                                              "cache_read_input_tokens") if isinstance(usage.get(k), int)} or None,
             "cost_usd_list_estimate": final.get("total_cost_usd"), "verdict": verdict}
+
+
+def check_risk(risk):
+    """The reviewer's risk report, checked by code: {"raised": {flag: evidence}, "problem": str or None}.
+
+    A problem (no report, a flag missing or unknown, a malformed entry) holds the PR just as a raised flag does."""
+    if not isinstance(risk, dict):
+        return {"raised": {}, "problem": "the review has no risk report"}
+    unknown = sorted(set(risk) - set(RISK_FLAGS))
+    missing = [flag for flag in RISK_FLAGS if flag not in risk]
+    malformed = [flag for flag in RISK_FLAGS if flag in risk and not (
+        isinstance(risk[flag], dict) and isinstance(risk[flag].get("raised"), bool)
+        and isinstance(risk[flag].get("evidence"), str))]
+    problems = ([f"unknown risk flag {', '.join(f'`{f}`' for f in unknown)}"] if unknown else []) + \
+               ([f"no answer for {', '.join(f'`{f}`' for f in missing)}"] if missing else []) + \
+               ([f"malformed answer for {', '.join(f'`{f}`' for f in malformed)}"] if malformed else [])
+    raised = {flag: risk[flag]["evidence"] for flag in RISK_FLAGS
+              if flag in risk and flag not in malformed and risk[flag]["raised"]}
+    return {"raised": raised, "problem": "the risk report is incomplete: " + "; ".join(problems) if problems else None}
+
+
+def risk_reasons(stored):
+    """Why the stored review's risk report holds the PR; empty when it does not. No report at all holds."""
+    check = stored.get("risk")
+    if not isinstance(check, dict):
+        return ["the review has no risk report"]
+    reasons = [f"the reviewer raised `{flag}` (the change {RISK_FLAGS.get(flag, 'raises an unknown flag')}): "
+               f"{evidence}" for flag, evidence in (check.get("raised") or {}).items()]
+    return reasons + ([check["problem"]] if check.get("problem") else [])
 
 
 def eligible(pr):
@@ -372,6 +431,12 @@ def comment_for(review):
     for f in verdict["findings"]:
         where = f["file"] + (f":{f['line']}" if f.get("line") else "")
         lines += ["", f"- **{f['severity']}** `{where}`: {f['problem']}", f"  Evidence: {f['evidence']}"]
+    check = verdict.get("risk_check") or check_risk(verdict.get("risk"))
+    raised = check["raised"]
+    lines += ["", "**Risk flags:** " + (", ".join(f"`{flag}`" for flag in raised) if raised else "none raised")]
+    lines += [f"- `{flag}`: {evidence}" for flag, evidence in raised.items()]
+    if check["problem"]:
+        lines += [f"- {check['problem']}"]
     return "\n".join(lines)
 
 
@@ -446,7 +511,7 @@ def run(g):
                                         exit_code=record["exit_code"], pin=record["model_pin_honoured"]))
                     continue
                 stored = {"verdict": record["verdict"]["verdict"], "review_id": record["review_id"],
-                          "head": head, "at": record["finished_at"]}
+                          "head": head, "at": record["finished_at"], "risk": record["verdict"]["risk_check"]}
                 state["reviews"][key] = stored
                 g.save(state)
                 g.comment(number, comment_for(record))
@@ -460,16 +525,20 @@ def run(g):
                 g.save(state)
             if stored["verdict"] != "pass":
                 continue
-            held_files, labelled = held_paths(pr), hold_labelled(pr)
-            if held_files or labelled:
+            held_files, labelled, risks = held_paths(pr), hold_labelled(pr), risk_reasons(stored)
+            if held_files or labelled or risks:
                 if stored.get("held_noted") != head:
-                    why = ([f"it touches paths the owner merges by hand: {', '.join(f'`{p}`' for p in held_files)}"]
-                           if held_files else []) + ([f"it is labelled `{HOLD_LABEL}`"] if labelled else [])
-                    g.comment(number, "Review passed, but the owner merges this PR: " + "; ".join(why) + ".")
+                    why = ([f"it touches paths the owner always merges: {', '.join(f'`{p}`' for p in held_files)}"]
+                           if held_files else []) + ([f"it is labelled `{HOLD_LABEL}`"] if labelled else []) + risks
+                    g.comment(number, "Review passed, but the owner merges this PR:\n" +
+                              "\n".join(f"- {reason}" for reason in why))
                     g.notify(f"#{number} passed review and waits for you")
                     stored["held_noted"] = head
                     g.save(state)
-                events.append(g.log("held_for_owner", pr=number, paths=held_files, label=labelled))
+                check = stored.get("risk") if isinstance(stored.get("risk"), dict) else {}
+                events.append(g.log("held_for_owner", pr=number, paths=held_files, label=labelled,
+                                    risk=sorted(check.get("raised") or {}),
+                                    risk_problem=check.get("problem") if check else "no risk report"))
                 continue
             merge_state = pr.get("mergeStateStatus")
             if merge_state == "BEHIND":

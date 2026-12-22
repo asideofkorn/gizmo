@@ -17,9 +17,10 @@ inputs and model traces never enter it, not even in tests, examples or commit me
   Only commits on `main` deploy. When a commit fixes a problem from `tools/gizmo_problems.py`,
   write `Fixes problem <signature>` in its message so the deploy marks it fixed.
 - To let a change merge without the owner, label its pull request `agent-ready`. The review gate
-  reviews it adversarially and merges it once the review and CI pass, unless it touches a held
-  path (see `HELD` in `tools/gizmo_review.py`). A failed review is posted on the PR: fix the
-  findings and push; a new diff gets a new review. Never add the label to someone else's PR.
+  reviews it adversarially and merges it once the review and CI pass, unless it touches a path the
+  owner always merges (`HELD` in `tools/gizmo_review.py`) or the reviewer raises a risk flag
+  (`RISK_FLAGS`, such as widening permissions or migrating data). A failed review is posted on
+  the PR: fix the findings and push; a new diff gets a new review. Never add the label to someone else's PR.
 - Keep working files (screenshots, scratch exports, logs) outside the repository.
 - Preserve unrelated work in a shared checkout.
 
