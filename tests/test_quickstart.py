@@ -2,12 +2,15 @@
 import asyncio
 import json
 import os
+import re
+import shlex
 from pathlib import Path
 import stat
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from uuid import uuid4
 
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
@@ -124,6 +127,113 @@ class QuickstartTests(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(stat.S_IMODE(empty.stat().st_mode), 0o700)
         self.assertTrue((empty / ".gizmo-workspace").is_file())
+
+
+    def refusal(self, *args, env=None):
+        done = quickstart(env or self.env, *args)
+        self.assertEqual(done.returncode, 1, done.stderr)
+        self.assertNotIn("Traceback", done.stderr)
+        return json.loads(done.stdout)["error"]
+
+    def test_a_folder_with_an_unusable_postgres_config_is_refused_unchanged(self):
+        folder = self.root / "pg"
+        folder.mkdir(mode=0o755)
+        os.chmod(folder, 0o755)
+        (folder / "postgres.json").write_text("{}")
+        (folder / "other.txt").write_text("fictional\n")
+        self.assertIn("names no workspace", self.refusal("--workspace", str(folder)))
+        self.assertEqual(stat.S_IMODE(folder.stat().st_mode), 0o755)
+
+        (folder / "postgres.json").write_text(json.dumps({"workspace": "synthetic", "dsn_env": "QS_FICTIONAL_DSN"}))
+        error = self.refusal("--workspace", str(folder))
+        self.assertIn("Set QS_FICTIONAL_DSN in this shell", error)
+        error = self.refusal("--workspace", str(folder),
+                             env={**self.env, "QS_FICTIONAL_DSN": "host=/nowhere dbname=x password=fictional"})
+        self.assertIn("won't print it", error)
+        self.assertNotIn("password=fictional", error)
+        self.assertEqual(stat.S_IMODE(folder.stat().st_mode), 0o755)
+
+    @unittest.skipUnless(os.environ.get("GIZMO_TEST_PG_DSN"), "needs GIZMO_TEST_PG_DSN")
+    def test_an_existing_postgres_workspace_gets_its_connection_variable(self):
+        # The password, if any, travels in PGPASSWORD as libpq reads it, never in the printed configuration.
+        dsn = re.sub(r"\s*password=\S+", "", os.environ["GIZMO_TEST_PG_DSN"])
+        env = {**self.env, "QS_TEST_DSN": dsn}
+        root = self.root / "pg-workspace"
+        made = subprocess.run([str(Path(GIZMO_CORE).with_name("gizmo-core-postgres")), "--root", str(root), "init",
+                               "synthetic-" + uuid4().hex, "--dsn-env", "QS_TEST_DSN"],
+                              capture_output=True, text=True, env=env, timeout=120)
+        self.assertEqual(made.returncode, 0, made.stderr)
+        done = quickstart(env, "--workspace", str(root))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        report = json.loads(done.stdout)
+        self.assertEqual((report["status"], report["store"]), ("existing", "postgresql"))
+        server = report["mcp_servers"]["mcpServers"]["gizmo"]
+        self.assertEqual(server["env"], {"QS_TEST_DSN": dsn})
+        self.assertEqual(shlex.split(report["claude_code"])[3:5], ["gizmo", f"--env=QS_TEST_DSN={dsn}"])
+        app_env = {k: v for k, v in self.env.items() if k != "QS_TEST_DSN"} | server["env"]
+        source_id, context = save_and_cite(server["command"], server["args"], app_env)
+        self.assertIn(source_id, [match.get("source_id") for match in context["matches"]])
+
+    def test_odd_paths_get_a_json_refusal_not_a_traceback(self):
+        target = self.root / "real"
+        target.mkdir()
+        link = self.root / "link"
+        link.symlink_to(target)
+        done = quickstart(self.env, "--workspace", str(link))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertTrue((target / ".gizmo-workspace").is_file())
+
+        (self.root / "file").write_text("fictional\n")
+        self.assertIn("is a file", self.refusal("--workspace", str(self.root / "file" / "ws")))
+        if os.getuid() != 0:
+            locked = self.root / "locked"
+            locked.mkdir()
+            os.chmod(locked, 0o500)
+            self.addCleanup(os.chmod, locked, 0o700)
+            self.assertIn("you can write to", self.refusal("--workspace", str(locked / "ws")))
+            self.assertEqual(list(locked.iterdir()), [])
+
+    def test_git_folders_and_bare_repositories_count_as_repositories(self):
+        project = self.root / "project"
+        subprocess.run(["git", "init", "-q", str(project)], check=True, env=self.env)
+        bare = self.root / "bare.git"
+        subprocess.run(["git", "init", "-q", "--bare", str(bare)], check=True, env=self.env)
+        for inside in (project / ".git" / "memory", bare / "memory"):
+            self.assertIn("inside the Git repository", self.refusal("--workspace", str(inside)))
+            self.assertFalse(inside.exists())
+
+    def test_hooks_from_the_persons_git_config_never_run(self):
+        log = self.root / "hook.log"
+        hooks = self.root / "global-hooks"
+        template = self.root / "template"
+        for folder in (hooks, template / "hooks"):
+            folder.mkdir(parents=True)
+            for name in ("reference-transaction", "pre-commit", "post-commit"):
+                hook = folder / name
+                hook.write_text(f"#!/bin/sh\necho {name} >> '{log}'\nexit 1\n")
+                hook.chmod(0o755)
+        config = self.root / "gitconfig"
+        config.write_text(f"[init]\n\ttemplateDir = {template}\n")
+        env = {**self.env, "GIT_CONFIG_GLOBAL": str(config)}
+        workspace = self.root / "ws-template"
+        done = quickstart(env, "--workspace", str(workspace))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(list((workspace / ".git").glob("hooks/*")), [])
+        config.write_text(f"[init]\n\ttemplateDir = {template}\n[core]\n\thooksPath = {hooks}\n")
+        server = json.loads(done.stdout)["mcp_servers"]["mcpServers"]["gizmo"]
+        save_and_cite(server["command"], server["args"], env)  # a later write, through the store
+        self.assertFalse(log.exists(), log.read_text() if log.exists() else "")
+
+    def test_messages_fit_the_situation(self):
+        subprocess.run(["git", "init", "-q", str(self.home)], check=True, env=self.env)
+        error = self.refusal()
+        self.assertIn(f"outside {self.home}", error)
+        self.assertNotIn("such as the default", error)
+
+        workspace = self.root / "ws-nogit"
+        self.assertEqual(quickstart(self.env, "--workspace", str(workspace)).returncode, 0)
+        error = self.refusal("--workspace", str(workspace), env={**self.env, "PATH": str(self.root / "no-bin")})
+        self.assertIn("needs the `git` command", error)
 
 
 if __name__ == "__main__":

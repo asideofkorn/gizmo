@@ -50,13 +50,55 @@ def _require_git():
                          "`gizmo-core quickstart` again.")
 
 
-def _enclosing_repository(path):
-    """The Git work tree that contains path (the nearest existing folder), if any."""
+def _nearest_existing(path):
     probe = path
     while not probe.exists():
         probe = probe.parent
+    return probe
+
+
+def _looks_like_git_dir(folder):
+    return (folder / "HEAD").is_file() and (folder / "objects").is_dir() and (folder / "refs").is_dir()
+
+
+def _enclosing_repository(path):
+    """The Git repository that contains path: a work tree, a .git folder or a bare repository.
+
+    Checked on the file system as well as with Git, so a repository Git itself won't open (dubious
+    ownership, a .git folder, a bare repository) still counts."""
+    probe = _nearest_existing(path)
+    for folder in (probe, *probe.parents):
+        if (folder / ".git").exists() or _looks_like_git_dir(folder):
+            return folder
     found = _git("rev-parse", "--show-toplevel", cwd=probe, check=False)
     return Path(found.stdout.strip()).resolve() if found.returncode == 0 and found.stdout.strip() else None
+
+
+POSTGRES_HELP = ("See https://github.com/asideofkorn/gizmo/blob/main/POSTGRES.md, or pass --workspace with a new "
+                 "folder for a first-try workspace that needs no database.")
+
+
+def _postgres_environment(path):
+    """The environment an app needs to start the server on this PostgreSQL workspace: its DSN variable."""
+    try:
+        config = json.loads((path / "postgres.json").read_text())
+    except (OSError, ValueError) as exc:
+        raise SetupError(f"{path}/postgres.json can't be read as a PostgreSQL workspace configuration ({exc}). "
+                         + POSTGRES_HELP) from exc
+    if not isinstance(config, dict) or not isinstance(config.get("workspace"), str) or not config["workspace"]:
+        raise SetupError(f"{path}/postgres.json is not a Gizmo PostgreSQL workspace configuration (it names no "
+                         "workspace). " + POSTGRES_HELP)
+    variable = config.get("dsn_env", "GIZMO_POSTGRES_DSN")
+    dsn = os.environ.get(variable) if isinstance(variable, str) else None
+    if not dsn:
+        raise SetupError(f"{path} is a PostgreSQL workspace, and the app will need its connection string. Set "
+                         f"{variable} in this shell, as POSTGRES.md shows, and run quickstart again so it can "
+                         "check the workspace and print a configuration that passes it on.")
+    if "password" in dsn.lower():
+        raise SetupError(f"{variable} holds a password, and quickstart won't print it into an app's "
+                         "configuration. Keep the password in a libpq password file or service file and leave it "
+                         "out of the connection string, then run quickstart again.")
+    return {variable: dsn}
 
 
 def _is_workspace(path):
@@ -64,6 +106,7 @@ def _is_workspace(path):
         return True
     if not (path / MARKER).is_file():
         return False
+    _require_git()
     try:
         from store import Store
         Store(path)
@@ -77,12 +120,19 @@ def _create(path):
     """Build the workspace in a private sibling folder and move it into place, so an interrupted run
     leaves either nothing or a complete workspace."""
     parent = path.parent
-    parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    staging = Path(tempfile.mkdtemp(prefix=f".{path.name}.partial-", dir=parent))
+    try:
+        parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        staging = Path(tempfile.mkdtemp(prefix=f".{path.name}.partial-", dir=parent))
+    except OSError as exc:
+        raise SetupError(f"Can't create the workspace in {parent} ({exc.strerror or exc}). Pass --workspace with "
+                         "a folder you can write to.") from exc
     try:
         os.chmod(staging, 0o700)
-        _git("init", "-q", str(staging))
+        # No template: hooks or settings from the person's init.templateDir never reach the workspace.
+        _git("init", "-q", "--template=", str(staging))
         _git("symbolic-ref", "HEAD", "refs/heads/main", cwd=staging)
+        # Ignore hooks for every later write too, including a core.hooksPath in the person's Git config.
+        _git("config", "core.hooksPath", "/dev/null", cwd=staging)
         (staging / MARKER).write_text("Gizmo workspace created by gizmo-core quickstart\n")
         _git("add", MARKER, cwd=staging)
         # Fixed identity, no signing and no hooks: nothing from the person's Git setup can prompt or fail.
@@ -92,20 +142,31 @@ def _create(path):
         if path.exists():
             path.rmdir()  # only reached for an empty folder
         os.rename(staging, path)
+    except subprocess.CalledProcessError as exc:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise SetupError(f"Git failed while creating the workspace: {(exc.stderr or '').strip() or exc}. Nothing "
+                         "was left behind; fix that and run quickstart again.") from exc
+    except OSError as exc:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise SetupError(f"Can't create the workspace at {path} ({exc.strerror or exc}). Nothing was left "
+                         "behind; pass --workspace with a new folder you can write to.") from exc
     except BaseException:
         shutil.rmtree(staging, ignore_errors=True)
         raise
 
 
 def prepare(path):
-    """Create or reuse the workspace at path. Returns 'created' or 'existing'."""
-    path = path.expanduser().absolute()
+    """Create or reuse the workspace at path. Returns 'created' or 'existing'. Changes nothing it refuses."""
+    path = path.expanduser().resolve()
+    probe = _nearest_existing(path)
+    if not probe.is_dir():
+        raise SetupError(f"{probe} is a file, so {path} can't be created there. Pass --workspace with a folder "
+                         "path.")
     if path.exists() and not path.is_dir():
         raise SetupError(f"{path} exists and is not a folder. Pass --workspace with a new folder path.")
     if path.is_dir() and _is_workspace(path):
         if path.stat().st_uid != os.getuid():
             raise SetupError(f"{path} belongs to another user. Use a workspace folder you own.")
-        os.chmod(path, 0o700)
         return "existing"
     _require_git()
     if path.is_dir() and any(path.iterdir()):
@@ -113,18 +174,27 @@ def prepare(path):
                          "empty folder; quickstart never writes into other files.")
     repository = _enclosing_repository(path)
     if repository is not None:
+        default = default_workspace().expanduser().resolve()
+        elsewhere = ("" if _inside(default, repository) else f", such as the default {default}")
         raise SetupError(f"{path} is inside the Git repository {repository}. Keep the workspace outside any "
                          "repository so its records are never committed or pushed with other code: pass "
-                         "--workspace with a folder elsewhere, such as the default "
-                         f"{default_workspace()}.")
+                         f"--workspace with a folder outside {repository}{elsewhere}.")
     _create(path)
     return "created"
+
+
+def _inside(path, folder):
+    return path == folder or folder in path.parents
 
 
 def _check(path):
     """Open the workspace the way the server will and run discover, so setup fails here, not in the app."""
     from core import Core
-    return Core(path, writable=True).discover()["revision"]
+    try:
+        return Core(path, writable=True).discover()["revision"]
+    except (ValueError, PermissionError, OSError) as exc:
+        raise SetupError(f"{path} didn't open as a writable Gizmo workspace: {exc}. Nothing was changed. "
+                         "Fix that, or pass --workspace with a new folder.") from exc
 
 
 def _command():
@@ -137,12 +207,16 @@ def _command():
     return str(Path(sys.argv[0]).absolute())
 
 
-def client_config(workspace):
+def client_config(workspace, environment=None):
     command = _command()
     args = ["--workspace", str(workspace), "--write", "serve"]
-    return {"command": command, "args": args,
-            "mcp_servers": {"mcpServers": {"gizmo": {"command": command, "args": args}}},
-            "claude_code": "claude mcp add gizmo -- " + shlex.join([command, *args])}
+    environment = environment or {}
+    server = {"command": command, "args": args, **({"env": environment} if environment else {})}
+    # The name comes before --env, whose values run up to the `--` that ends Claude Code's own options.
+    claude = ["claude", "mcp", "add", "gizmo", *[f"--env={name}={value}" for name, value in environment.items()],
+              "--", command, *args]
+    return {"command": command, "args": args, "env": environment,
+            "mcp_servers": {"mcpServers": {"gizmo": server}}, "claude_code": shlex.join(claude)}
 
 
 def main(argv=None):
@@ -153,17 +227,21 @@ def main(argv=None):
                         help=f"Workspace folder outside any repository (default {default_workspace()}).")
     parser.add_argument("--json", action="store_true", help="Print one JSON object instead of instructions.")
     args = parser.parse_args(argv)
-    workspace = (args.workspace or default_workspace()).expanduser().absolute()
+    workspace = (args.workspace or default_workspace()).expanduser().resolve()
     try:
         status = prepare(workspace)
+        environment = _postgres_environment(workspace) if (workspace / "postgres.json").is_file() else {}
         revision = _check(workspace)
-    except SetupError as exc:
+        os.chmod(workspace, 0o700)  # only once it is known to be a workspace that opens
+    except (SetupError, OSError) as exc:
+        message = str(exc) if isinstance(exc, SetupError) else (
+            f"{exc}. Nothing was changed; pass --workspace with a new folder you can write to.")
         if args.json:
-            print(json.dumps({"ok": False, "error": str(exc)}))
+            print(json.dumps({"ok": False, "error": message}))
             raise SystemExit(1)
-        parser.exit(1, f"gizmo-core quickstart: {exc}\n")
-    store = "postgresql" if (workspace / "postgres.json").is_file() else "git"
-    config = client_config(workspace)
+        parser.exit(1, f"gizmo-core quickstart: {message}\n")
+    store = "postgresql" if environment else "git"
+    config = client_config(workspace, environment)
     if args.json:
         print(json.dumps({"ok": True, "workspace": str(workspace), "status": status, "store": store,
                           "revision": revision, "version": DESCRIPTION, **config}, indent=2))

@@ -32,18 +32,24 @@ gizmo-core quickstart [--workspace PATH] [--json]
 
 1. Picks the workspace folder: `--workspace`, or `$XDG_DATA_HOME/gizmo/workspace` (by default
    `~/.local/share/gizmo/workspace`).
-2. If that folder is already a Gizmo workspace (Git or PostgreSQL), it reuses it unchanged, apart from
-   making it owner-only. Otherwise it refuses a folder that isn't empty, a path that isn't a folder, and any
-   path inside a Git repository, so workspace records can't end up committed or pushed with other code.
+2. If that folder is already a Gizmo workspace, it reuses it unchanged. For a PostgreSQL workspace
+   (`postgres.json`), the variable its `dsn_env` names (by default `GIZMO_POSTGRES_DSN`) must be set in the
+   shell, and the printed configuration passes it to the app as `env`. A connection string that holds a
+   password is refused: keep the password in a libpq password or service file instead. Otherwise it
+   refuses a folder that isn't empty, a path that isn't a folder, and any path inside a Git repository (a
+   work tree, a `.git` folder or a bare repository), so workspace records can't end up committed or pushed
+   with other code.
 3. Creates the workspace: a dedicated Git repository holding only a `.gizmo-workspace` marker, built in a
    hidden sibling folder and moved into place, so an interrupted run leaves either nothing or a complete
-   workspace. The folder is created `0700`. It uses its own Git identity, no commit signing and no hooks,
-   so the person's Git settings can't prompt or fail.
+   workspace. It uses its own Git identity and no commit signing, copies no Git template, and sets the
+   workspace's `core.hooksPath` to `/dev/null`, so hooks from the person's Git settings never run, then or
+   on later saves.
 4. Opens the workspace the way the server will and runs `discover`, so problems show up now rather than
-   in the app.
+   in the app. Only then does it make the folder owner-only (0700).
 5. Prints the client configuration (below). With `--json` it prints one object instead: `ok`, `workspace`,
-   `status` (`created` or `existing`), `store`, `revision`, `version`, `command`, `args`, `mcp_servers` and
-   `claude_code`. On failure it exits 1 with `{"ok": false, "error": ...}`, and the error says what to do.
+   `status` (`created` or `existing`), `store`, `revision`, `version`, `command`, `args`, `env`,
+   `mcp_servers` and `claude_code`. On failure it exits 1 with `{"ok": false, "error": ...}`, and the error
+   says what to do. A refused folder is left as it was.
 
 It never prompts and is safe to run again; run it any time to print the configuration again.
 
@@ -100,8 +106,9 @@ cite and correct.
    so clone it for this step.
 2. Check the new workspace: `gizmo-core --workspace NEW call get_backend_identity` reports
    `"backend": "postgresql"`.
-3. Point each app's configuration at the new workspace, or run `gizmo-core quickstart --workspace NEW` to
-   print it, and restart the apps.
+3. With the connection variable set in the shell, run `gizmo-core quickstart --workspace NEW` to check the
+   workspace and print a configuration that passes the variable to the app, then update each app and
+   restart it.
 
 There is no importer from a Git workspace to PostgreSQL yet, so records saved in the first-try workspace
 stay there. It keeps working and stays readable: connect it read-only (leave out `--write`) to look things
