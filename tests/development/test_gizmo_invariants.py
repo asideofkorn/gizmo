@@ -1,0 +1,191 @@
+"""The invariant checker and the audit sample, on a fictional workspace built through the real tools.
+
+Each planted violation is written into a copy of the stored state, as a bug, an older release or a hand edit
+could leave it: the runtime itself refuses every one of them at write time.
+"""
+import contextlib
+import copy
+import io
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+import gizmo_invariants
+import test_standing_approval
+
+OBSERVATION = 'Fictional finding about the reading room lamps'
+DECISION = 'Fictional choice to keep the atlas on the lower shelf'
+PROPOSAL = 'Fictional idea to label the returns cart'
+WORDS = ('Tidal Atlas', 'Reading room', 'Your copy is ready', 'reading room lamps', 'lower shelf', 'returns cart',
+         'Library desk', 'Fictional owner', 'Shelf B2', 'moved on')
+
+
+class InvariantTests(test_standing_approval.Fixture, unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        # Never the local root's real result file, whatever a test passes.
+        folder = TemporaryDirectory(); self.addCleanup(folder.cleanup)
+        self.result_file = Path(folder.name) / 'latest.json'
+        guard = patch.object(gizmo_invariants, 'RESULT', self.result_file); guard.start(); self.addCleanup(guard.stop)
+        self.approved = self.loan()
+        self.approve(self.approved, {'shelf': 'Shelf B2'})
+        self.ruled = self.agent.capture_claim(self.op(), 'library', 'Reading room', 'loan',
+                                              test_standing_approval.VALUE, [self.source], self.rev())['result']['claim_id']
+        self.rule_id = self.rule()
+        self.move(self.ruled, self.rule_id)
+        self.plain = self.agent.capture_claim(self.op(), 'library', 'Map room', 'loan', test_standing_approval.VALUE,
+                                              [self.source], self.rev())['result']['claim_id']
+        self.cited = self.note('The lamps flicker in the reading room.')
+        self.ids = {}
+        for kind, text, sources in (('observation', OBSERVATION, [self.cited['source_id']]),
+                                    ('decision', DECISION, [self.source['source_id'], 'https://example.invalid/shelf']),
+                                    ('improvement_proposal', PROPOSAL, ['external:fictional-ticket-1'])):
+            call = {'observation': self.core.capture_observation, 'decision': self.core.record_decision,
+                    'improvement_proposal': self.core.propose_improvement}[kind]
+            extra = {'decided_by': 'Fictional team'} if kind == 'decision' else {}
+            self.ids[kind] = call(f'op-2026-12-20-{kind[:4]}', 'library', 'Reading room', text, sources,
+                                  self.core.discover()['revision'], **extra)['result']['source_id']
+
+    def state(self):
+        core, evolution, extra = gizmo_invariants.load(self.root)
+        return copy.deepcopy(core), copy.deepcopy(evolution), extra
+
+    def found(self, core, evolution):
+        return [(v['invariant'], v['kind'], v['id'], v['reason']) for v in gizmo_invariants.check(core, evolution)['details']]
+
+    def run_main(self, *args):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = gizmo_invariants.main([*args, '--workspace', str(self.root)])
+        return code, out.getvalue()
+
+    def test_a_clean_workspace_has_no_violations_and_exits_zero(self):
+        code, out = self.run_main('check', '--save')
+        saved = json.loads(self.result_file.read_text())
+        result = json.loads(out)
+        self.assertEqual((code, result['violations'], result['details']), (0, 0, []))
+        self.assertEqual(result['by_invariant'], dict.fromkeys(gizmo_invariants.INVARIANTS, 0))
+        self.assertEqual((result['checked']['records'], result['checked']['claims'],
+                          result['checked']['standing_applications']), (3, 3, 1))
+        self.assertEqual((saved['violations'], set(saved) - set(result)), (0, {'checked_at'}))
+
+    def test_a_record_or_claim_without_a_resolving_source(self):
+        core, evolution, _ = self.state()
+        core['events'][self.ids['observation']]['sources'] = []
+        core['events'][self.ids['decision']]['sources'] = ['inp-not-saved-here', 'not a reference']
+        latest = evolution['claims'][self.plain]['versions'][-1]
+        latest['sources'] = [{**latest['sources'][0], 'source_id': 'inp-not-saved-here'}]
+        self.assertEqual(sorted(self.found(core, evolution)), sorted([
+            ('cited_source_resolves', 'observation', self.ids['observation'], 'no_sources'),
+            ('cited_source_resolves', 'decision', self.ids['decision'], 'no_source_resolves'),
+            ('cited_source_resolves', 'claim', self.plain, 'no_source_resolves')]))
+
+    def test_a_record_resting_only_on_withdrawn_sources(self):
+        # A real withdrawal leaves the records that cite the input in place and lists them as dependents.
+        self.withdraw(self.cited)
+        core, evolution, _ = self.state()
+        self.assertEqual(self.found(core, evolution),
+                         [('not_only_withdrawn', 'observation', self.ids['observation'], 'only_withdrawn')])
+        # A claim whose evidence is withdrawn is withheld from reads, which is the runtime's own enforcement.
+        self.withdraw(self.source)
+        core, evolution, _ = self.state()
+        result = gizmo_invariants.check(core, evolution)
+        self.assertEqual((result['withheld_claims'], result['by_invariant']['cited_source_resolves']), (3, 0))
+        # The decision also cites a URL, so it still rests on something.
+        self.assertEqual(result['by_invariant']['not_only_withdrawn'], 1)
+
+    def test_an_approved_value_replaced_or_retired_at_a_lower_level(self):
+        core, evolution, _ = self.state()
+        row = evolution['claims'][self.approved]
+        lowered = {**copy.deepcopy(row['versions'][-1]), 'version': row['versions'][-1]['version'] + 1,
+                   'approval': 'none', 'protected': False, 'value': {**row['versions'][-1]['value'], 'shelf': 'C3'}}
+        row['versions'].append(lowered)
+        ruled = evolution['claims'].pop(self.ruled)
+        ruled['retired'] = {'change_id': 'chg-fictional', 'recorded_at': '2026-12-21T00:00:00+00:00', 'replaced_by': []}
+        evolution.setdefault('retired_claims', {})[self.ruled] = ruled
+        evolution.setdefault('claim_changes', {})['chg-fictional'] = {
+            'change_id': 'chg-fictional', 'action': 'retire', 'claims': [self.ruled], 'approval': 'none',
+            'recorded_at': '2026-12-21T00:00:00+00:00'}
+        self.assertEqual(self.found(core, evolution), [
+            ('approval_not_lowered', 'claim', self.approved, 'explicit_to_none'),
+            ('approval_not_lowered', 'claim_change', 'chg-fictional', 'retired_standing_with_none')])
+
+    def test_a_standing_change_without_a_rule_in_force_or_its_evidence(self):
+        core, evolution, _ = self.state()
+        version = evolution['claims'][self.ruled]['versions'][-1]
+        evolution['standing_rules'][self.rule_id]['recorded_at'] = '2999-01-01T00:00:00+00:00'
+        self.assertEqual(self.found(core, evolution),
+                         [('standing_rule_applied', 'claim', self.ruled, 'rule_not_in_force')])
+        core, evolution, _ = self.state()
+        version = evolution['claims'][self.ruled]['versions'][-1]
+        version['standing_rule']['evidence'] = {'other': version['standing_rule']['evidence']['notice']}
+        self.assertEqual(self.found(core, evolution),
+                         [('standing_rule_applied', 'claim', self.ruled, 'evidence_not_as_required')])
+        core, evolution, _ = self.state()
+        version = evolution['claims'][self.ruled]['versions'][-1]
+        core['inputs'][version['standing_rule']['evidence']['notice']['source_id']]['author'] = 'Someone else'
+        self.assertEqual(self.found(core, evolution),
+                         [('standing_rule_applied', 'claim', self.ruled, 'evidence_wrong_type')])
+        core, evolution, _ = self.state()
+        evolution['claims'][self.ruled]['versions'][-1]['standing_rule']['rule_id'] = 'sr-not-here'
+        self.assertEqual(self.found(core, evolution), [('standing_rule_applied', 'claim', self.ruled, 'unknown_rule')])
+
+    def test_check_exits_non_zero_on_a_violation(self):
+        self.withdraw(self.cited)
+        code, out = self.run_main('check')
+        self.assertEqual((code, json.loads(out)['by_invariant']['not_only_withdrawn']), (1, 1))
+
+    def test_the_sample_is_deterministic_for_a_seed(self):
+        first = json.loads(self.run_main('sample', '--count', '3', '--seed', '7', '--since', '2026-01-01')[1])
+        again = json.loads(self.run_main('sample', '--count', '3', '--seed', '7', '--since', '2026-01-01')[1])
+        self.assertEqual(first, again)
+        self.assertEqual(first['count'], 3)
+        # The agent's own changes only: claim versions at level none and Core records, never the owner's or a rule's.
+        self.assertEqual(set(first['by_kind']), {'claim_version', 'observation', 'decision', 'improvement_proposal'})
+        self.assertEqual(first['by_kind']['claim_version'], 3)
+        core, evolution, _ = self.state()
+        population = gizmo_invariants.candidates(core, evolution, '2026-01-01')
+        self.assertEqual({r['id'] for r in population if r['kind'] == 'claim_version'},
+                         {self.approved, self.ruled, self.plain})
+        everything = gizmo_invariants.sample(core, evolution, 100, 7, '2026-01-01')
+        self.assertEqual(everything['count'], everything['population'])
+        self.assertEqual(gizmo_invariants.sample(core, evolution, 5, 1, '2999-01-01')['population'], 0)
+        self.assertNotEqual([gizmo_invariants.sample(core, evolution, 2, seed, '2026-01-01')['sample'] for seed in range(6)],
+                            [first['sample'][:2]] * 6)
+
+    def test_output_carries_no_record_text(self):
+        self.withdraw(self.cited)
+        core, evolution, _ = self.state()
+        core['events'][self.ids['decision']]['sources'] = []
+        evolution['claims'][self.ruled]['versions'][-1]['standing_rule']['rule_id'] = 'sr-not-here'
+        outputs = [json.dumps(gizmo_invariants.check(core, evolution)),
+                   json.dumps(gizmo_invariants.sample(core, evolution, 100, 3, '2026-01-01')),
+                   self.run_main('check')[1]]
+        texts = (OBSERVATION, DECISION, PROPOSAL, *WORDS, self.root.name)
+        for output in outputs:
+            for text in texts:
+                self.assertNotIn(text, output)
+
+
+if __name__ == '__main__':
+    unittest.main()
+
+
+class ReportSectionTests(unittest.TestCase):
+    def test_the_weekly_report_shows_the_latest_check_only_when_saved(self):
+        import gizmo_report
+        with TemporaryDirectory() as folder, patch.object(gizmo_invariants, 'RESULT', Path(folder) / 'unused.json'):
+            root = Path(folder)
+            self.assertIsNone(gizmo_report.invariants(root))
+            self.assertEqual(gizmo_report.invariants_text(None), [])
+            result = {'violations': 2, 'by_invariant': {**dict.fromkeys(gizmo_invariants.INVARIANTS, 0),
+                                                        'not_only_withdrawn': 2}, 'details': [{'id': 'obs-1'}]}
+            gizmo_invariants.save(result, root / 'invariants' / 'latest.json')
+            shown = gizmo_report.invariants(root)
+            self.assertEqual((shown['violations'], set(shown)), (2, {'checked_at', 'violations', 'by_invariant'}))
+            text = '\n'.join(gizmo_report.invariants_text(shown))
+            self.assertIn('## Invariants: 2 violations', text)
+            self.assertIn("'not_only_withdrawn': 2", text)
+            self.assertNotIn('obs-1', text)
