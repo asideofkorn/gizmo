@@ -1,6 +1,7 @@
 """Additive contract changes, in force at once as provisional and reviewed by the owner afterwards.
 Fictional sources only."""
 import unittest
+from unittest.mock import patch
 
 import test_evolution
 from test_evolution import owner_word
@@ -212,12 +213,18 @@ class ContractAdditionTests(unittest.TestCase):
             self.add(sources=[gone])
 
     def test_withdrawing_the_cited_source_takes_the_addition_out_of_force_and_keeps_values(self):
-        self.add({'desk_note': NOTE})
+        addition = self.add({'desk_note': NOTE})['added'][0]['addition_id']
         self.update({'desk_note': 'hold'})
         self.core.withdraw_input(self.op(), self.why['source_id'], 'Fictional withdrawal', self.core.discover()['revision'])
         self.assertNotIn('provisional_fields', self.contract())
         current = self.read()
         self.assertEqual((current['reason'], current['value']['desk_note']), ('object_fields', 'hold'))
+        # Out of force, it can't be confirmed into a reviewed version, only rolled back.
+        with self.assertRaisesRegex(ValueError, 'out of force.*only be rolled back'):
+            self.review([{'addition_id': addition, 'decision': 'confirm'}])
+        self.assertEqual(self.contract()['version'], 1)
+        self.review([{'addition_id': addition, 'decision': 'roll_back'}])
+        self.assertEqual(self.contract()['version'], 1)
 
     def test_changes_that_are_not_additive_are_refused_and_name_the_approved_route(self):
         many = {name: 'string' for name in ('alpha', 'bravo', 'charlie', 'delta', 'echo', 'foxtrot', 'golf', 'hotel',
@@ -351,21 +358,125 @@ class ContractAdditionTests(unittest.TestCase):
         self.assertNotIn('approval_sources', contract)
         self.assertEqual(self.update({'notice': self.notice()})['version'], 2)
 
-    def test_a_drafted_contract_must_keep_claims_that_use_a_provisional_field(self):
-        self.add({'desk_note': NOTE})
-        self.update({'desk_note': 'hold'})
-        self.agent.capture_claim(self.op(), 'library', 'Tidal Atlas', 'branch', 'North', [self.source], self.rev())
+    def draft(self, contract):
+        """A worker drafts and evaluates a candidate; returns its ID and the evaluation."""
         job = self.w.list_evolution_work()['eligible'][0]
         attempt = self.w.claim_evolution_work(self.op(), job['work_id'])['result']['attempt']
-        without = {'predicates': {**LOAN['predicates'],
-                                  'branch': {'value_type': 'string', 'cardinality': 'one', 'temporal': False}}}
-        self.w.submit_evolution_result(self.op(), job['work_id'], attempt, {'contract': without, 'rationale': 'Fictional'})
+        self.w.submit_evolution_result(self.op(), job['work_id'], attempt, {'contract': contract, 'rationale': 'Fictional'})
         candidate = self.agent.discover_evolution('library')['candidates'][-1]['candidate_id']
         job = self.w.list_evolution_work()['eligible'][0]
         attempt = self.w.claim_evolution_work(self.op(), job['work_id'])['result']['attempt']
-        validation = self.w.submit_evolution_result(self.op(), job['work_id'], attempt,
-                                                    {'candidate_id': candidate})['result']['validation']
-        self.assertEqual((validation['passed'], validation['lost_claim_ids']), (False, [self.claim]))
+        return candidate, self.w.submit_evolution_result(self.op(), job['work_id'], attempt,
+                                                         {'candidate_id': candidate})['result']['validation']
+
+    def branch_drafting(self):
+        """A provisional desk_note in use, and a claim of an undeclared predicate that starts drafting."""
+        addition = self.add({'desk_note': NOTE})['added'][0]['addition_id']
+        self.update({'desk_note': 'hold'})
+        self.agent.capture_claim(self.op(), 'library', 'Tidal Atlas', 'branch', 'North', [self.source], self.rev())
+        branch = {'value_type': 'string', 'cardinality': 'one', 'temporal': False}
+        return addition, {'predicates': {**LOAN['predicates'], 'branch': branch}}
+
+    def test_workers_draft_from_the_reviewed_contract_with_provisional_additions_listed_beside_it(self):
+        self.branch_drafting()
+        job = self.w.list_evolution_work()['eligible'][0]
+        attempt = self.w.claim_evolution_work(self.op(), job['work_id'])['result']['attempt']
+        shown = self.w.get_evolution_work(job['work_id'], attempt)['inputs']['active_contract']
+        self.assertNotIn('desk_note', shown['contract']['predicates']['loan']['fields'])
+        self.assertEqual(list(shown['provisional_fields']['loan']), ['desk_note'])
+        self.assertIn('Leave them out of a draft', shown['provisional_note'])
+
+    def test_a_draft_needs_no_provisional_addition_and_promotion_leaves_it_provisional(self):
+        addition, drafted = self.branch_drafting()
+        candidate, validation = self.draft(drafted)
+        self.assertEqual((validation['passed'], validation['lost_claim_ids']), (True, []))
+        # The diff is against the reviewed contract, so it shows what promotion would make reviewed.
+        self.assertNotIn('desk_note', validation['contract_diff']['before']['predicates']['loan']['fields'])
+        self.e.review_domain_change(self.op(), candidate, True, 'Fictional operator review', self.rev())
+        contract = self.contract()
+        self.assertEqual((contract['version'], contract['authority']), (2, 'operator_review'))
+        self.assertNotIn('desk_note', self.agent.store.read()[1]['domains']['library']['versions']['2']['contract']
+                         ['predicates']['loan']['fields'])
+        self.assertEqual(contract['provisional_fields']['loan']['desk_note']['addition_id'], addition)
+        self.assertEqual(self.read()['provisional_fields'], ['desk_note'])
+        self.assertEqual(self.agent.store.read()[1]['contract_additions'][addition]['status'], 'provisional')
+        self.review([{'addition_id': addition, 'decision': 'confirm'}])
+        self.assertEqual(self.contract()['version'], 3)
+
+    def test_a_draft_that_declares_a_provisional_addition_fails_and_cannot_be_promoted(self):
+        addition, drafted = self.branch_drafting()
+        drafted['predicates']['loan'] = {**LOAN['predicates']['loan'],
+                                         'fields': {**LOAN['predicates']['loan']['fields'], 'desk_note': NOTE}}
+        candidate, validation = self.draft(drafted)
+        self.assertFalse(validation['passed'])
+        self.assertEqual(validation['provisional_additions_declared'],
+                         [{'addition_id': addition, 'predicate': 'loan', 'field': 'desk_note'}])
+        self.assertIn('loan', validation['contract_diff']['changed_predicates'])
+        with self.assertRaisesRegex(ValueError, "Only the owner's review_contract_additions"):
+            self.e.review_domain_change(self.op(), candidate, True, 'Fictional operator review', self.rev())
+        self.assertEqual((self.contract()['version'], self.read()['provisional_fields']), (1, ['desk_note']))
+
+    def test_a_draft_that_declares_a_provisional_predicate_fails(self):
+        addition = self.add_shelf()['added'][0]['addition_id']
+        self.agent.capture_claim(self.op(), 'library', 'Tidal Atlas', 'branch', 'North', [self.source], self.rev())
+        branch = {'value_type': 'string', 'cardinality': 'one', 'temporal': False}
+        _, validation = self.draft({'predicates': {**LOAN['predicates'], 'shelf': SHELF, 'branch': branch}})
+        self.assertEqual((validation['passed'], validation['provisional_additions_declared']),
+                         (False, [{'addition_id': addition, 'predicate': 'shelf'}]))
+
+    def standing(self, **scope):
+        from test_standing_approval import EVIDENCE
+        return self.agent.create_standing_rule(self.op(), 'library', ['loan'], 'The library says the loan moved on',
+                                               EVIDENCE, expected_revision=self.rev(), **scope,
+                                               **owner_word(self.core))['result']['rule_id']
+
+    def under_rule(self, rule, changes, engine):
+        source = self.note('Your copy is ready.')
+        return engine.update_claim(self.op(), self.claim, [source], 'The desk says so', self.rev(), changes=changes,
+                                   approval='standing', standing_rule={'rule_id': rule, 'evidence': {'notice': source}})
+
+    def test_a_standing_rule_does_not_reach_a_field_added_after_the_owner_approved_it(self):
+        rule = self.standing()  # every field of loan, as the owner reviewed it
+        scheduled = Evolution(self.root, writable=True, unattended=True)
+        addition = self.add({'desk_note': NOTE}, engine=scheduled)['added'][0]['addition_id']
+        with self.assertRaisesRegex(PermissionError, 'only what the owner has reviewed.*desk_note.*review_contract_additions'):
+            self.under_rule(rule, {'desk_note': 'hold'}, scheduled)
+        # The agent may still save it as its own, and the rule still covers reviewed fields of a claim without it.
+        self.update({'desk_note': 'hold'})
+        self.assertEqual(self.read()['approval'], 'none')
+        with self.assertRaisesRegex(PermissionError, 'desk_note'):
+            self.under_rule(rule, {'stage': 'ready'}, scheduled)  # the claim would still hold it under the rule
+        self.review([{'addition_id': addition, 'decision': 'confirm'}])
+        self.assertEqual(self.under_rule(rule, {'stage': 'ready'}, scheduled)['result']['approval'], 'standing')
+
+    def test_a_standing_rule_cannot_name_a_provisional_field(self):
+        self.add({'desk_note': NOTE})
+        with self.assertRaisesRegex(ValueError, 'declares no such field'):
+            self.standing(fields=['desk_note'])
+
+    def test_provisional_additions_cost_no_extra_core_reads(self):
+        for name in ('archive', 'catalogue', 'events'):
+            self.e.bootstrap_domain(self.op(), name, LOAN, 'Reviewed fictional contract', self.rev())
+        def reads():
+            counted = []
+            real = self.agent.core_store.read
+            def count():
+                counted.append(1)
+                return real()
+            with patch.object(self.agent.core_store, 'read', count):
+                found = []
+                for call in (lambda: self.agent.query_domain('library'),
+                             lambda: self.agent.discover_evolution(include_details=False),
+                             lambda: self.agent.discover_evolution()):
+                    counted.clear(); call(); found.append(len(counted))
+            return found
+        before = reads()
+        self.add({'desk_note': NOTE})
+        self.update({'desk_note': 'hold'})
+        after = reads()
+        self.assertEqual(after[:2], before[:2])  # query_domain shares its snapshot; the cheap listing reads none
+        self.assertEqual(after[1], 0)
+        self.assertLessEqual(after[2], before[2] + 1)  # one snapshot, whatever the number of domains
 
 
 if __name__ == '__main__':

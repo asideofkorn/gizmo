@@ -12,6 +12,8 @@ import json
 import re
 import time
 import threading
+from contextvars import ContextVar
+import functools
 from typing import Any, Literal
 
 from store import Store, Conflict
@@ -385,6 +387,28 @@ class EvolutionStore(Store):
         return super()._git(*args, **kwargs)
 
 
+_READ_SCOPE = ContextVar('gizmo_evolution_read', default=None)
+
+
+def one_read(method):
+    """Run a read call on one Core snapshot, computing each domain's provisional overlay once.
+
+    Reads already share one consistent view per request through read_session when served; this keeps a direct
+    call to the same number of Core loads, whether or not the workspace holds provisional additions. Never
+    entered by a write, whose Core snapshot is pinned instead."""
+    @functools.wraps(method)
+    def call(self, *args, **kwargs):
+        scope = _READ_SCOPE.get()
+        if self._core_pin is not None or (scope is not None and scope['engine'] is self):
+            return method(self, *args, **kwargs)
+        token = _READ_SCOPE.set({'engine': self, 'core': None, 'overlays': {}})
+        try:
+            return method(self, *args, **kwargs)
+        finally:
+            _READ_SCOPE.reset(token)
+    return call
+
+
 class Evolution:
     def __init__(self, root, *, writable=False, can_execute=False, worker_id=None, clock=time.time, repair_reviewer=False,
                  unattended=False):
@@ -473,9 +497,17 @@ class Evolution:
         return pin["inputs"][key]
 
     def _core_read(self):
-        """The Core snapshot pinned for the current write (and guarded at commit), else a fresh read."""
+        """The Core snapshot pinned for the current write (and guarded at commit), else the one read call's
+        snapshot (see one_read), else a fresh read."""
         pin = self._core_pin
-        return pin["read"] if pin is not None else self.core_store.read()
+        if pin is not None:
+            return pin["read"]
+        scope = _READ_SCOPE.get()
+        if scope is not None and scope['engine'] is self:
+            if scope['core'] is None:
+                scope['core'] = self.core_store.read()
+            return scope['core']
+        return self.core_store.read()
 
     def _core_ancestor(self, older, newer):
         with self._pinned_reads():
@@ -493,17 +525,51 @@ class Evolution:
                 pin["history"][revision] = load()
         return pin["history"][revision]
 
-    def _active(self, state, domain):
-        """The contract version in force, with any provisional additions in force (see evolution_additions)."""
+    @staticmethod
+    def _reviewed(state, domain):
+        """The reviewed contract version in force, without provisional additions.
+
+        Whatever carries the owner's or an operator's authority reads this one: drafting, evaluation and its
+        contract_diff, promotion, and the scope of standing rules. A provisional addition gains that authority only
+        through the owner's own review of it (review_contract_additions)."""
         row = state.get('domains', {}).get(domain, {})
         version = row.get('active_version')
-        found = row.get('versions', {}).get(str(version)) if version is not None else None
-        if found is None or not state.get('contract_additions'):
+        return row.get('versions', {}).get(str(version)) if version is not None else None
+
+    def _active(self, state, domain):
+        """The contract version claims are checked against: the reviewed one with the provisional additions in force
+        laid over it (see evolution_additions). Use _reviewed where authority depends on it."""
+        found = self._reviewed(state, domain)
+        if found is None or not any(row['domain'] == domain and row['status'] != 'confirmed'
+                                    for row in state.get('contract_additions', {}).values()):
             return found
+        scope = _READ_SCOPE.get()
+        cache = scope['overlays'] if scope is not None and scope['engine'] is self and self._core_pin is None else None
+        if cache is not None and domain in cache and cache[domain][0] is state:
+            return cache[domain][1]
         import evolution_additions
+        result = evolution_additions.overlaid(state, domain, found, self._withdrawn())
+        if cache is not None:
+            cache[domain] = (state, result)  # Holding state keeps its identity from being reused.
+        return result
+
+    def _withdrawn(self):
+        """IDs of withdrawn inputs and records in the Core snapshot this call reads."""
         _, core = self._core_read()
-        withdrawn = set(core.get('withdrawn_inputs', {})) | set(core.get('withdrawn_records', {}))
-        return evolution_additions.overlaid(state, domain, found, withdrawn)
+        return set(core.get('withdrawn_inputs', {})) | set(core.get('withdrawn_records', {}))
+
+    def _worker_contract(self, state, domain):
+        """What a worker drafts from: the reviewed contract, with provisional additions listed beside it rather than
+        declared in it, so a draft doesn't carry them into a version an operator promotes."""
+        reviewed, active = self._reviewed(state, domain), self._active(state, domain)
+        if reviewed is None or active is reviewed:
+            return reviewed
+        shown = copy.deepcopy(reviewed)
+        listed = {key: copy.deepcopy(active[key]) for key in ('provisional_fields', 'provisional_predicates') if key in active}
+        if listed:
+            import evolution_additions
+            shown.update(listed, provisional_note=evolution_additions.WORKER_NOTE)
+        return shown
 
     @staticmethod
     def _latest(row):
@@ -925,12 +991,13 @@ class Evolution:
                 shown['approval_evidence']='withdrawn'
         return shown
 
+    @one_read
     def discover_evolution(self, domain: str | None = None, include_details: bool = True) -> dict[str, Any]:
         """List domain names/revision cheaply, or include source-checked contracts and candidates."""
         return self._discovered(*self.store.read(), domain, include_details)
 
     def _discovered(self, revision, state, domain, include_details):
-        domains = sorted(d for d in state.get('domains', {}) if self._active(state, d))
+        domains = sorted(d for d in state.get('domains', {}) if self._reviewed(state, d))
         contracts = ({d: self._public_contract(state,self._active(state, d)) for d in domains if domain is None or d == domain}
                      if include_details else {})
         provisional = sorted({c['domain'] for c in state.get('claims', {}).values()} - set(domains))
@@ -1318,6 +1385,7 @@ class Evolution:
                                   'remove standing rules, answer proposals, or relabel, retire or restore claims; '
                                   'leave it for the user.')
 
+    @one_read
     def query_domain(self, domain: str, subject: str | None = None, predicate: str | None = None,
                      at: str | None = None, query: str | None = None,
                      evidence_format: Literal['full','compact_v1'] = 'full',
@@ -1348,7 +1416,7 @@ class Evolution:
         scope_label = subject if subject is not None else (None if (query or '').startswith('ent-') else query)
         subject_scope = None
         if scope_label:
-            _, core_state = self.core_store.read()
+            _, core_state = self._core_read()
             subject_refs = {key:row['versions'][-1].get('subject', row['subject'])
                             for key,row in {**state.get('claims',{}), **(state.get('retired_claims',{}) if include_history else {})}.items()
                             if row['domain']==domain}
@@ -1692,6 +1760,7 @@ class Evolution:
                     'all current claims and source evidence. No semantic judgement or promotion is delegated. '
                     'The server rechecks these pins, source availability and all validation rules at submission.'}
 
+    @one_read
     def get_evolution_work(self, work_id: str, attempt: int) -> dict[str, Any]:
         _,state=self.store.read();job=state.get('jobs',{}).get(work_id)
         if not job:raise ValueError('Unknown work item.')
@@ -1730,7 +1799,7 @@ class Evolution:
         # Never send retained values whose support has since been withdrawn.
         safe_ids={c['claim_id'] for c in matches+provisional}
         inputs.update(domain=domain,claims=[c for c in claims if c['claim_id'] in safe_ids],
-                      active_contract=self._public_contract(state,self._active(state,domain)),model_gaps=provisional,
+                      active_contract=self._public_contract(state,self._worker_contract(state,domain)),model_gaps=provisional,
                       source_evidence=evidence,source_gaps=gaps)
         if 'candidate_id' in inputs:inputs['candidate']=self._public_candidate(state['candidates'][inputs['candidate_id']])
         context_format=job['spec'].get('context_format')
@@ -1798,7 +1867,7 @@ class Evolution:
         usable = [claim | {'approval': evolution_approval.level(claim)} for claim in claims if claim['claim_id'] in safe]
         inputs = copy.deepcopy(job['inputs']) | {'domain': domain}
         contract, history = select_active_contract_context(
-            self._public_contract(state, self._active(state, domain)), state.get('candidates', {}), domain)
+            self._public_contract(state, self._worker_contract(state, domain)), state.get('candidates', {}), domain)
         if contract and contract.pop('validation', None) is not None: history = {'omitted_fields': ['validation']}
         inputs['active_contract'] = contract
         if history is not None: inputs['active_contract_context'] = history
@@ -1822,12 +1891,17 @@ class Evolution:
     def _validate_candidate(self,state,candidate):
         domain=candidate['domain']
         if candidate['base_fingerprint']!=self._fingerprint(state,domain):raise ValueError('Candidate evidence or active contract changed; nominate again.')
+        import evolution_additions
+        # The candidate is judged as it would be read once promoted: with the provisional additions still laid
+        # over it, so it needn't (and may not) declare them. The diff is against the reviewed contract, so
+        # everything a promotion would make reviewed shows as a change.
         before,old_missing,old_gaps=self._view(state,domain)
-        after,new_missing,new_gaps=self._view(state,domain,candidate['contract'])
+        after,new_missing,new_gaps=self._view(state,domain,evolution_additions.over_candidate(self,state,domain,candidate['contract']))
         old_ids={c['claim_id'] for c in before};new_ids={c['claim_id'] for c in after}
         lost=sorted(old_ids-new_ids);resolved=sorted(new_ids-old_ids)
-        valid=not lost and bool(resolved) and not new_gaps
-        before_contract = (self._active(state, domain) or {}).get('contract')
+        declared=evolution_additions.declared_by(state,domain,self._reviewed(state,domain),candidate['contract'])
+        valid=not lost and bool(resolved) and not new_gaps and not declared
+        before_contract = (self._reviewed(state, domain) or {}).get('contract')
         changed = sorted(set((before_contract or {}).get('predicates',{})) | set(candidate['contract']['predicates']))
         changed = [p for p in changed if (before_contract or {}).get('predicates',{}).get(p) != candidate['contract']['predicates'].get(p)]
         return {'passed':valid,'preserved_claim_ids':sorted(new_ids & old_ids),'lost_claim_ids':lost,
@@ -1838,7 +1912,9 @@ class Evolution:
                 'semantic_verification':'not_established','baseline_fingerprint':candidate['base_fingerprint'],
                 'contract_diff':{'before':copy.deepcopy(before_contract),'after':copy.deepcopy(candidate['contract']),'changed_predicates':changed},
                 'migration_preview':[{'claim_id':c['claim_id'],'from_predicate':c.get('original_predicate',c['predicate']),
-                                      'to_predicate':c['predicate'],'canonical_claim_unchanged':True} for c in after]}
+                                      'to_predicate':c['predicate'],'canonical_claim_unchanged':True} for c in after],
+                **({'provisional_additions_declared':declared,'provisional_additions_note':evolution_additions.DECLARED_NOTE}
+                   if declared else {})}
 
     def submit_evolution_result(self, operation_id: str, work_id: str, attempt: int, result: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(result,dict):raise ValueError('Expected structured result.')
@@ -1995,6 +2071,7 @@ class Evolution:
                 candidate.update(status='rejected',review_reason=reason)
                 return {'candidate_id':candidate_id,'status':'rejected',**({'repairs':repairs} if repairs else {})}
             validation=self._validate_candidate(state,candidate)
+            if validation.get('provisional_additions_declared'):raise ValueError(validation['provisional_additions_note'])
             if not validation['passed']:raise ValueError('Candidate failed server-side preservation/coverage checks.')
             if batch and validation['remaining_model_gaps']:
                 raise ValueError('Batch activation requires no remaining model gaps.')

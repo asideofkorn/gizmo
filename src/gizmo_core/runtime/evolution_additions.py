@@ -93,6 +93,56 @@ def overlaid(state, domain, version, withdrawn=frozenset()):
     return result
 
 
+def over_candidate(engine, state, domain, contract):
+    """A drafted contract as claims would be read against it once promoted: with the provisional additions in force
+    laid over it, as they are over every reviewed version until the owner reviews them."""
+    if not rows(state, domain, PROVISIONAL):
+        return contract
+    return overlaid(state, domain, {'version': None, 'contract': contract}, engine._withdrawn())['contract']
+
+
+def declared_by(state, domain, reviewed, contract):
+    """The provisional additions a drafted contract declares although the reviewed one doesn't.
+
+    Promoting such a draft would make them reviewed without the owner's review of them, so evaluation fails it and
+    review_domain_change refuses it. Out-of-force ones count too: only the owner settles an addition."""
+    base = ((reviewed or {}).get('contract') or {}).get('predicates', {})
+    drafted = (contract or {}).get('predicates', {})
+    found = []
+    for row in rows(state, domain, PROVISIONAL):
+        if row['kind'] == PREDICATE:
+            hit = row['predicate'] in drafted and row['predicate'] not in base
+        else:
+            hit = (row['field'] in (drafted.get(row['predicate']) or {}).get('fields', {})
+                   and row['field'] not in (base.get(row['predicate']) or {}).get('fields', {}))
+        if hit:
+            found.append({'addition_id': row['addition_id'], 'predicate': row['predicate'],
+                          **({'field': row['field']} if row['field'] else {})})
+    return found
+
+
+DECLARED_NOTE = ('The draft declares provisional additions, listed under provisional_additions_declared. Only the '
+                 "owner's review_contract_additions makes one part of a reviewed contract. Draft without them: they "
+                 'stay in force, provisional, over whichever version is promoted.')
+WORKER_NOTE = ('provisional_fields and provisional_predicates are in force and wait for the owner\'s review. Claims '
+               'that use them already match. Leave them out of a draft: evaluation fails a draft that declares one.')
+
+
+def standing_refusal(version, predicate, after):
+    """Why a standing rule can't cover a claim that would hold a provisional addition, or None.
+
+    The owner approved the rule for the contract they had reviewed; a field or predicate added since is not theirs
+    until they review it, however wide the rule's scope."""
+    held = marked(version, {'predicate': predicate, 'value': after})
+    if not held:
+        return None
+    what = (f'the provisional predicate {predicate!r}' if held.get('provisional_predicate') else
+            f'the provisional field{"s" if len(held["provisional_fields"]) > 1 else ""} '
+            f'{", ".join(held["provisional_fields"])} on {predicate!r}')
+    return (f"A standing rule covers only what the owner has reviewed, and this claim would hold {what}, added to the "
+            'contract since and not yet reviewed. The owner confirms it with review_contract_additions first.')
+
+
 def public(row):
     return {key: copy.deepcopy(row[key]) for key in
             ('addition_id', 'type', 'reason', 'sources', 'contributor', 'added_at', 'status')}
@@ -291,6 +341,9 @@ def review(engine, state, decisions, reason, approved_by, approval_sources):
                              'provisional additions under each contract.')
         if row['status'] != PROVISIONAL:
             raise ValueError(f'{_label(row)} was already {row["status"].replace("_", " ")}.')
+        if item['decision'] == 'confirm' and {s['source_id'] for s in row.get('sources', [])} & engine._withdrawn():
+            raise ValueError(f'{_label(row)} is out of force: a source it cites was withdrawn. It can only be rolled '
+                             'back; add it again, citing an available source, if it is still needed.')
         found.append((row, item['decision']))
     domains = {}
     for row, decision in found:
