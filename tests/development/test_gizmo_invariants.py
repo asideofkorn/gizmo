@@ -1,7 +1,9 @@
 """The invariant checker and the audit sample, on a fictional workspace built through the real tools.
 
 Each planted violation is written into a copy of the stored state, as a bug, an older release or a hand edit
-could leave it: the runtime itself refuses every one of them at write time.
+could leave it: the runtime itself refuses every one of them at write time. Every test runs three ways: on the
+Git store; on the Git store's state put through the PostgreSQL reader's filter, as the PostgreSQL store returns
+it (FilteredViewTests); and on a real PostgreSQL workspace when GIZMO_TEST_PG_DSN is set (PostgresInvariantTests).
 """
 import contextlib
 import copy
@@ -12,7 +14,9 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
+import gizmo_core
 import gizmo_invariants
+import test_postgres_runtime
 import test_standing_approval
 
 OBSERVATION = 'Fictional finding about the reading room lamps'
@@ -49,11 +53,19 @@ class InvariantTests(test_standing_approval.Fixture, unittest.TestCase):
                                   self.core.discover()['revision'], **extra)['result']['source_id']
 
     def state(self):
-        core, evolution, extra = gizmo_invariants.load(self.root)
-        return copy.deepcopy(core), copy.deepcopy(evolution), extra
+        core, evolution, *self.extra = gizmo_invariants.load(self.root)
+        return copy.deepcopy(core), copy.deepcopy(evolution), self.extra
+
+    def result(self, core, evolution):
+        return gizmo_invariants.check(core, evolution, *self.extra)
 
     def found(self, core, evolution):
-        return [(v['invariant'], v['kind'], v['id'], v['reason']) for v in gizmo_invariants.check(core, evolution)['details']]
+        return [(v['invariant'], v['kind'], v['id'], v['reason']) for v in self.result(core, evolution)['details']]
+
+    def observe(self, text, sources):
+        saved = self.core.capture_observation(self.op(), 'library', 'Reading room', text, sources,
+                                              self.core.discover()['revision'])
+        return {'source_id': saved['result']['source_id'], 'revision': saved['revision'], 'locator': 'line 1'}
 
     def run_main(self, *args):
         out = io.StringIO()
@@ -91,10 +103,38 @@ class InvariantTests(test_standing_approval.Fixture, unittest.TestCase):
         # A claim whose evidence is withdrawn is withheld from reads, which is the runtime's own enforcement.
         self.withdraw(self.source)
         core, evolution, _ = self.state()
-        result = gizmo_invariants.check(core, evolution)
+        result = self.result(core, evolution)
         self.assertEqual((result['withheld_claims'], result['by_invariant']['cited_source_resolves']), (3, 0))
         # The decision also cites a URL, so it still rests on something.
         self.assertEqual(result['by_invariant']['not_only_withdrawn'], 1)
+
+    def test_a_claim_citing_a_record_whose_input_was_withdrawn_is_withheld_not_a_violation(self):
+        note = self.note('The atlas stand wobbles.')
+        observed = self.observe('Fictional finding about the atlas stand', [note['source_id']])
+        decided = self.core.record_decision(self.op(), 'library', 'Reading room', 'Fictional choice about the stand',
+                                            [observed['source_id']], self.core.discover()['revision'],
+                                            decided_by='Fictional team')['result']['source_id']
+        claim = self.agent.capture_claim(self.op(), 'library', 'Atlas stand', 'loan', test_standing_approval.VALUE,
+                                         [observed], self.rev())['result']['claim_id']
+        code, out = self.run_main('check')
+        self.assertEqual((code, json.loads(out)['withheld_claims']), (0, 0))
+        self.withdraw(note)
+        code, out = self.run_main('check')
+        result = json.loads(out)
+        # The observation rests only on the withdrawn note, and the decision only on that observation.
+        self.assertEqual(sorted((v['invariant'], v['id']) for v in result['details']),
+                         sorted([('not_only_withdrawn', observed['source_id']), ('not_only_withdrawn', decided)]))
+        self.assertNotIn(claim, out)
+        self.assertEqual((code, result['checked']['records'], result['withheld_records'], result['withheld_claims']),
+                         (1, 5, 2, 1))
+
+    def test_standing_evidence_on_a_withheld_record_is_not_missing(self):
+        core, evolution, _ = self.state()
+        version = evolution['claims'][self.ruled]['versions'][-1]
+        evidence = version['standing_rule']['evidence']['notice']['source_id']
+        # A record citing the evidence is withheld when the evidence is denied; the evidence itself still resolves.
+        result = gizmo_invariants.check(core, evolution, self.extra[0], {evidence})
+        self.assertEqual((result['violations'], result['withheld_claims']), (0, 1))
 
     def test_an_approved_value_replaced_or_retired_at_a_lower_level(self):
         core, evolution, _ = self.state()
@@ -160,7 +200,7 @@ class InvariantTests(test_standing_approval.Fixture, unittest.TestCase):
         core, evolution, _ = self.state()
         core['events'][self.ids['decision']]['sources'] = []
         evolution['claims'][self.ruled]['versions'][-1]['standing_rule']['rule_id'] = 'sr-not-here'
-        outputs = [json.dumps(gizmo_invariants.check(core, evolution)),
+        outputs = [json.dumps(self.result(core, evolution)),
                    json.dumps(gizmo_invariants.sample(core, evolution, 100, 3, '2026-01-01')),
                    self.run_main('check')[1]]
         texts = (OBSERVATION, DECISION, PROPOSAL, *WORDS, self.root.name)
@@ -168,9 +208,6 @@ class InvariantTests(test_standing_approval.Fixture, unittest.TestCase):
             for text in texts:
                 self.assertNotIn(text, output)
 
-
-if __name__ == '__main__':
-    unittest.main()
 
 
 class ReportSectionTests(unittest.TestCase):
@@ -189,3 +226,53 @@ class ReportSectionTests(unittest.TestCase):
             self.assertIn('## Invariants: 2 violations', text)
             self.assertIn("'not_only_withdrawn': 2", text)
             self.assertNotIn('obs-1', text)
+
+
+class FilteredViewTests(InvariantTests):
+    """Every check on the state the PostgreSQL reader store returns: Core through PostgresStore._filter.
+
+    The checker then gets the reader's filtered view from store.read() and the stored rows separately, as it does
+    on PostgreSQL. Results must match the Git store's.
+    """
+    deny = frozenset()  # sources denied to the reader by role, with no withdrawal
+
+    def setUp(self):
+        super().setUp()
+        postgres_store = gizmo_core.load('postgres_store')
+
+        def core(backend, workspace):
+            revision, stored = backend.open_store(workspace, role='reader').read()
+            denied = set(stored.get('withdrawn_inputs', {})) | set(stored.get('withdrawn_records', {})) | self.deny
+            return revision, postgres_store.PostgresStore._filter(None, stored, denied), dict(stored), denied
+        guard = patch.object(gizmo_invariants, '_core', core); guard.start(); self.addCleanup(guard.stop)
+
+    def test_the_reader_filter_hides_what_the_checker_must_still_see(self):
+        self.withdraw(self.cited)
+        postgres_store = gizmo_core.load('postgres_store')
+        revision, stored = gizmo_core.load('backend').open_store(self.root, role='reader').read()
+        filtered = postgres_store.PostgresStore._filter(None, stored, {self.cited['source_id']})
+        self.assertNotIn(self.ids['observation'], filtered['events'])  # what a check of the reader's view would miss
+        self.assertEqual(self.found(*self.state()[:2]),
+                         [('not_only_withdrawn', 'observation', self.ids['observation'], 'only_withdrawn')])
+
+    def test_a_source_denied_to_the_reader_without_a_withdrawal_is_withheld_not_a_violation(self):
+        self.deny = frozenset({self.cited['source_id']})
+        code, out = self.run_main('check')
+        result = json.loads(out)
+        self.assertEqual((code, result['violations'], result['withheld_records']), (0, 0, 1))
+
+
+class PostgresInvariantTests(test_postgres_runtime.PostgreSQLFixture, InvariantTests):
+    """Every check on a real PostgreSQL workspace, read through the reader connection."""
+
+    def test_the_workspace_is_postgresql_and_its_reader_view_is_filtered(self):
+        backend = gizmo_core.load('backend')
+        self.assertTrue(backend.is_postgres(self.root))
+        self.withdraw(self.cited)
+        self.assertNotIn(self.ids['observation'], backend.open_store(self.root, role='reader').read()[1]['events'])
+        self.assertEqual(self.found(*self.state()[:2]),
+                         [('not_only_withdrawn', 'observation', self.ids['observation'], 'only_withdrawn')])
+
+
+if __name__ == '__main__':
+    unittest.main()
