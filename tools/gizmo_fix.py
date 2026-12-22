@@ -541,11 +541,11 @@ class Fixer:
             stored = gate_state.get("reviews") or {}
         except (OSError, ValueError):
             return None
-        # A hold is recorded against the pull request, so a moved head does not end it.
-        held = str(pr.get("number")) in (gate_state.get("held_prs") or {})
         head = pr.get("headRefOid")
         found = sorted((r for r in stored.values() if head and head in (r.get("head"), r.get("status_head"))),
                        key=lambda r: str(r.get("at")))
+        # Whether the gate holds it for the owner is the gate's own answer, from the same state.
+        held = bool(gizmo_review.owner_hold(gate_state, pr, found[-1] if found else None))
         if not found:
             return {"verdict": None, "review_id": None, "summary": "", "findings": [], "held": True} if held else None
         try:
@@ -555,7 +555,7 @@ class Fixer:
             verdict = {}
         return {"verdict": found[-1].get("verdict"), "review_id": found[-1].get("review_id"),
                 "summary": verdict.get("summary") or "", "findings": verdict.get("findings") or [],
-                **({"held": True} if held or found[-1].get("held_noted") == head else {})}
+                **({"held": True} if held else {})}
 
     def identity(self):
         def get(key):

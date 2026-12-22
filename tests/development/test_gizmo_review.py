@@ -1,5 +1,5 @@
 """Eligibility, held paths, risk flags, budget, kill switch and merging, with GitHub and the reviewer faked."""
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import os
@@ -9,6 +9,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest import mock
 
+import gizmo_fix as gf
 import gizmo_review as gr
 
 T0 = datetime(2026, 12, 9, 18, 0, tzinfo=timezone.utc)
@@ -289,7 +290,7 @@ class GateTests(unittest.TestCase):
                     merges = report_kind == "no flag" and (
                         file_kind == "ordinary" or (file_kind == "sensitive" and branch_kind == "other"))
                     with self.subTest(branch=branch_kind, file=file_kind, report=report_kind):
-                        events = self.on_branch(number, branch, (path,), report)
+                        events = self.on_branch(number, f"{branch}-{number}", (path,), report)
                         self.assertEqual(events, ["reviewed", "merged" if merges else "held_for_owner"])
 
     def test_every_permission_and_approval_file_by_branch(self):
@@ -340,8 +341,8 @@ class GateTests(unittest.TestCase):
             self.assertEqual(self.push(7, diff, PASS, f"h{n}"), ["reviewed", "held_for_owner"], diff)
             review_comment, held_comment = [c[2] for c in self.g.calls if c[0] == "comment"][-2:]
             self.assertIn("**Risk flags:** none raised", review_comment)  # later reviews still run and report
-            self.assertIn("that hold stands", review_comment)
-            self.assertIn("that hold stands until the owner merges it", held_comment)
+            self.assertIn("keeps that hold whatever later reviews say", review_comment)
+            self.assertIn("keeps that hold whatever later reviews say", held_comment)
             self.assertIn("gateway.py:40 lets the reader profile write", held_comment)
         self.assertEqual(self.push(7, "diff d", PASS, "h6"), ["held_for_owner"])  # same diff, branch updated
         self.assertNotIn("merge", self.g.kinds())
@@ -525,6 +526,107 @@ class GateTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "outside the home folder"):
                     gr.Gate(root=self.g.root).workdir("rv-20261209-180000-7-abcdef")
                 self.assertEqual(list(Path(home).iterdir()), [])
+
+
+FIX_BRANCH = gr.FIX_PREFIX + "aaaa111111-20261209-100000-aaaa1111"
+PROBLEM = {"signature": "aaaa111111", "status": "open", "count": 9, "source": "call",
+           "error_category": "invalid_request"}
+HELD_STEP = (None, "the review gate held it for the owner")
+FLAGGED = {**PASS, "risk": risk(widens_permissions="lets the reader profile write")}
+
+
+class SharedStateTests(unittest.TestCase):
+    """The real gate loop and the real fixer read one state, so they give one answer."""
+
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.g = FakeGate(Path(temp.name))
+        self.fixer = gf.Fixer(root=Path(temp.name), clock=lambda: T0)
+
+    def change(self, number=7, branch=FIX_BRANCH, files=("src/x.py",), labels=(gr.LABEL,), head="h1"):
+        c = pr(number, files=files, labels=labels, head=head)
+        c.update(headRefName=branch, createdAt=(T0 - timedelta(hours=1)).isoformat())
+        return c
+
+    def gate(self, change, diff, verdict, others=()):
+        self.g.prs = [*others, change]
+        self.g.diffs[change["number"]] = diff
+        self.g.reviewer_output = (0, stream(verdict))
+        return [e["event"] for e in gr.run(self.g) if e.get("pr") == change["number"]]
+
+    def step(self, change, stale=False):
+        review = self.fixer.review_of(change)
+        if stale:
+            change = {**change, "createdAt": (T0 - gf.STALE_AFTER - timedelta(days=1)).isoformat()}
+        return gf.next_step(change, PROBLEM, review, [], T0)
+
+    def test_pass_with_a_flag(self):
+        c = self.change()
+        self.assertEqual(self.gate(c, "a", FLAGGED), ["reviewed", "held_for_owner"])
+        self.assertEqual(self.step(c), HELD_STEP)
+        self.assertEqual(self.step(c, stale=True), HELD_STEP)
+
+    def test_fail_with_a_flag_is_a_failed_review_for_the_fixer_then_held_once_a_review_passes(self):
+        c = self.change()
+        failed = {**FAIL, "risk": risk(handles_credentials="reads the token file")}
+        self.assertEqual(self.gate(c, "a", failed), ["reviewed"])
+        self.assertFalse(any("owner merges" in x[2] for x in self.g.calls if x[0] == "comment"))
+        self.assertEqual(self.step(c)[0], "revise")
+        self.assertEqual(self.step(c, stale=True)[0], "close")
+        fixed = self.change(head="h2")
+        self.assertEqual(self.gate(fixed, "b", PASS), ["reviewed", "held_for_owner"])
+        self.assertIn("reads the token file", self.g.calls[-1][2])
+        self.assertEqual(self.step(fixed, stale=True), HELD_STEP)
+        moved = self.change(head="h3")  # pushed again, not reviewed yet: still held
+        self.assertEqual(self.step(moved, stale=True), HELD_STEP)
+
+    def test_a_label_hold_ends_when_the_label_is_removed(self):
+        c = self.change(branch="claude/x", labels=(gr.LABEL, gr.HOLD_LABEL))
+        self.assertEqual(self.gate(c, "a", PASS), ["reviewed", "held_for_owner"])
+        self.assertEqual(self.step(c), (None, "waits for the owner"))
+        unlabelled = self.change(branch="claude/x", head="h2")
+        self.assertIsNone(self.fixer.review_of(unlabelled))  # not held: the label hold is not sticky
+        self.assertEqual(self.gate(unlabelled, "a", PASS), ["merged"])
+        self.assertNotIn("held", self.fixer.review_of(unlabelled))
+        self.assertEqual(self.g.state().get("held_prs", {}), {})
+
+    def test_a_path_hold_ends_when_the_path_is_gone(self):
+        c = self.change(files=("src/gizmo_core/runtime/gateway.py",))
+        self.assertEqual(self.gate(c, "a", PASS), ["reviewed", "held_for_owner"])
+        self.assertEqual(self.step(c, stale=True), HELD_STEP)
+        without = self.change(head="h2")
+        self.assertEqual(self.gate(without, "b", PASS), ["reviewed", "merged"])
+        self.assertNotIn("held", self.fixer.review_of(without))
+
+    def test_a_review_from_before_risk_reports(self):
+        self.g.save({"schema": 1, "noted": {}, "reviews": {hashlib.sha256(b"a").hexdigest(): {
+            "verdict": "pass", "review_id": "rv-old", "head": "h1", "at": T0.isoformat()}}})
+        c = self.change()
+        self.assertEqual(self.gate(c, "a", PASS), ["held_for_owner"])
+        self.assertEqual(self.step(c, stale=True), HELD_STEP)
+        newer = self.change(head="h2")
+        self.assertEqual(self.gate(newer, "b", PASS), ["reviewed", "merged"])
+        self.assertNotIn("held", self.fixer.review_of(newer))
+
+    def test_closed_and_reopened(self):
+        c = self.change()
+        self.assertEqual(self.gate(c, "a", FLAGGED), ["reviewed", "held_for_owner"])
+        self.g.prs = []
+        gr.run(self.g)  # closed
+        reopened = self.change(head="h2")
+        self.assertEqual(self.gate(reopened, "b", PASS), ["reviewed", "held_for_owner"])
+        self.assertEqual(self.step(reopened, stale=True), HELD_STEP)
+
+    def test_a_replacement_from_the_same_branch_stays_held_and_another_branch_does_not(self):
+        self.assertEqual(self.gate(self.change(), "a", FLAGGED), ["reviewed", "held_for_owner"])
+        replacement = self.change(number=8, head="h8")
+        self.assertEqual(self.gate(replacement, "b", PASS), ["reviewed", "held_for_owner"])
+        self.assertIn("held this PR or its branch", self.g.calls[-1][2])
+        self.assertEqual(self.step(replacement, stale=True), HELD_STEP)
+        # the stated limit: the same change on a different branch gets a fresh review
+        other = self.change(number=9, branch="claude/other", head="h9")
+        self.assertEqual(self.gate(other, "c", PASS), ["reviewed", "merged"])
 
 
 def git(*args, cwd=None):

@@ -503,7 +503,8 @@ class Upkeep(Base):
             "verdict": "fail", "summary": FAILED_REVIEW["summary"], "findings": FAILED_REVIEW["findings"]}}))
         (gate / "state.json").write_text(json.dumps({"reviews": {
             "k1": {"verdict": "fail", "review_id": "rv-1", "head": "old", "status_head": "head7", "at": "2026-12-09T10:00:00+00:00"},
-            "k2": {"verdict": "pass", "review_id": "rv-gone", "head": "head8", "at": "2026-12-09T11:00:00+00:00"}}}))
+            "k2": {"verdict": "pass", "review_id": "rv-gone", "head": "head8", "at": "2026-12-09T11:00:00+00:00",
+                   "risk": {"raised": {}, "problem": None}}}}))
         real = gf.Fixer(root=self.fixer.root, clock=lambda: T0)
         self.assertEqual(real.review_of(pull(7)), FAILED_REVIEW)
         self.assertEqual(real.review_of(pull(8)), {"verdict": "pass", "review_id": "rv-gone", "summary": "", "findings": []})
@@ -591,17 +592,19 @@ class PinAndOutput(Base):
         self.assertEqual([c for c in self.fixer.calls if c[0] == "close"], [])
         gate = self.fixer.root / "review"
         gate.mkdir(parents=True, exist_ok=True)
+        flagged = {"raised": {"exposes_network": "binds every interface"}, "problem": None}
         (gate / "state.json").write_text(json.dumps({"reviews": {
             "k1": {"verdict": "pass", "review_id": "rv-3", "head": "head7", "at": "2026-12-09T10:00:00+00:00",
-                   "held_noted": "head7"}}}))
+                   "risk": flagged}}}))
         self.assertTrue(gf.Fixer(root=self.fixer.root, clock=lambda: T0).review_of(pull(7))["held"])
-        (gate / "state.json").write_text(json.dumps({"reviews": {  # held for an earlier head: not this one
-            "k1": {"verdict": "pass", "review_id": "rv-3", "head": "old7", "status_head": "head7",
-                   "at": "2026-12-09T10:00:00+00:00", "held_noted": "old7"}}}))
+        (gate / "state.json").write_text(json.dumps({"reviews": {  # a clean report holds nothing
+            "k1": {"verdict": "pass", "review_id": "rv-3", "head": "head7", "at": "2026-12-09T10:00:00+00:00",
+                   "risk": {"raised": {}, "problem": None}}}}))
         self.assertNotIn("held", gf.Fixer(root=self.fixer.root, clock=lambda: T0).review_of(pull(7)))
-        (gate / "state.json").write_text(json.dumps({"held_prs": {"7": {"risk": ["a flag"]}}, "reviews": {
+        (gate / "state.json").write_text(json.dumps({"held_prs": {"7": {"risk": ["a flag"], "review_id": "rv-3"}},
+                                                     "reviews": {
             "k1": {"verdict": "pass", "review_id": "rv-3", "head": "old7", "at": "2026-12-09T10:00:00+00:00",
-                   "held_noted": "old7"}}}))
+                   "risk": flagged}}}))
         real = gf.Fixer(root=self.fixer.root, clock=lambda: T0)
         moved = real.review_of(pull(7))  # the head moved and the gate has not reviewed it yet: still held
         self.assertTrue(moved["held"])

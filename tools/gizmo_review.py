@@ -23,10 +23,17 @@ HELD is the short list of gates and policy files the owner always merges himself
 feature builder opened, UNATTENDED_HELD, which adds the permission and approval code), and for everything else
 the reviewer reports, with evidence, whether the change does any of the things in RISK_FLAGS. Any raised
 flag, a missing or malformed risk report, or an unknown flag holds the PR; the code applies that rule, not
-the model's verdict. A held PR is reviewed and left for the owner with a comment naming why. Feature
-pull requests (branches under FEATURE_PREFIX, opened by tools/gizmo_feature.py) are larger, so their review
-gets REVIEWER_FEATURE's turns and time. Creating KILL_SWITCH stops all reviews and
-merges. At most DAILY_CAP reviews start per local day.
+the model's verdict. A held PR is reviewed and left for the owner with a comment naming why; owner_hold is the
+one answer to whether a PR is held and why, for this loop, its comments and the fixer.
+
+What the gate guarantees: it never merges, by its own action, a pull request it has held. A risk hold follows
+the pull request's number and head branch through later pushes, closing and reopening, and a replacement
+opened from the same branch. It guards against work landing without the owner by accident or by routine retry.
+It is not a defence against an agent that holds the owner's GitHub credentials and chooses to go around it:
+such an agent can merge directly, and AGENTS.md and permission settings cover that, not this tool.
+
+Feature pull requests (branches under FEATURE_PREFIX, opened by tools/gizmo_feature.py) are larger, so their
+review gets REVIEWER_FEATURE's turns and time. Creating KILL_SWITCH stops all reviews and merges. At most DAILY_CAP reviews start per local day.
 """
 import argparse
 from contextlib import contextmanager
@@ -428,18 +435,56 @@ def post(g, number, body, events):
         return False
 
 
-def sticky_hold(state, number, stored, clock):
-    """Record a risk hold against the PR itself, not its diff: once any review of it raised a flag or gave an
-    untrustworthy risk report, every later diff of it is held too, whatever later reviews say. Nothing but the
-    owner's merge ends it. A review stored before risk reports existed holds its own diff only."""
-    holds = state.setdefault("held_prs", {})
-    entry = holds.get(str(number)) or {}
-    if "risk" in stored and not entry.get("risk"):
-        risks = risk_reasons(stored)
-        if risks:
-            holds[str(number)] = {**entry, "risk": risks, "review_id": stored.get("review_id"),
-                                  "at": clock().isoformat()}
-    return holds.get(str(number)) or {}
+def held_entry(state, pr):
+    """The sticky risk hold that covers this PR: one recorded for its number, or for its head branch (so a closed
+    and reopened PR, or a replacement opened from the same branch, is still held). {} when none does."""
+    holds = state.get("held_prs") or {}
+    entry = holds.get(str(pr.get("number")))
+    if not (isinstance(entry, dict) and entry.get("risk")):
+        branch = pr.get("headRefName")
+        entry = next((e for e in holds.values() if isinstance(e, dict) and e.get("risk") and branch
+                      and e.get("branch") == branch), None)
+    return entry if isinstance(entry, dict) and entry.get("risk") else {}
+
+
+def sticky_hold(state, pr, stored, clock):
+    """Record a risk hold against the PR and its head branch, not its diff: once any review of it raised a flag or
+    gave an untrustworthy risk report, later diffs are held too, whatever later reviews say. The gate never
+    releases it. A review stored before risk reports existed holds its own diff only."""
+    if "risk" not in stored or held_entry(state, pr):
+        return
+    risks = risk_reasons(stored)
+    if risks:
+        state.setdefault("held_prs", {})[str(pr["number"])] = {
+            "risk": risks, "review_id": stored.get("review_id"), "branch": pr.get("headRefName"),
+            "at": clock().isoformat()}
+
+
+def owner_hold(state, pr, review):
+    """Why the owner merges this PR, from the gate's state; [] when nothing holds it. The one answer the gate's
+    merge decision, its comments and the fixer all use.
+
+    `review` is the gate's stored record for the PR's current diff, or None when that diff has no review yet. A
+    failed review is not a hold: it is a failed review, which its author fixes or closes, and the holds apply
+    once a review passes. Path and label holds come from the PR as it is now (a PR without its file list, as
+    the fixer reads it, has no path reasons) and end when the path or label is gone. A risk hold is sticky."""
+    if review is not None and review.get("verdict") != "pass":
+        return []
+    reasons = []
+    paths = held_paths(pr)
+    if paths:
+        whose = ("paths the owner merges when an unattended tool opened the branch" if unattended(pr)
+                 else "paths the owner always merges")
+        reasons.append(f"it touches {whose}: {', '.join(f'`{p}`' for p in paths)}")
+    if hold_labelled(pr):
+        reasons.append(f"it is labelled `{HOLD_LABEL}`")
+    if review is not None:
+        reasons += risk_reasons(review)
+    entry = held_entry(state, pr)
+    if entry and entry.get("review_id") != (review or {}).get("review_id"):
+        reasons.append(f"an earlier review (`{entry.get('review_id')}`) held this PR or its branch, and the gate "
+                       "keeps that hold whatever later reviews say: " + "; ".join(map(str, entry["risk"])))
+    return [one_line(r) for r in reasons]
 
 
 def literal(text):
@@ -591,19 +636,19 @@ def run(g):
                 stored = {"verdict": record["verdict"]["verdict"], "review_id": record["review_id"],
                           "head": head, "at": record["finished_at"], "risk": record["verdict"]["risk_check"]}
                 state["reviews"][key] = stored
-                earlier = (state.get("held_prs") or {}).get(str(number)) or {}
-                sticky_hold(state, number, stored, g.clock)
+                earlier = held_entry(state, pr)
+                sticky_hold(state, pr, stored, g.clock)
                 g.save(state)
                 body = comment_for(record)
-                if earlier.get("risk"):
-                    body += (f"\n\nAn earlier review (`{earlier.get('review_id')}`) held this PR for the owner, and "
-                             "that hold stands whatever later reviews say:\n" +
-                             "\n".join(f"- {reason}" for reason in earlier["risk"]))
+                if earlier:
+                    body += (f"\n\nAn earlier review (`{earlier.get('review_id')}`) held this PR or its branch for "
+                             "the owner, and the gate keeps that hold whatever later reviews say:\n" +
+                             "\n".join(f"- {one_line(reason)}" for reason in earlier["risk"]))
                 post(g, number, body, events)
                 events.append(g.log("reviewed", pr=number, verdict=stored["verdict"], review=record["review_id"]))
                 if stored["verdict"] == "fail":
                     g.notify(f"Review failed #{number}: see the PR comment")
-            entry = sticky_hold(state, number, stored, g.clock)
+            sticky_hold(state, pr, stored, g.clock)
             state_name = "success" if stored["verdict"] == "pass" else "failure"
             if stored.get("status_head") != head:
                 g.set_status(head, state_name, f"{stored['verdict']}: review {stored['review_id']}")
@@ -611,25 +656,17 @@ def run(g):
                 g.save(state)
             if stored["verdict"] != "pass":
                 continue
-            held_files, labelled, risks = held_paths(pr), hold_labelled(pr), risk_reasons(stored)
-            if entry.get("risk") and entry.get("review_id") != stored.get("review_id"):
-                risks = risks + [f"an earlier review (`{entry.get('review_id')}`) held this PR, and that hold stands "
-                                 "until the owner merges it: " + "; ".join(entry["risk"])]
-            if held_files or labelled or risks:
+            why = owner_hold(state, pr, stored)
+            if why:
                 if stored.get("held_noted") != head:
-                    whose = ("paths the owner merges when an unattended tool opened the branch" if unattended(pr)
-                             else "paths the owner always merges")
-                    why = ([f"it touches {whose}: {', '.join(f'`{p}`' for p in held_files)}"]
-                           if held_files else []) + ([f"it is labelled `{HOLD_LABEL}`"] if labelled else []) + risks
                     post(g, number, "Review passed, but the owner merges this PR:\n" +
                          "\n".join(f"- {reason}" for reason in why), events)
                     g.notify(f"#{number} passed review and waits for you")
                     stored["held_noted"] = head  # noted even if the comment failed: the hold doesn't depend on it
-                    state["held_prs"].setdefault(str(number), {}).update(noted_head=head)
                     g.save(state)
                 check = stored.get("risk") if isinstance(stored.get("risk"), dict) else {}
-                events.append(g.log("held_for_owner", pr=number, paths=held_files, label=labelled,
-                                    risk=sorted(check.get("raised") or {}),
+                events.append(g.log("held_for_owner", pr=number, paths=held_paths(pr), label=hold_labelled(pr),
+                                    risk=sorted(check.get("raised") or {}), sticky=bool(held_entry(state, pr)),
                                     risk_problem=check.get("problem") if check else "no risk report"))
                 continue
             merge_state = pr.get("mergeStateStatus")
