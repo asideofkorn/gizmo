@@ -297,7 +297,9 @@ def own(pr):
 
 
 def revisions(attempts, number):
-    return [a for a in attempts if a.get("revision") and a.get("pr") == number]
+    """The revisions of one pull request that count toward MAX_REVISIONS. One that could not be prepared, read
+    or pushed (`counted` False) changed nothing and used no judgement, so it is tried again instead."""
+    return [a for a in attempts if a.get("revision") and a.get("pr") == number and a.get("counted") is not False]
 
 
 def next_step(pr, problem, review, attempts, at, conflict=False):
@@ -309,15 +311,16 @@ def next_step(pr, problem, review, attempts, at, conflict=False):
     if LABEL not in names or gizmo_review.HOLD_LABEL in names:
         return None, "waits for the owner"
     mine = [a for a in attempts if a.get("pr") == pr["number"]]
-    if any(a.get("outcome") == "closed" for a in mine):
+    if any(a.get("outcome") == "closed" or a.get("pr_closed") for a in mine):
         return None, "the owner reopened it after the fixer closed it, so it waits for the owner"
     if any(a.get("held") for a in mine):
         return None, "a revision touched held paths, so it waits for the owner"
     status = (problem or {}).get("status")
     if status in CLOSED_STATUSES:
         return "close", f"its problem is marked {status}"
-    # Stale counts from the fixer's last work on it, so a pull request just revised gets its new review.
-    active = max([t for t in [_parse(pr.get("createdAt")), *(_parse(a.get("at")) for a in mine)] if t], default=None)
+    # Stale counts from the fixer's last push to it, so a pull request just revised gets its new review.
+    pushed = [_parse(a.get("at")) for a in mine if a.get("outcome") in {"pr", "revised"}]
+    active = max([t for t in [_parse(pr.get("createdAt")), *pushed] if t], default=None)
     if active and at - active > STALE_AFTER:
         return "close", f"it has not merged within {STALE_AFTER.days} days of being opened or last revised"
     failed = bool(review) and review.get("verdict") == "fail"
@@ -338,6 +341,9 @@ def next_step(pr, problem, review, attempts, at, conflict=False):
             return "close", f"{blocked} after {len(done)} revisions"
         if failed and not (review.get("findings") or review.get("summary")):
             return None, "its review failed but the findings are not on this machine"
+        uncounted = [_parse(a.get("at")) for a in mine if a.get("revision") and a.get("counted") is False]
+        if uncounted and uncounted[-1] and at - uncounted[-1] < RETRY_AFTER["failed"]:
+            return None, "a revision could not be prepared, read or pushed; it is tried again after a day"
         return "revise", blocked
     if pr.get("mergeable") == "CONFLICTING":
         return "update", "it conflicts with main"
@@ -656,8 +662,9 @@ class Fixer:
         """Fetch the session's branch into the trusted clone and read it there: the commits after `since` (where
         a revision session started; `base` when there is none) and the files changed against `base`."""
         self.git("fetch", "-q", "--no-tags", f"file://{workdir}", f"+refs/heads/{branch}:{ref}")
-        # First parents only: after a merge of main, main's own commits are not this branch's work.
-        raw = self.git("log", "--first-parent", "--format=%H%x1f%B%x1e", f"{since or base}..{ref}")
+        # Every commit the push would add, side branches a session merged in included. Commits already on main
+        # (brought in by a merge of main) or on the pull request before the session are not the session's.
+        raw = self.git("log", "--format=%H%x1f%B%x1e", ref, "--not", base, *([since] if since else []))
         commits = [{"sha": part.split("\x1f", 1)[0].strip(), "message": part.split("\x1f", 1)[1].strip()}
                    for part in raw.split("\x1e") if "\x1f" in part]
         files = [f for f in self.git("diff", "--name-only", f"{base}...{ref}").splitlines() if f]
@@ -750,8 +757,13 @@ def upkeep(fixer, problems, state, pulls, at):
                 fixer.log("close_failed", pr=number, signature=sig, reason=why)
                 still_open.append(pr)
                 continue
-            state["attempts"].setdefault(sig, []).append({"at": at.isoformat(), "outcome": "closed", "pr": number,
-                                                          "reason": why})
+            handed_back = attempts and attempts[-1].get("pr") == number and attempts[-1].get("outcome") in {
+                "not_fixed", "correct_refusal"}
+            if handed_back:  # keep the hand-back as the last attempt: gizmo_judge asks the owner's question from it
+                attempts[-1].update(pr_closed=at.isoformat(), close_reason=why)
+            else:
+                state["attempts"].setdefault(sig, []).append({"at": at.isoformat(), "outcome": "closed", "pr": number,
+                                                              "reason": why})
             fixer.save(state)
             fixer.log("closed_pr", pr=number, signature=sig, reason=why)
             closed.append(number)
@@ -795,33 +807,41 @@ def attempt(fixer, problem, at, revision=None):
                 code, stream = fixer.run_fixer(problem, workdir)
         except (subprocess.CalledProcessError, OSError) as exc:
             base, since, code, stream = None, None, f"prepare_failed: {type(exc).__name__}", ""
+        prepared = not str(code).startswith("prepare_failed")
         (folder / "stream.jsonl").write_text(stream)
         summary = summarize(stream, FIXER["model"])
         record.update(summary, exit_code=code)
         outcome = summary["outcome"] if summary["model_pin_honoured"] and code == 0 else None
         if outcome is None:
             reason = "model pin not honoured" if stream and not summary["model_pin_honoured"] else f"exit {code}"
-            result = {"outcome": "failed", "reason": reason}
+            result = {"outcome": "failed", "reason": reason, **({} if prepared else {"counted": False})}
             fixer.notify(f"Fixer run for {sig} failed: {reason}")
         elif outcome["outcome"] != "fixed":
             result = {"outcome": outcome["outcome"]}
             fixer.notify(f"Fixer: problem {sig} is {outcome['outcome'].replace('_', ' ')}; see fix/ledger/{run_id}")
         else:
-            if revision:
-                commits, files = fixer.collect(workdir, branch, ref, base, since)
-                title, body = None, revision_text(outcome, revision, run_id)
-            else:
-                commits, files = fixer.collect(workdir, branch, ref, base)
-                title, body = pr_text(problem, outcome, commits, run_id)
-            reasons = check_branch(sig, commits, files, revision=bool(revision))
-            if not reasons:
-                findings = fixer.privacy_findings(ref, [c["message"] for c in commits]
-                                                  + [text for text in (title, body) if text])
-                if findings:
-                    reasons.append("privacy check: " + ", ".join(f"{f['file']}:{f['line']} {f['rule']}"
-                                                                 for f in findings[:5]))
+            unread, commits, files, title, body = None, [], [], None, None
+            try:
+                if revision:
+                    commits, files = fixer.collect(workdir, branch, ref, base, since)
+                    title, body = None, revision_text(outcome, revision, run_id)
+                else:
+                    commits, files = fixer.collect(workdir, branch, ref, base)
+                    title, body = pr_text(problem, outcome, commits, run_id)
+                reasons = check_branch(sig, commits, files, revision=bool(revision))
+                if not reasons:
+                    findings = fixer.privacy_findings(ref, [c["message"] for c in commits]
+                                                      + [text for text in (title, body) if text])
+                    if findings:
+                        reasons.append("privacy check: " + ", ".join(f"{f['file']}:{f['line']} {f['rule']}"
+                                                                     for f in findings[:5]))
+            except (subprocess.CalledProcessError, OSError) as exc:  # nothing unchecked is ever published
+                unread = f"the session's commits could not be read or checked: {type(exc).__name__}"
             record.update(commits=[c["sha"] for c in commits], files=files)
-            if reasons:
+            if unread:
+                result = {"outcome": "failed", "reason": unread, "counted": False}
+                fixer.notify(f"Fixer output for {sig} was not published: {unread[:80]}")
+            elif reasons:
                 result = {"outcome": "rejected", "reasons": reasons}
                 fixer.notify(f"Fixer output for {sig} was not published: {reasons[0][:80]}")
             elif revision:
@@ -829,7 +849,8 @@ def attempt(fixer, problem, at, revision=None):
                 try:
                     fixer.push(ref, branch)
                 except subprocess.CalledProcessError:
-                    result = {"outcome": "failed", "reason": "the push to the pull request's branch was refused"}
+                    result = {"outcome": "failed", "reason": "the push to the pull request's branch was refused",
+                              "counted": False}
                 else:  # the branch has moved: from here the revision counts, whatever else goes wrong
                     result = {"outcome": "revised", "branch": branch, "held": held}
                     try:

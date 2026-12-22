@@ -391,8 +391,54 @@ class Upkeep(Base):
         self.fixer.push = refuse
         self.fixer.clock = lambda: T0 + timedelta(hours=1)
         row = gf.run(self.fixer)
-        self.assertEqual((row["outcome"], row["reason"]), ("failed", "the push to the pull request's branch was refused"))
-        self.assertEqual(len(gf.revisions(self.fixer.state()["attempts"]["aaaa111111"], 7)), 2)
+        self.assertEqual((row["outcome"], row["reason"], row["counted"]),
+                         ("failed", "the push to the pull request's branch was refused", False))
+        attempts = self.fixer.state()["attempts"]["aaaa111111"]
+        self.assertEqual((len(attempts), len(gf.revisions(attempts, 7))), (2, 1))  # recorded, but not a revision used
+
+    def test_revisions_that_could_not_be_prepared_or_read_wait_a_day_and_never_use_up_the_limit(self):
+        def broken(*args, **kwargs):
+            raise subprocess.CalledProcessError(1, "git")
+        self.fixer.pulls, self.fixer.reviews = [pull(7)], {7: FAILED_REVIEW}
+        self.fixer.prepare_revision = broken
+        row = gf.run(self.fixer)
+        self.assertEqual((row["outcome"], row["counted"]), ("failed", False))
+        self.fixer.clock = lambda: T0 + timedelta(hours=2)
+        self.assertEqual(gf.run(self.fixer)["event"], "idle")  # not hourly: it waits a day
+        del self.fixer.prepare_revision
+        self.fixer.collect = broken
+        self.fixer.clock = lambda: T0 + timedelta(days=1, hours=1)
+        row = gf.run(self.fixer)
+        self.assertEqual((row["outcome"], row["counted"]), ("failed", False))
+        self.assertIn("could not be read or checked", row["reason"])
+        self.assertEqual(self.called("push"), [])  # nothing unchecked is published
+        del self.fixer.collect
+        self.fixer.clock = lambda: T0 + timedelta(days=2, hours=2)
+        self.assertEqual(gf.run(self.fixer)["outcome"], "revised")
+        self.assertEqual(self.closed(), [])
+        self.assertEqual(len(gf.revisions(self.fixer.state()["attempts"]["aaaa111111"], 7)), 1)
+        self.fixer.reviews = {}
+        self.fixer.clock = lambda: T0 + timedelta(days=2, hours=2) + gf.STALE_AFTER + timedelta(hours=1)
+        gf.run(self.fixer)  # stale counts from the last push, which the failed tries did not move
+        self.assertIn("not merged within 7 days", self.closed()[0][1])
+
+    def test_a_handed_back_revision_stays_the_last_attempt_so_the_owners_question_is_still_asked(self):
+        import gizmo_judge
+        self.fixer.pulls, self.fixer.reviews = [pull(7)], {7: FAILED_REVIEW}
+        self.fixer.session_output = (0, stream(REFUSAL))
+        gf.run(self.fixer)
+        self.fixer.clock = lambda: T0 + timedelta(hours=1)
+        row = gf.run(self.fixer)
+        self.assertEqual([number for number, _ in self.closed()], [7])
+        attempts = self.fixer.state()["attempts"]["aaaa111111"]
+        self.assertEqual((len(attempts), attempts[-1]["outcome"], attempts[-1]["pr_closed"]),
+                         (1, "correct_refusal", (T0 + timedelta(hours=1)).isoformat()))
+        self.assertEqual(row["skipped"], [{"signature": "aaaa111111", "reason": "recent_correct_refusal"}])
+        asked = gizmo_judge.problem_questions(self.fixer.state(), {"problems": {}}, self.fixer.folder / "ledger")
+        self.assertEqual([q["subject"] for q in asked], ["aaaa111111"])
+        self.fixer.clock = lambda: T0 + timedelta(hours=2)  # reopened by the owner: left alone
+        gf.run(self.fixer)
+        self.assertEqual([number for number, _ in self.closed()], [7])
 
     def test_a_changelog_is_settled_only_when_both_sides_purely_added_lines(self):
         base = ["## Unreleased", "", "- Old."]
@@ -590,6 +636,18 @@ class TrustedClone(unittest.TestCase):
         self.assertFalse(self.marker.exists(), "a command planted in the session's clone ran")
         self.assertFalse(self.workdir.exists())
 
+    def test_a_side_commit_the_session_merged_in_is_read_and_checked_too(self):
+        git("checkout", "-q", "-b", "side", self.base, cwd=self.workdir)
+        (self.workdir / "tests" / "test_c.py").write_text("print('c')\n")
+        git("add", "tests/test_c.py", cwd=self.workdir)
+        git("commit", "-q", "-m", "Written by claude-opus-0 for Avery Example", cwd=self.workdir)
+        git("checkout", "-q", "fix/problem-aaaa111111-x", cwd=self.workdir)
+        git("merge", "-q", "--no-ff", "-m", "Tidy up", "side", cwd=self.workdir)
+        commits, files = self.fixer.collect(self.workdir, "fix/problem-aaaa111111-x", "refs/fix/fx-side", self.base)
+        self.assertEqual(sorted(c["message"] for c in commits),
+                         ["Explain the limit\n\nFixes problem aaaa111111", "Tidy up", "Written by claude-opus-0 for Avery Example"])
+        self.assertIn("a commit message names a model ID", gf.check_branch("aaaa111111", commits, files))
+
 
 class KeepingUp(unittest.TestCase):
     """The real Git steps that bring a pull request's branch up to date with main."""
@@ -692,12 +750,20 @@ class KeepingUp(unittest.TestCase):
         (workdir / "tests" / "test_b.py").write_text("B = 2\n")
         git("add", "tests/test_b.py", cwd=workdir)
         git("commit", "-q", "-m", "Check the limit for empty notes", cwd=workdir)
+        git("checkout", "-q", "-b", "side", start, cwd=workdir)
+        (workdir / "tests" / "test_c.py").write_text("C = 1\n")
+        git("add", "tests/test_c.py", cwd=workdir)
+        git("commit", "-q", "-m", "A side commit", cwd=workdir)
+        git("checkout", "-q", self.BRANCH, cwd=workdir)
+        git("merge", "-q", "--no-ff", "-m", "Merge the side work", "side", cwd=workdir)
         commits, files = self.fixer.collect(workdir, self.BRANCH, "refs/fix/fx-test", main, start)
-        self.assertEqual([c["message"] for c in commits], ["Check the limit for empty notes"])
+        self.assertEqual(sorted(c["message"] for c in commits),  # the session's commits, side ones included; none of main's
+                         ["A side commit", "Check the limit for empty notes", "Merge the side work"])
+        files.remove("tests/test_c.py")
         self.assertEqual(files, ["CHANGELOG.md", "tests/test_b.py"])  # the pull request's change, not main's
         self.assertEqual(gf.check_branch("aaaa111111", commits, files, revision=True), [])
         self.fixer.push("refs/fix/fx-test", self.BRANCH)
-        self.assertEqual(self.at_origin("log", "--format=%s", "-1", self.BRANCH).strip(), "Check the limit for empty notes")
+        self.assertEqual(self.at_origin("log", "--format=%s", "-1", self.BRANCH).strip(), "Merge the side work")
 
     def test_a_revision_with_a_code_conflict_leaves_it_for_the_session(self):
         git("checkout", "-q", self.BRANCH, cwd=self.seed)
