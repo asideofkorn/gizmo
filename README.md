@@ -2,7 +2,7 @@
 
 Gizmo gives AI agents a durable memory they can share across apps and sessions. It runs locally and speaks MCP, so Claude, ChatGPT/Codex and other clients read and write the same workspace. It keeps what you said in your own words, the people, places and things it is about, your commitments and decisions, and the evidence behind each fact. That way the next agent can carry on without reconstructing everything from a conversation.
 
-**Status:** `0.9.0.dev8`, pre-release. Licensed under [Apache-2.0](LICENSE). This repository is where Gizmo is developed. It holds code and fictional test data only. Workspaces, credentials and private evaluation data live outside it.
+**Status:** `0.9.0`, pre-release. Licensed under [Apache-2.0](LICENSE). This repository is where Gizmo is developed. It holds code and fictional test data only. Workspaces, credentials and private evaluation data live outside it.
 
 ## What it does
 
@@ -28,38 +28,18 @@ Every tool call is checked against the connection's permission level:
 
 ## Quick start
 
-Requires Python 3.12+. PostgreSQL 17 is the recommended store; the older Git-backed store still works for existing workspaces.
+Needs Python 3.12+ and Git. Install, then create a workspace:
 
 ```sh
-python3.12 -m venv .venv
-.venv/bin/python -m pip install '.[postgres]'
+pipx install git+https://github.com/asideofkorn/gizmo
+gizmo-core quickstart
 ```
 
-Create a PostgreSQL workspace by following [POSTGRES.md](POSTGRES.md) (a private local cluster on a Unix socket, then `gizmo-core-postgres init`). Then connect a client in one of two ways.
+`quickstart` creates a private workspace folder outside any repository (`~/.local/share/gizmo/workspace` unless you pass `--workspace`), checks that it opens, and prints the MCP configuration to paste into your app, plus the `claude mcp add` command for Claude Code. It asks no questions and is safe to run again; `--json` prints the same as one object for an agent doing the install.
 
-**One app.** The app starts its own server over stdio:
+Restart the app and ask it to call `discover`, then tell it something to remember. Ask what it knows about that, and the answer cites the saved source ID.
 
-```json
-{
-  "mcpServers": {
-    "gizmo": {
-      "command": "/absolute/path/to/.venv/bin/gizmo-core",
-      "args": ["--workspace", "/absolute/path/to/workspace", "--write", "serve"]
-    }
-  }
-}
-```
-
-**Several apps sharing one server.** Recommended. Run one server on a Unix socket inside an owner-only (0700) folder, and have each app launch the small standard-library relay:
-
-```sh
-gizmo-core --workspace /absolute/path/to/workspace --write --apply serve-socket --socket "$HOME/.gizmo/run/core.sock"
-python3 /absolute/path/to/gizmo_relay.py --socket "$HOME/.gizmo/run/core.sock"   # what each app launches
-```
-
-The relay reconnects after a server restart and replays the app's handshake, so a deploy doesn't need app restarts. If the new server offers other tools, the relay tells the app to list them again. See [POSTGRES.md](POSTGRES.md#shared-local-server).
-
-Start a session by asking the agent to call `discover`. The server's instructions tell agents how to save, cite and correct. Use a workspace directory outside this repository.
+This first-try workspace uses the Git-backed store: no database to set up, and no network port. PostgreSQL is recommended for everyday use. [docs/QUICKSTART.md](docs/QUICKSTART.md) covers other ways to install, sharing one server between several apps, and moving to PostgreSQL.
 
 ## Remote access
 

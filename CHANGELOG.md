@@ -14,6 +14,16 @@ storage compatibility and rollback so the notes remain useful across jumps.
 
 ## Unreleased
 
+## 0.9.0
+
+Prepared, not yet published: no tag, GitHub release or package upload exists for it yet. Draft release
+notes: [docs/releases/0.9.0.md](docs/releases/0.9.0.md). When it is published, add the date here and move
+any entries that have landed under **Unreleased** since into this section.
+
+- **Install without cloning, and one setup command.** `pipx install git+https://github.com/asideofkorn/gizmo` (or `pip install` of the same URL) gives a working `gizmo-core`. The new `gizmo-core quickstart` creates a private workspace folder (0700, default `~/.local/share/gizmo/workspace`, refused inside any Git repository), opens it the way the server will, and prints the MCP client configuration to paste plus the `claude mcp add` command; `--json` prints one object for an agent. It asks nothing, never writes into a non-empty folder that isn't a workspace, reuses an existing workspace unchanged, and ignores the person's Git identity, signing and hooks. The first-try workspace uses the Git-backed store, so it needs no database and opens no port; [docs/QUICKSTART.md](docs/QUICKSTART.md) explains how to move to PostgreSQL, the recommended store. The README's Quick start is now one screen; the detail it held moved to docs/QUICKSTART.md.
+  - **Version.** `pyproject.toml`, the runtime `VERSION` and `BUILD.json` say `0.9.0`, and a test keeps them and this changelog in step. A test builds the wheel, installs it into a new virtual environment and runs the first-run path from there.
+  - **Upgrade note:** no storage, config or worker skill change. `quickstart.py` is a new runtime file. `gizmo-core quickstart` is routed before the gateway's own parser, so `gizmo-core --help` does not list it.
+
 - **A domain with more than 128 claims can change its contract again.** Drafting and evaluating a contract both refused any domain over 128 claims, so a domain that had grown past that could never gain a predicate. A drafting worker now gets a summary counted over every claim, plus up to 48 full claims that show each kind, within the same 120,000-character limit. Evaluation runs on the server over all claims and has no claim limit. A draft that misses a claim's shape still fails evaluation, and promotion checks every claim again. Domains of 128 claims or fewer get the same assignment as before. See [Drafting a contract for a large domain](docs/EVOLUTION.md#drafting-a-contract-for-a-large-domain).
   - **Upgrade note:** no storage, config or worker skill change. A draft job that was blocked by the old limit can be requeued by the operator. Going back to the previous build is safe: it refuses large domains again.
 
