@@ -28,7 +28,7 @@ import re
 from evolution import contract_checked, digest, field_type_checked, name, now, text, uses_nested_fields
 import evolution_approval as approval_levels
 
-PROVISIONAL, CONFIRMED, ROLLED_BACK = 'provisional', 'confirmed', 'rolled_back'
+PROVISIONAL, CONFIRMED, ROLLED_BACK, SUPERSEDED = 'provisional', 'confirmed', 'rolled_back', 'superseded'
 FIELD, PREDICATE = 'field', 'predicate'
 MAX_FIELDS = 8
 MAX_DECISIONS = 16
@@ -73,6 +73,10 @@ def overlaid(state, domain, version, withdrawn=frozenset()):
     for row in found:
         if row['status'] != PROVISIONAL or row['kind'] != FIELD:
             continue
+        parent = row.get('on_addition')
+        if parent and state['contract_additions'].get(parent, {}).get('status') != CONFIRMED and \
+                added.get(row['predicate'], {}).get('addition_id') != parent:
+            continue  # It belongs to a predicate addition that is out of force or gone, not to the name.
         spec = predicates.get(row['predicate'])
         if not spec or spec['value_type'] != 'object' or row['field'] in spec.get('fields', {}):
             continue  # Declared by a reviewed version since, or its predicate went away: nothing to add.
@@ -86,31 +90,47 @@ def overlaid(state, domain, version, withdrawn=frozenset()):
             gone_predicates.append(row['predicate'])
         elif row['kind'] == FIELD and spec and row['field'] not in spec.get('fields', {}):
             gone_fields.setdefault(row['predicate'], []).append(row['field'])
+    gone = {row['addition_id']: public(row) | {key: row[key] for key in ('predicate', 'field', 'review_reason',
+                                                                       'reviewed_at', 'approval_record') if key in row}
+            for row in found if row['status'] == ROLLED_BACK}
     for key, value in (('provisional_fields', fields), ('provisional_predicates', added),
-                       ('rolled_back_fields', gone_fields), ('rolled_back_predicates', sorted(set(gone_predicates)))):
+                       ('rolled_back_fields', gone_fields), ('rolled_back_predicates', sorted(set(gone_predicates))),
+                       ('rolled_back_additions', gone)):
         if value:
             result[key] = value
     return result
 
 
+def unsettled(state, domain):
+    """Additions that are not part of a reviewed contract and still bind their name: provisional (in force or not)
+    and rolled back. Confirmed ones are reviewed; superseded ones were replaced by a provisional one."""
+    return [row for row in rows(state, domain) if row['status'] in (PROVISIONAL, ROLLED_BACK)]
+
+
 def over_candidate(engine, state, domain, contract):
     """A drafted contract as claims would be read against it once promoted: with the provisional additions in force
-    laid over it, as they are over every reviewed version until the owner reviews them."""
+    laid over it, as they are over every reviewed version until the owner reviews them. Returns a version."""
+    version = {'version': None, 'contract': contract}
     if not rows(state, domain, PROVISIONAL):
-        return contract
-    return overlaid(state, domain, {'version': None, 'contract': contract}, engine._withdrawn())['contract']
+        return version
+    return overlaid(state, domain, version, engine._withdrawn())
 
 
 def declared_by(state, domain, reviewed, contract):
     """The provisional additions a drafted contract declares although the reviewed one doesn't.
 
     Promoting such a draft would make them reviewed without the owner's review of them, so evaluation fails it and
-    review_domain_change refuses it. Out-of-force ones count too: only the owner settles an addition."""
+    review_domain_change refuses it. Out-of-force ones count too, and so do rolled-back ones: the owner retired that
+    name, and a draft can't bring it back. A draft that migrates claims out of the predicate counts as well, since
+    the values would move under another name."""
     base = ((reviewed or {}).get('contract') or {}).get('predicates', {})
     drafted = (contract or {}).get('predicates', {})
+    migrations = (contract or {}).get('migrations', {})
     found = []
-    for row in rows(state, domain, PROVISIONAL):
-        if row['kind'] == PREDICATE:
+    for row in unsettled(state, domain):
+        if row['predicate'] in migrations:
+            hit = True  # Moving claims out of its predicate would carry the addition under another name.
+        elif row['kind'] == PREDICATE:
             hit = row['predicate'] in drafted and row['predicate'] not in base
         else:
             hit = (row['field'] in (drafted.get(row['predicate']) or {}).get('fields', {})
@@ -121,26 +141,48 @@ def declared_by(state, domain, reviewed, contract):
     return found
 
 
-DECLARED_NOTE = ('The draft declares provisional additions, listed under provisional_additions_declared. Only the '
-                 "owner's review_contract_additions makes one part of a reviewed contract. Draft without them: they "
-                 'stay in force, provisional, over whichever version is promoted.')
+DECLARED_NOTE = ('The draft declares a provisional or rolled-back addition, or migrates claims out of a predicate '
+                 'that has one; they are listed under provisional_additions_declared. Only the owner\'s '
+                 'review_contract_additions makes an addition part of a reviewed contract, and a rolled-back name stays '
+                 'retired. Draft without them and without migrating their predicate: provisional ones stay in force, '
+                 'provisional, over whichever version is promoted.')
+ROLLED_BACK_WORKER_NOTE = ('rolled_back_fields and rolled_back_predicates were rolled back by the owner. Claims that '
+                           'hold them stay provisional on purpose: a draft that declares one fails evaluation.')
 WORKER_NOTE = ('provisional_fields and provisional_predicates are in force and wait for the owner\'s review. Claims '
-               'that use them already match. Leave them out of a draft: evaluation fails a draft that declares one.')
+               'that use them already match. Leave them out of a draft, and don\'t migrate their predicate: evaluation '
+               'fails a draft that does either.')
 
 
-def standing_refusal(version, predicate, after):
-    """Why a standing rule can't cover a claim that would hold a provisional addition, or None.
+def standing_refusal(reviewed, predicate, after):
+    """Why a standing rule can't cover a claim, or None: it would hold something the reviewed contract doesn't declare.
 
-    The owner approved the rule for the contract they had reviewed; a field or predicate added since is not theirs
-    until they review it, however wide the rule's scope."""
-    held = marked(version, {'predicate': predicate, 'value': after})
-    if not held:
-        return None
-    what = (f'the provisional predicate {predicate!r}' if held.get('provisional_predicate') else
-            f'the provisional field{"s" if len(held["provisional_fields"]) > 1 else ""} '
-            f'{", ".join(held["provisional_fields"])} on {predicate!r}')
-    return (f"A standing rule covers only what the owner has reviewed, and this claim would hold {what}, added to the "
-            'contract since and not yet reviewed. The owner confirms it with review_contract_additions first.')
+    The owner approved the rule for the contract they had reviewed. A field or predicate outside it, whether never
+    added, provisional, rolled back or out of force, is not theirs until they review it, however wide the rule."""
+    spec = ((reviewed or {}).get('contract') or {}).get('predicates', {}).get(predicate)
+    if spec is None:
+        what = f'the predicate {predicate!r}'
+    else:
+        extra = sorted(set(after) - set(spec.get('fields', {}))) if isinstance(after, dict) else []
+        if not extra:
+            return None
+        what = f'{", ".join(extra)} on {predicate!r}'
+    return (f"A standing rule covers only the contract the owner has reviewed, and this claim would hold {what}, which "
+            'it does not declare (never added, provisional, rolled back or out of force). A provisional addition '
+            'becomes reviewed only when the owner confirms it with review_contract_additions.')
+
+
+AWAITING = 'awaiting_contract_review'
+
+
+def unreviewed(found, version, claim, item):
+    """Whether a claim relies on an addition the owner hasn't confirmed: by the predicate and value it was saved with
+    (found: the domain's unsettled rows, in force or not), or as read against version (marked)."""
+    value = claim.get('value')
+    if any(row['predicate'] == claim['predicate'] and (row['kind'] == PREDICATE or
+                                                       (isinstance(value, dict) and row['field'] in value))
+           for row in found):
+        return True
+    return bool(marked(version, item))
 
 
 def public(row):
@@ -229,6 +271,11 @@ def add(engine, state, domain, predicate, fields, new_predicate, reason, sources
     if version is None:
         raise ValueError(f'The {domain} domain has no contract in force, so there is nothing to add to. Capture '
                          'claims; a domain without a contract keeps every claim provisional.')
+    candidate = state.get('candidates', {}).get(version.get('candidate_id'))
+    if candidate and not engine._candidate_available(candidate):
+        raise ValueError(f'The {domain} contract in force is withheld because sources behind it were withdrawn, so '
+                         'nothing can be added to it. An operator restores a reviewed version with rollback_domain or '
+                         'promotes a new one.')
     found = engine._sources(sources)
     if any(source['availability'] != 'available' for source in found):
         raise ValueError('Cite an available source for the addition: the saved words or record that show the claims '
@@ -252,7 +299,8 @@ def add(engine, state, domain, predicate, fields, new_predicate, reason, sources
         raise ValueError(f'{predicate!r} declares these fields now (provisional ones marked *): '
                          + (', '.join(f + ('*' if f in provisional else '') for f in current) or 'none')
                          + '. Check whether one already holds what you need, then pass them all as existing.')
-    rolled = {row['field']: row for row in rolled if row['kind'] == FIELD}
+    parent = version.get('provisional_predicates', {}).get(predicate, {}).get('addition_id')
+    rolled = {row['field']: row for row in rolled if row['kind'] == FIELD and row.get('on_addition') == parent}
     for field in fields:
         if field in current:
             raise ValueError(f'{predicate!r} already declares {field!r}'
@@ -268,8 +316,9 @@ def add(engine, state, domain, predicate, fields, new_predicate, reason, sources
                              'use it; if they mean different things, pass them in not_same_as.')
     candidate = {**spec, 'fields': {**spec.get('fields', {}), **copy.deepcopy(fields)}}
     contract_checked({'predicates': {predicate: candidate}})  # at most 32 fields, valid descriptors
-    added = [_save(engine, state, domain, version, FIELD, predicate, field, kind, reason, sources)
+    added = [_save(engine, state, domain, version, FIELD, predicate, field, kind, reason, sources, parent)
              for field, kind in fields.items()]
+    _supersede(state, domain, added)
     if any(isinstance(kind, dict) and kind.get('type') == 'object' for kind in fields.values()):
         # The same marker a version 4 draft sets, so older runtimes refuse nested fields they can't check.
         state['evolution_format'] = max(5, state.get('evolution_format', 1))
@@ -298,19 +347,37 @@ def _add_predicate(engine, state, domain, version, predicate, spec, reason, sour
                          'need, use it; if they mean different things, pass them in not_same_as.')
     contract_checked({**version['contract'], 'predicates': {**predicates, predicate: spec}})  # at most 64 predicates
     added = [_save(engine, state, domain, version, PREDICATE, predicate, None, spec, reason, sources)]
+    _supersede(state, domain, added)
     if uses_nested_fields({'predicates': {predicate: spec}}):
         state['evolution_format'] = max(5, state.get('evolution_format', 1))
     return {'domain': domain, 'predicate': predicate, 'added': added, 'status': PROVISIONAL, 'next_step': NEXT_STEP}
 
 
-def _save(engine, state, domain, version, kind, predicate, field, spec, reason, sources):
+def _save(engine, state, domain, version, kind, predicate, field, spec, reason, sources, parent=None):
     addition_id = 'ca-' + digest([domain, kind, predicate, field, version['version'], now()])[:24]
     state.setdefault('contract_additions', {})[addition_id] = {
         'addition_id': addition_id, 'kind': kind, 'domain': domain, 'predicate': predicate, 'field': field,
         'type': copy.deepcopy(spec), 'reason': reason, 'sources': copy.deepcopy(sources), 'status': PROVISIONAL,
         'contributor': engine.worker_id or 'local-client', 'unattended': engine.unattended,
-        'base_version': version['version'], 'added_at': now()}
+        'base_version': version['version'], 'added_at': now(), **({'on_addition': parent} if parent else {})}
     return {'addition_id': addition_id, 'kind': kind, 'predicate': predicate, **({'field': field} if field else {})}
+
+
+def _supersede(state, domain, added):
+    """An addition with the same name that is still provisional is out of force (an in-force one was refused as a
+    duplicate): the new one replaces it, so one name never has two provisional rows."""
+    made = state['contract_additions']
+    for item in added:
+        mine = made[item['addition_id']].get('on_addition')
+        for row in rows(state, domain, PROVISIONAL):
+            if (row['addition_id'] != item['addition_id'] and row['kind'] == item['kind']
+                    and row['predicate'] == item['predicate'] and row['field'] == item.get('field')
+                    and (item['kind'] == PREDICATE or row.get('on_addition') == mine)):
+                row.update(status=SUPERSEDED, superseded_by=item['addition_id'], superseded_at=now())
+                # Fields made under a replaced predicate addition belong to it, not to the name: they go with it.
+                for child in rows(state, domain, PROVISIONAL):
+                    if child.get('on_addition') == row['addition_id']:
+                        child.update(status=SUPERSEDED, superseded_by=item['addition_id'], superseded_at=now())
 
 
 NEXT_STEP = ('In force now and provisional: capture_claim, update_claim and query_domain use it at once, and readers '
@@ -342,8 +409,10 @@ def review(engine, state, decisions, reason, approved_by, approval_sources):
         if row['status'] != PROVISIONAL:
             raise ValueError(f'{_label(row)} was already {row["status"].replace("_", " ")}.')
         if item['decision'] == 'confirm' and {s['source_id'] for s in row.get('sources', [])} & engine._withdrawn():
-            raise ValueError(f'{_label(row)} is out of force: a source it cites was withdrawn. It can only be rolled '
-                             'back; add it again, citing an available source, if it is still needed.')
+            raise ValueError(f'{_label(row)} is out of force: a source it cites was withdrawn, so it cannot be '
+                             'confirmed. To keep it, call add_to_contract again with the same name, citing an available '
+                             'source: the new addition replaces this one and the owner reviews that. Rolling this one '
+                             'back instead retires the name here for good.')
         found.append((row, item['decision']))
     domains = {}
     for row, decision in found:
@@ -362,10 +431,13 @@ def review(engine, state, decisions, reason, approved_by, approval_sources):
                                      'provisional one can only be rolled back.')
                 contract['predicates'][row['predicate']] = copy.deepcopy(row['type'])
                 continue
-            if spec is None and any(other['kind'] == PREDICATE and other['predicate'] == row['predicate']
-                                    for other in rows(state, domain, PROVISIONAL)):
+            parent = state['contract_additions'].get(row.get('on_addition') or '', {})
+            if parent and parent['status'] == PROVISIONAL and parent['addition_id'] not in {r['addition_id'] for r in confirmed}:
                 raise ValueError(f'{row["field"]!r} is on {row["predicate"]!r}, which is itself provisional. Confirm '
                                  'the predicate in the same review, or confirm the field later.')
+            if parent and parent['status'] not in (PROVISIONAL, CONFIRMED):
+                raise ValueError(f'{row["field"]!r} was made under a predicate addition that is no longer in force, so '
+                                 'it can only be rolled back.')
             if not spec or spec['value_type'] != 'object':
                 raise ValueError(f'The {domain} contract no longer has {row["predicate"]!r} as an object predicate, so '
                                  f'{row["field"]!r} can only be rolled back.')
@@ -389,18 +461,26 @@ def review(engine, state, decisions, reason, approved_by, approval_sources):
             'domain': domain, 'version': number, 'approval': approval_levels.EXPLICIT, 'approved_by': approved_by,
             'approval_sources': copy.deepcopy(approval_sources), 'addition_ids': ids, 'recorded_at': now()}
         versions[domain] = number
-    # Rolling back a provisional predicate rolls back the provisional fields added to it, so none is left over.
+    # Rolling back a provisional predicate rolls back the fields made under that addition (not others that
+    # share its name), so none is left over.
     chosen = {row['addition_id'] for row, _ in found}
     for row, decision in list(found):
         if row['kind'] == PREDICATE and decision == 'roll_back':
             found.extend((other, 'roll_back') for other in rows(state, row['domain'], PROVISIONAL)
-                         if other['kind'] == FIELD and other['predicate'] == row['predicate']
-                         and other['addition_id'] not in chosen)
+                         if other.get('on_addition') == row['addition_id'] and other['addition_id'] not in chosen)
+    rolled = sorted(row['addition_id'] for row, decision in found if decision == 'roll_back')
+    record = None
+    if rolled:
+        # Who said no is kept as who said yes is: apart, so withdrawing their words never undoes the rollback.
+        record = 'rollback@' + digest(rolled)[:24]
+        state.setdefault('contract_approvals', {})[record] = {
+            'decision': 'roll_back', 'approval': approval_levels.EXPLICIT, 'approved_by': approved_by,
+            'approval_sources': copy.deepcopy(approval_sources), 'addition_ids': rolled, 'recorded_at': now()}
     results = []
     for row, decision in found:
         status = CONFIRMED if decision == 'confirm' else ROLLED_BACK
         row.update(status=status, review_reason=reason, reviewed_at=now(), approval=approval_levels.EXPLICIT,
-                   **({'version': versions[row['domain']]} if status == CONFIRMED else {}))
+                   **({'version': versions[row['domain']]} if status == CONFIRMED else {'approval_record': record}))
         results.append({'addition_id': row['addition_id'], 'kind': row['kind'], 'domain': row['domain'],
                         'predicate': row['predicate'], **({'field': row['field']} if row['field'] else {}),
                         'status': status,

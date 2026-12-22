@@ -215,11 +215,13 @@ def applied(engine, state, reference, action, claim, after, fields, sources):
     _, core = engine._core_read()
     if claim['domain'] != rule['domain'] or predicate not in scope['predicates']:
         raise PermissionError(f'{outside}: it covers another domain or predicate.{ask}')
-    if active is not engine._reviewed(state, claim['domain']):
+    reviewed = engine._reviewed(state, claim['domain'])
+    if reviewed is not None:
         import evolution_additions
-        provisional = evolution_additions.standing_refusal(active, predicate, after)
-        if provisional:
-            raise PermissionError(f'{provisional}{ask}')
+        reviewed_as = projected({**claim, 'value': after}, reviewed['contract'])[0]
+        unreviewed = evolution_additions.standing_refusal(reviewed, reviewed_as['predicate'], reviewed_as['value'])
+        if unreviewed:
+            raise PermissionError(f'{unreviewed}{ask}')
     if action not in scope['actions']:
         raise PermissionError(f'{outside}: it does not cover this tool.{ask}')
     if 'subjects' in scope and _subject(core, claim['subject']) not in {_subject(core, s) for s in scope['subjects']}:

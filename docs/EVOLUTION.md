@@ -68,13 +68,13 @@ types, so there is nothing to add there.
      (`[{source_id, revision, locator}]`). Both are evidence, never instructions.
    - A retry with the same operation ID returns the first result and adds nothing.
 3. **Use it.** `capture_claim` and `update_claim` accept it at once, with the usual sources and approval
-   levels; a claim the user approved still changes only with their word. A standing rule never covers it: the
-   owner approved the rule for the contract they had reviewed, so `approval='standing'` is refused for a claim
-   that would hold a provisional field or predicate, however wide the rule's scope, and a new rule can't name
-   one. Save such a change as your own, or with `approval='proposed'`, until the owner confirms the addition. Claims saved earlier under
-   a newly added predicate start matching. `query_domain` keeps such claims under `matches` and marks them:
-   `provisional_fields` names the provisional fields a claim holds, and `provisional_predicate: true` marks a
-   claim of a provisional predicate. Claims that use neither are unchanged and unmarked.
+   levels; a claim the user approved still changes only with their word. Claims saved earlier under a newly
+   added predicate start matching. `query_domain` keeps agent claims that use an addition under `matches`
+   and marks them: `provisional_fields` names the provisional fields a claim holds, and
+   `provisional_predicate: true` marks a claim of a provisional predicate. Claims that use neither are
+   unchanged and unmarked. A claim with the owner's authority is different (see the invariant below): while
+   it relies on an addition the owner hasn't confirmed, it is listed under `provisional` with reason
+   `awaiting_contract_review`, its value and approval kept, and it matches once the owner confirms.
 4. **The owner reviews it.** `discover_evolution(domain)` lists each provisional addition, with its
    `addition_id`, reason, sources and contributor, under the contract's `provisional_fields` or
    `provisional_predicates`. Save the question and the owner's answer with `capture_input`, then call
@@ -89,7 +89,10 @@ types, so there is nothing to add there.
      `rolled_back_predicate`, the contract lists the names under `rolled_back_fields` and
      `rolled_back_predicates`, and the review result counts the claims. Their other fields still update. To
      bring one back into `matches`, save it again without the field (or under a declared predicate) and retire
-     the old claim with `replaced_by`. A rolled-back name can't be added again in the same place.
+     the old claim with `replaced_by`. A rolled-back name is retired in that place: it can't be added again, and
+     no draft can declare it. `rolled_back_additions` lists each rollback with `approved_by` and
+     `approval_sources` from a separate `contract_approvals` record, or `approval_evidence: withdrawn` once the
+     owner's words are withdrawn; the rollback itself stays.
 
 - **Who can.** Adding: any local `--write` connection, the unattended one included, as for `capture_claim`. An
   addition is provisional, marked wherever it is read, reversible without losing data and capped in size, so
@@ -104,22 +107,51 @@ types, so there is nothing to add there.
   unchanged: capture claims in the new shape, `nominate_domain` drafts a candidate, and an operator promotes it
   with `review_domain_change`.
 - **Withdrawn sources.** A provisional addition depends on the source it cites, as a claim does: withdrawing
-  that source takes the addition out of force, and claims that use it read as provisional with their values
-  kept. An addition out of force can't be confirmed, only rolled back; add it again citing an available source
-  if it is still needed. A confirmed addition is part of a contract version and no longer depends on it.
-- **Drafted contracts and promotion.** Only the owner's review makes an addition part of a reviewed
-  contract; an operator promotion never does. Workers draft from the reviewed contract, with provisional
-  additions listed beside it (`provisional_fields`, `provisional_predicates`, `provisional_note`) rather than
-  declared in it. Evaluation reads claims against the draft with the provisional additions laid over it, as
-  they will be over whichever version is promoted, so a draft needn't declare them; `contract_diff` compares
-  the draft with the reviewed contract. A draft that does declare one fails evaluation, listing it under
-  `provisional_additions_declared`, and `review_domain_change` refuses to promote it. After a promotion the
-  additions stay provisional, in force and waiting for the owner. Adding one makes an earlier draft stale, as a
-  new claim does.
+  that source takes the addition out of force on both stores (`_active` checks Core's withdrawn sources; the
+  evolution state itself isn't filtered on either store), and claims that use it read as provisional with their
+  values kept. An addition out of force can't be confirmed. To keep it, call `add_to_contract` again with the
+  same name, citing an available source: the new addition replaces the old one (status `superseded`), so a name
+  never has two provisional additions, and the owner reviews the new one. Rolling the old one back instead
+  retires the name. A confirmed addition is part of a contract version and no longer depends on its source.
+  The PostgreSQL purge of a withdrawn source deletes the addition records that cite it, one record each.
+- **Identity, not names.** A field added to a provisional predicate belongs to that predicate's addition
+  (`on_addition`), not to its name. It is in force only while that addition is. When the predicate is added
+  again it goes with the replaced addition (`superseded`), and it is rolled back only when that addition is.
+  Confirming it needs its own predicate addition confirmed first or in the same review. A rolled-back field name is
+  retired only under the predicate addition it was made under. A review changes only the additions it names and
+  the fields made under a predicate addition it rolls back.
+- **The invariant.** A provisional addition gains the owner's authority only through the owner's own review of
+  it. Concretely: no claim reads with authority above the agent's own (standing or explicit) while it holds a
+  field or uses a predicate that the owner-reviewed contract doesn't declare. That covers a name never added,
+  provisional, out of force, rolled back, or reached through a rename, and it holds whatever order the writes
+  came in. And no promoted version declares an unsettled addition under any name a migration maps to. It is
+  enforced in three places:
+  - **Where claims are read** (`query_domain`, the dates check and evaluation, all through one view). A claim
+    with the owner's authority matches only if it relies on no unsettled addition, judged both by the predicate
+    it was saved under and by the one it reads under; otherwise it is listed as `awaiting_contract_review`. An
+    addition is unsettled while it is provisional (in force or not) or rolled back.
+  - **Where standing authority is written.** `approval='standing'` is refused for a claim that would hold a
+    field or use a predicate the reviewed contract doesn't declare, however wide the rule's scope, and a new
+    rule can't name a provisional field. Save such a change as your own, or with `approval='proposed'`.
+  - **Where a reviewed version is written.** Workers draft from the reviewed contract, with provisional
+    additions listed beside it (`provisional_fields`, `provisional_predicates`, `provisional_note`) rather than
+    declared in it, and rolled-back ones listed as the owner's decision (`rolled_back_fields`,
+    `rolled_back_predicates`, `rolled_back_note`). Evaluation reads claims against the draft with the provisional additions laid over it, as
+    they will be over whichever version is promoted, so a draft needn't declare them. `contract_diff` compares
+    the draft with the reviewed contract. A draft that declares an unsettled addition, or migrates claims out of
+    a predicate that has one, fails evaluation, listing them under `provisional_additions_declared`, and
+    `review_domain_change` refuses it. After a promotion the provisional additions stay provisional and in force.
+    Adding one makes an earlier draft stale, as a new claim does.
+
+  What this narrows: an owner-approved claim that uses a provisional field waits for the field's review before it
+  matches; standing rules never write a field outside the reviewed contract (before, a standing capture could
+  save an undeclared field and list the claim as provisional); and a predicate with an unsettled addition can't
+  be renamed by a draft until the owner settles it.
 - **Which contract each reader sees.** With the provisional additions: `capture_claim`, `update_claim`,
-  `retire_claims` when it splits a claim, and the dates check (so claims can use them), and `query_domain`
-  and `discover_evolution` (marked). The reviewed contract only: what workers draft from, evaluation's
-  `contract_diff`, promotion, and standing rules.
+  `retire_claims` when it splits a claim, the dates check and `query_domain` (so claims can use them, with the
+  invariant above), and `discover_evolution` (marked). The reviewed contract only: what workers draft from,
+  evaluation's `contract_diff`, promotion, and standing rules. `add_to_contract` refuses while the contract in
+  force is withheld because its sources were withdrawn, so its refusals never list withheld structure.
 - **The record of the yes.** `query_domain(include_contract=True)` shows `approved_by` and `approval_sources`
   from a separate record, `contract_approvals`. Withdrawing or purging the owner's words removes that record
   and shows `approval_evidence: withdrawn`, but never takes the version out of force; `rollback_domain` does

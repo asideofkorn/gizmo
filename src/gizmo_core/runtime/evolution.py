@@ -564,11 +564,15 @@ class Evolution:
         reviewed, active = self._reviewed(state, domain), self._active(state, domain)
         if reviewed is None or active is reviewed:
             return reviewed
+        import evolution_additions
         shown = copy.deepcopy(reviewed)
         listed = {key: copy.deepcopy(active[key]) for key in ('provisional_fields', 'provisional_predicates') if key in active}
         if listed:
-            import evolution_additions
             shown.update(listed, provisional_note=evolution_additions.WORKER_NOTE)
+        gone = {key: copy.deepcopy(active[key]) for key in ('rolled_back_fields', 'rolled_back_predicates') if key in active}
+        if gone:
+            # The owner's rollback is a decision: drafting is told, so it doesn't propose undoing it.
+            shown.update(gone, rolled_back_note=evolution_additions.ROLLED_BACK_WORKER_NOTE)
         return shown
 
     @staticmethod
@@ -660,9 +664,19 @@ class Evolution:
                      'fingerprint':digest(current.get('entities',{}).get(ref))} for ref in sorted(references)}
 
     @request_metrics.measured('retrieval', None)
-    def _view(self, state, domain, contract=None):
+    def _view(self, state, domain, contract=None, overlay=None):
+        """Claims read against the contract in force (or contract, with overlay: the version it comes from).
+
+        The invariant for provisional additions is enforced here, where authority is read: a claim the owner approved
+        or a standing rule set matches only if it relies on nothing the owner hasn't confirmed. One that holds a value
+        in an unconfirmed addition, by the predicate it was saved under or the one it reads under, is listed under
+        provisional with reason awaiting_contract_review, whatever order the writes came in. Agent claims use
+        provisional additions freely; that is what they are for."""
         active = self._active(state, domain)
-        contract = contract if contract is not None else (active or {}).get('contract')
+        if contract is None:
+            contract, overlay = (active or {}).get('contract'), active
+        import evolution_additions
+        unconfirmed = evolution_additions.unsettled(state, domain)
         matches, provisional, gaps = [], [], []
         rule_status = {}
         for claim in self._claims(state, domain):
@@ -672,10 +686,12 @@ class Evolution:
                              'sources': [{k: v for k, v in x.items() if k != 'author'} for x in evidence]})
                 continue
             item, issue = self._read_claim(state, claim, contract, evidence, rule_status)
-            if active is not None and contract is active['contract'] and state.get('contract_additions'):
-                import evolution_additions
-                item.update(evolution_additions.marked(active, item))  # in force, awaiting the owner's review
-                issue = evolution_additions.rolled_back(active, item, issue) or issue
+            if overlay is not None and state.get('contract_additions'):
+                item.update(evolution_additions.marked(overlay, item))  # in force, awaiting the owner's review
+                issue = evolution_additions.rolled_back(overlay, item, issue) or issue
+                if (not issue and evolution_approval.held(item)
+                        and evolution_additions.unreviewed(unconfirmed, overlay, claim, item)):
+                    issue = evolution_additions.AWAITING
             if any(row['canonical'] is None for row in self._entity_status(claim).values()):
                 issue = 'unknown_entity'
             if issue:
@@ -983,12 +999,19 @@ class Evolution:
         shown=copy.deepcopy(contract)
         if contract.get('authority')=='owner_addition_review':
             # Who said yes is kept apart (contract_approvals), so withdrawn words never hide or end a version.
-            record=next((r for r in state.get('contract_approvals',{}).values() if r['version']==contract['version']
+            record=next((r for r in state.get('contract_approvals',{}).values() if r.get('version')==contract['version']
                          and r.get('addition_ids')==contract.get('confirmed_additions')),None)
             if record and all(s['availability']=='available' for s in self._sources(record['approval_sources'])):
                 shown.update(approved_by=record['approved_by'],approval_sources=copy.deepcopy(record['approval_sources']))
             else:
                 shown['approval_evidence']='withdrawn'
+        for row in shown.get('rolled_back_additions',{}).values():
+            # A rollback retires the name for good, so whose word it rests on reads back as a confirmation's does.
+            record=state.get('contract_approvals',{}).get(row.pop('approval_record',None) or '')
+            if record and all(s['availability']=='available' for s in self._sources(record['approval_sources'])):
+                row.update(approved_by=record['approved_by'],approval_sources=copy.deepcopy(record['approval_sources']))
+            else:
+                row['approval_evidence']='withdrawn'
         return shown
 
     @one_read
@@ -1896,7 +1919,8 @@ class Evolution:
         # over it, so it needn't (and may not) declare them. The diff is against the reviewed contract, so
         # everything a promotion would make reviewed shows as a change.
         before,old_missing,old_gaps=self._view(state,domain)
-        after,new_missing,new_gaps=self._view(state,domain,evolution_additions.over_candidate(self,state,domain,candidate['contract']))
+        drafted=evolution_additions.over_candidate(self,state,domain,candidate['contract'])
+        after,new_missing,new_gaps=self._view(state,domain,drafted['contract'],drafted)
         old_ids={c['claim_id'] for c in before};new_ids={c['claim_id'] for c in after}
         lost=sorted(old_ids-new_ids);resolved=sorted(new_ids-old_ids)
         declared=evolution_additions.declared_by(state,domain,self._reviewed(state,domain),candidate['contract'])
