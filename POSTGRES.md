@@ -64,6 +64,33 @@ original date is unknown. Changes preserve historical bytes; explicit
 not a current-validity assertion. Current withdrawal and source permissions still
 apply. Revisions are opaque and separate for Core, Evolution and Work.
 
+## Concurrent writes
+
+Each scope (Core, Evolution, Work) still has one revision, and every publication
+advances it in commit order under the workspace row lock, so reads, backups and
+the event sequence see one gapless history. Conflicts are checked per record:
+
+- A write conflicts only when a record or source file it changes was published
+  after the `expected_revision` it names. A stale revision is accepted when
+  nothing the write changes moved since; writes to different records never
+  conflict. A write that changes a record someone else changed since its revision
+  is refused with "Workspace revision changed". An unknown revision, or one older
+  than a purge, is refused too. Captures that only add a record ignore the
+  revision, as before.
+- When another publication in the scope commits between a write's load and its
+  commit, the server validates and applies the write again on the new state, so
+  its domain checks always read what is current, and commits only if nothing
+  committed in between. It tries up to 24 times with jittered backoff before
+  returning the conflict. Evolution writes pin Core evidence for their checks and
+  are not re-run: a race with another Evolution write still returns a conflict.
+- A retry with the same operation ID returns the original receipt.
+
+Records are a collection and record ID (a task, an input, a claim, a contract
+draft); the checks use the existing version history, so there is no schema
+change. Run `tests/load_write_concurrency.py` against a test database to see the
+conflict rate with the earlier whole-workspace rule and the current one. The
+Git-backed store keeps the whole-workspace check.
+
 ## Backup and recovery
 
 ```sh
@@ -112,7 +139,7 @@ gizmo-core --workspace "$PROFILE" --write serve-socket --socket ~/.gizmo/run/cor
 
 - **Access.** The socket's folder must be owner-only (0700), the socket is created 0600, and the server refuses peers running as another user. It opens no TCP port.
 - **Isolation.** Each connection runs in its own child process forked from the warm parent, so a slow call in one app never blocks another.
-- **Reads and saves together.** Each read call runs all its queries in one read-only repeatable-read transaction, so it sees the database as of its first query. A save from another app at the same moment neither waits for the read nor fails it; the next read sees the save. Saves still refuse an edit based on an outdated revision.
+- **Reads and saves together.** Each read call runs all its queries in one read-only repeatable-read transaction, so it sees the database as of its first query. A save from another app at the same moment neither waits for the read nor fails it; the next read sees the save. Saves still refuse an edit to a record that changed after the revision it names (see Concurrent writes).
 - **Authority.** The profile flags work as they do for `serve`. `--apply` (with `--write`) lets clients apply previews the user confirmed, through `execute_operation`, without `--execute`'s evolution review tools. Worker identities and `--file-root` are refused, and the server reads no local files by path.
 - **Clients.** Apps launch `gizmo_relay.py --socket <path>`, a standard-library script. It is installed outside the release folders, at a path that stays the same across deploys.
 - **Deploys.** When the server restarts, the relay reconnects and replays the app's own `initialize`. A call in flight at that moment gets a retryable error; reuse its `operation_id`.

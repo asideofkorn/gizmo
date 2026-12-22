@@ -46,8 +46,12 @@ class PostgresStoreTests(unittest.TestCase):
         self.assertEqual(replay,receipt)
         with self.assertRaises(Conflict):
             restarted.transact('source',{'text':'different'},None,lambda *args:None)
-        with self.assertRaises(Conflict):
-            restarted.transact('stale',{},before,lambda state,rev:state.update(stale=True))
+        # A write based on a revision from before the source changes the source: refused.
+        def stale(state,rev):
+            state['inputs']['input-fiction']['content_sha256']='stale view'
+            return {'stale':True}
+        with self.assertRaisesRegex(Conflict,'Workspace revision changed'):
+            restarted.transact('stale',{},before,stale)
         self.assertEqual(restarted.guard_token(),1)
         self.assertIsNone(restarted.receipt('stale'))
 
@@ -69,8 +73,10 @@ class PostgresStoreTests(unittest.TestCase):
         base=self.store.read()[0]
         def writer(index):
             other=PostgresStore(self.root)
+            calls=[]
             def apply(state,rev):
-                barrier.wait(timeout=10)
+                calls.append(rev)
+                if len(calls)==1:barrier.wait(timeout=10)  # The loser is re-validated on fresh state.
                 state['winner']=index
                 return {'winner':index}
             try:return other.transact('race-'+str(index),{'index':index},base,apply)

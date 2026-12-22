@@ -9,6 +9,7 @@ import copy
 import hashlib
 import json
 import os
+import random
 import time
 from pathlib import Path
 import uuid
@@ -19,6 +20,14 @@ import search_terms
 from store import Conflict, Snapshot, _encode, _path
 
 SCOPES = ('core', 'evolution', 'work')
+# How often a write is re-validated against fresh state after a concurrent
+# publication in its scope won the race to commit (see PostgresStore.transact).
+WRITE_ATTEMPTS = 24
+
+
+class _Raced(Conflict):
+    """Another publication committed while a load, a snapshot read or a write was in progress."""
+
 ROLES = {'operator', 'reader', 'proposer', 'reviewer'}
 COLLECTIONS = {
     'inputs':'input', 'entities':'entity', 'events':'observation', 'personal_tasks':'task',
@@ -126,7 +135,7 @@ class PostgresSnapshot(Snapshot):
     def _assert_cache_current(self):
         token=read_session.memo('postgres_permission_epoch',(str(self._store.root),self._store.workspace),self._store.guard_token)
         if self._file_cache_token is not None and token!=self._file_cache_token:
-            raise Conflict('Snapshot authorization changed; acquire a fresh snapshot.')
+            raise _Raced('Snapshot authorization changed; acquire a fresh snapshot.')
         return token
 
     def _fetch_files(self, condition='', params=()):
@@ -474,7 +483,7 @@ class PostgresStore:
                         for key,fp,rev,parent,result,withdrawn in receipt_rows}
             after = conn.execute('SELECT seq FROM gizmo_pg_workspaces WHERE workspace=%s', (self.workspace,)).fetchone()
             if before != after:
-                raise Conflict('Workspace changed while loading; retry.')
+                raise _Raced('Workspace changed while loading; retry.')
         if self.scope == 'evolution' and (type(state.get('evolution_format',1)) is not int or state.get('evolution_format',1) not in range(1,6)):
             raise Conflict('Unsupported evolution workspace format.')
         return revision, revision, PostgresSnapshot(self,revision,state,seq), receipts
@@ -706,16 +715,34 @@ class PostgresStore:
             # arbitrary mutation code: the accepted effect has one server callback.
             apply=lambda state,rev:entity_domain.record_judgements(state,operation_id,payload['judge'],payload['judgements'],rev)
         fingerprint = hashlib.sha256(_encode(payload)).hexdigest()
+        # A write conflicts only with what it changes. When another publication in
+        # this scope commits between this write's load and its commit, the write is
+        # validated and applied again on fresh state: its domain checks then read
+        # what is current. A write pinned to other scopes' revisions (source_guards:
+        # Evolution pins Core evidence for one validation) is not re-run; it still
+        # reports the race. Loading again is always safe: nothing has run yet.
+        rerun = not self.source_guards
+        for attempt in range(WRITE_ATTEMPTS):
+            progress = {'applied': False}
+            try:
+                return self._transact_once(operation_id, payload, expected_revision, apply, fingerprint,
+                                           _identity_guard, progress)
+            except _Raced as raced:
+                if attempt == WRITE_ATTEMPTS - 1 or (progress['applied'] and not rerun):
+                    raise Conflict(str(raced)) from None
+                request_metrics.count('write_retries')
+                time.sleep(random.uniform(0, min(0.25, 0.005 * 2 ** attempt)))  # Jittered backoff spreads contenders.
+
+    def _transact_once(self, operation_id, payload, expected_revision, apply, fingerprint, _identity_guard, progress):
         base,_,state,receipts = self._load_uncached()
         previous = receipts.get(operation_id)
         if previous:
             if previous['fingerprint'] != fingerprint:
                 raise Conflict('Operation ID already used for a different request.')
             return self._receipt(operation_id,previous,receipts)
-        if expected_revision is not None and expected_revision != base:
-            raise Conflict('Workspace revision changed.')
         old = copy.deepcopy(self._flatten(state))
         # No connection, transaction or advisory lock survives agent/domain work.
+        progress['applied'] = True
         result = apply(state,base)
         new = self._flatten(state)
         changes = {key:value for key,value in new.items() if key not in old or old[key] != value}
@@ -746,7 +773,9 @@ class PostgresStore:
                 current = conn.execute('SELECT revision FROM gizmo_pg_scopes WHERE workspace=%s AND scope=%s',
                                        (self.workspace,self.scope)).fetchone()[0]
                 if current != base:
-                    raise Conflict('Concurrent workspace publication; reload and revalidate.')
+                    raise _Raced('Concurrent workspace publication; reload and revalidate.')
+                if expected_revision is not None and expected_revision != base:
+                    self._check_untouched(conn, expected_revision, changes, removed, state._changes)
                 for scope,guard in (self.source_guards or {}).items():
                     current_source = conn.execute('SELECT revision FROM gizmo_pg_scopes WHERE workspace=%s AND scope=%s',
                                                   (self.workspace,scope)).fetchone()
@@ -785,6 +814,33 @@ class PostgresStore:
                 conn.execute('UPDATE gizmo_pg_workspaces SET seq=%s WHERE workspace=%s', (seq,self.workspace))
         receipts.update(edits)
         return self._receipt(operation_id,record,receipts)
+
+    def _check_untouched(self, conn, expected, changes, removed, files):
+        """Refuse a write based on expected when a record or file it changes changed after expected.
+
+        Per-record optimistic concurrency: a stale expected revision is accepted when
+        nothing this write changes was published after it, so writes to different
+        records never conflict. Runs under the workspace row lock, after the scope
+        revision was found unchanged since this write's load.
+        """
+        row = conn.execute('SELECT seq FROM gizmo_pg_revisions WHERE workspace=%s AND scope=%s AND revision=%s',
+                           (self.workspace,self.scope,expected)).fetchone()
+        if row is None:
+            raise Conflict('Workspace revision changed.')
+        since = row[0]
+        # Purging scrubs historical and current payloads without a record version.
+        if conn.execute("SELECT 1 FROM gizmo_pg_events WHERE workspace=%s AND kind='purge' AND seq>%s LIMIT 1",
+                        (self.workspace,since)).fetchone():
+            raise Conflict('Workspace revision changed.')
+        keys = sorted({*changes, *removed})
+        if keys and conn.execute('SELECT 1 FROM gizmo_pg_record_versions v JOIN unnest(%s::text[],%s::text[]) AS k(collection,record_id) '
+                                 'ON v.collection=k.collection AND v.record_id=k.record_id '
+                                 'WHERE v.workspace=%s AND v.scope=%s AND v.seq>%s LIMIT 1',
+                                 ([c for c,_ in keys],[k for _,k in keys],self.workspace,self.scope,since)).fetchone():
+            raise Conflict('Workspace revision changed: a record this write changes was changed after expected_revision.')
+        if files and conn.execute('SELECT 1 FROM gizmo_pg_files WHERE workspace=%s AND path=ANY(%s) AND seq>%s LIMIT 1',
+                                  (self.workspace,sorted(files),since)).fetchone():
+            raise Conflict('Workspace revision changed: a file this write changes was changed after expected_revision.')
 
     def _lease_fence(self,old,new,payload):
         # Domain code checks its injectable clock (used in deterministic tests).
