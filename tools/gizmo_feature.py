@@ -296,8 +296,11 @@ class Builder(gizmo_fix.Fixer):
 
     # ---- what happened to a step's pull request ----------------------------------------------------------
     def pr_state(self, number):
-        """MERGED, CLOSED or OPEN, read from GitHub."""
-        return json.loads(self.gh("pr", "view", str(number), "--repo", REPOSITORY, "--json", "state"))["state"]
+        """MERGED, CLOSED or OPEN, read from GitHub; None when GitHub can't say, and the bet waits."""
+        try:
+            return json.loads(self.gh("pr", "view", str(number), "--repo", REPOSITORY, "--json", "state"))["state"]
+        except (subprocess.CalledProcessError, OSError, ValueError, KeyError, TypeError):
+            return None
 
     def failed_reviews(self, number):
         """How many times the review gate failed this pull request, from the gate's own log on this machine."""
