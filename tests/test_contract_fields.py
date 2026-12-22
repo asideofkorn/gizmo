@@ -172,8 +172,14 @@ class ContractFieldTests(unittest.TestCase):
         again = self.propose()['candidate_id']
         self.assertNotEqual(again, first)
         self.e.rollback_domain(self.op(), 'library', 1, 'Back to the first contract', self.rev())
-        self.assertEqual({c['candidate_id']: c['status'] for c in self.agent.discover_evolution('library')['candidates']}[again],
-                         'superseded')
+        states = {c['candidate_id']: c['status'] for c in self.agent.discover_evolution('library')['candidates']}
+        self.assertEqual(states[again], 'superseded')
+        # Back on the first contract, the promoted field is a new proposal; the promoted candidate keeps its record.
+        revived = self.propose({'loan': {'desk_note': NOTE}})['candidate_id']
+        states = {c['candidate_id']: c['status'] for c in self.agent.discover_evolution('library')['candidates']}
+        self.assertNotIn(revived, (first, other))
+        self.assertEqual((states[other], states[revived]), ('promoted', 'awaiting_review'))
+        self.assertEqual(self.approve(revived)['version'], 3)
 
     def test_withdrawing_the_owners_yes_keeps_the_contract_in_force(self):
         approval = owner_word(self.core)

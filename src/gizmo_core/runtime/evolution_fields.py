@@ -79,7 +79,10 @@ def nominate(engine, state, domain, reason, add_fields):
                          'once the batch closes (get_evolution_batch shows it).')
     active = engine._active(state, domain)
     contract = proposed_contract(domain, active, add_fields)
-    candidate_id = 'ec-' + digest([domain, CHANGE, active['version'], add_fields])[:24]
+    # The latest version number joins the identity: after a rollback, the same fields are a new proposal rather
+    # than the candidate promoted (or superseded) before it.
+    latest = max(int(version) for version in state['domains'][domain]['versions'])
+    candidate_id = 'ec-' + digest([domain, CHANGE, active['version'], latest, add_fields])[:24]
     candidates = state.setdefault('candidates', {})
     candidate = candidates.get(candidate_id)
     if candidate and candidate['status'] == 'rejected':
