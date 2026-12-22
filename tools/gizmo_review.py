@@ -51,7 +51,7 @@ REVIEWER_FEATURE = {**REVIEWER, "max_turns": 150, "timeout_seconds": 5400}
 FEATURE_PREFIX = "feature/"
 # Reviewed like any agent-ready PR, but only the owner merges it.
 HOLD_LABEL = "hold-for-owner"
-DAILY_CAP = 10
+DAILY_CAP = 30
 PYTHON = "/opt/homebrew/bin/python3.12"
 HELD = ("src/gizmo_core/runtime/postgres_schema.sql", ".github/*", "ops/*", "tools/gizmo_deploy.py",
         "tools/gizmo_review.py", "tools/privacy_check.py", "tools/privacy-allow.json",
