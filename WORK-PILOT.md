@@ -18,7 +18,7 @@ python3.12 -m venv .venv
 .venv/bin/gizmo-core --version
 ```
 
-Expect Core `0.9.0.dev8`. Install from the reviewed `main` commit and record its
+Expect Core `0.9.0`. Install from the reviewed `main` commit and record its
 SHA with `git rev-parse HEAD`. Do not copy personal data or old repository history
 onto the work laptop. Installation does not configure a source account or client.
 
@@ -32,7 +32,7 @@ GIZMO_WORKSPACE="$HOME/.gizmo-work/work-pilot"
 .venv/bin/gizmo-context --workspace "$GIZMO_WORKSPACE" call discover '{}'
 ```
 
-Confirm `profile: reference-first`, `core_version: 0.9.0.dev8`, workspace format 4
+Confirm `profile: reference-first`, `core_version: 0.9.0`, workspace format 4
 and empty counts. Keep the workspace on the machine that owns the work context.
 Do not use the same path for the Git-backed evolution workspace.
 
