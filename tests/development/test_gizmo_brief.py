@@ -1,0 +1,150 @@
+"""The owner's decision brief: which items, in what order, at most five, no record content, judge predictions
+shown as recommendations, and default-proceed switched off. GitHub is faked; the local root is temporary."""
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+
+import gizmo_brief as gb
+import gizmo_review as gr
+
+T0 = datetime(2026, 12, 21, 9, 0, tzinfo=timezone.utc)
+SECRET = "Fictional private detail 7f3a"  # planted in every free-text field the tools record
+SIG_A, SIG_B = "a" * 12, "b" * 12
+
+
+def pr(number, labels=(), title=None, at="2026-12-20T10:00:00Z"):
+    return {"number": number, "title": title or f"Add fictional thing {number}", "body": SECRET,
+            "author": {"login": gr.OWNER}, "isCrossRepository": False, "baseRefName": "main",
+            "labels": [{"name": n} for n in labels], "createdAt": at}
+
+
+class FakeBrief(gb.Brief):
+    def __init__(self, root, pulls):
+        super().__init__(root=root, clock=lambda: T0)
+        self.pulls = pulls
+
+    def pull_requests(self):
+        return self.pulls
+
+
+def write(path, value):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if isinstance(value, list):
+        path.write_text("".join(json.dumps(v) + "\n" for v in value))
+    else:
+        path.write_text(json.dumps(value))
+
+
+class BriefTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.pulls = [pr(11, labels=[gr.LABEL, gr.HOLD_LABEL], at="2026-12-19T10:00:00Z"),
+                      pr(12, at="2026-12-18T10:00:00Z"),
+                      pr(13, labels=[gr.LABEL]),  # agent-ready and not held: the gate handles it
+                      {**pr(14), "author": {"login": "someone-else"}},  # not the owner's
+                      pr(15, labels=[gr.LABEL], at="2026-12-20T11:00:00Z")]
+        write(self.root / "review" / "review-log.jsonl", [
+            {"event": "held_for_owner", "pr": 11, "paths": [], "label": True},
+            {"event": "held_for_owner", "pr": 15, "paths": ["ops/install.sh"], "label": False},
+            {"event": "merge_refused", "pr": 13, "detail": SECRET}])
+        write(self.root / "fix" / "state.json", {"attempts": {
+            SIG_A: [{"at": "2026-12-17T10:00:00Z", "run": "fx-1", "outcome": "correct_refusal"}],
+            SIG_B: [{"at": "2026-12-16T10:00:00Z", "run": "fx-2", "outcome": "not_fixed"}],
+            "c" * 12: [{"at": "2026-12-16T10:00:00Z", "run": "fx-3", "outcome": "pr", "pr": 13}]}})
+        write(self.root / "fix" / "ledger" / "fx-1" / "run.json", {"outcome": {"summary": SECRET, "test": SECRET}})
+        write(self.root / "problems" / "state.json", {"problems": {SIG_B: {"status": "open"}}})
+        write(self.root / "feature" / "state.json", {"requests": {
+            "f1": {"status": "merged"}, "f2": {"status": "not_built"}, "f3": {"status": "planned"}}, "bets": {
+            "bet0000001": {"bet": "bet0000001", "status": "stopped", "stop_reason": "step 2: not built",
+                           "steps": ["f1", "f2", "f3"], "approved_at": "2026-12-10T10:00:00Z",
+                           "stopped_at": "2026-12-15T10:00:00Z", "source_id": "input-" + "9" * 64},
+            "bet0000002": {"bet": "bet0000002", "status": "needs_approval", "steps": ["f4", "f5"],
+                           "dropped": [{"step": 2, "reasons": ["privacy check: line 3 private-term"]}],
+                           "approved_at": "2026-12-14T10:00:00Z"},
+            "bet0000003": {"bet": "bet0000003", "status": "building", "steps": []},
+            "bet0000004": {"bet": "bet0000004", "status": "done", "steps": []}}})
+        write(self.root / "judge" / "predictions.jsonl", [
+            {"question": "pr-11", "verdict": "decide", "answer": "merge", "run": "jd-1", "reasoning": SECRET,
+             "citations": [SECRET]},
+            {"question": f"problem-{SIG_A}-fx-1", "verdict": "hold", "answer": None, "run": "jd-2",
+             "reasoning": SECRET}])
+
+    def brief(self, pulls=None):
+        return FakeBrief(self.root, self.pulls if pulls is None else pulls).brief()
+
+    def test_lists_the_right_items_most_consequential_first_and_caps_at_five(self):
+        report = self.brief()
+        self.assertEqual([i["id"] for i in report["items"]],
+                         ["bet-bet0000001", "bet-bet0000002", "pr-11", "pr-15", "pr-12"])
+        self.assertEqual(report["more"], 2)  # the two handed-back problems
+        self.assertEqual(report["counts"], {"bet_stopped": 1, "plan_waiting": 1, "pr_held": 2, "pr_unlabelled": 1,
+                                            "problem_handed_back": 2})
+        items = {i["id"]: i for i in report["items"]}
+        self.assertEqual(items["bet-bet0000001"]["reason"], "stopped at step 2: not built; 1 of 3 steps merged")
+        self.assertEqual(items["bet-bet0000002"]["reason"], "1 of 3 planned specifications failed the checks")
+        self.assertEqual((items["pr-11"]["where"], items["pr-15"]["where"], items["pr-12"]["where"]),
+                         ("phone", "computer", "phone"))
+        self.assertEqual(items["pr-12"]["reason"], "no agent-ready label, so not reviewed")
+        self.assertEqual(items["pr-11"]["title"], "Add fictional thing 11")
+
+    def test_problems_appear_once_room_allows(self):
+        report = self.brief(pulls=[])
+        ids = [i["id"] for i in report["items"]]
+        self.assertEqual(ids[2:], [f"problem-{SIG_B}-fx-2", f"problem-{SIG_A}-fx-1"])  # held PRs no longer open drop out
+        problem = report["items"][-1]
+        self.assertEqual((problem["where"], problem["reason"]), ("computer", "the fixer reported: correct refusal"))
+        self.assertEqual(problem["recommendation"]["text"], "the decision judge holds this for you")
+
+    def test_a_judge_prediction_is_the_recommendation_and_says_it_is_a_prediction(self):
+        item = next(i for i in self.brief()["items"] if i["id"] == "pr-11")
+        self.assertEqual((item["recommendation"]["answer"], item["recommendation"]["source"]),
+                         ("merge", "judge prediction"))
+        markdown = gb.as_markdown(self.brief())
+        self.assertIn("Recommendation: merge (the decision judge's prediction, not a decision).", markdown)
+        self.assertIsNone(next(i for i in self.brief()["items"] if i["id"] == "pr-12")["recommendation"])
+
+    def test_carries_no_record_content(self):
+        report = self.brief(pulls=[])
+        report_all = self.brief()
+        for text in (json.dumps(report), json.dumps(report_all), gb.as_markdown(report), gb.as_markdown(report_all)):
+            self.assertNotIn(SECRET, text)
+            self.assertNotIn("input-", text)  # not even the bet's source input
+
+    def test_markdown_splits_phone_from_computer(self):
+        markdown = gb.as_markdown(self.brief())
+        phone, computer = markdown.index("## From your phone"), markdown.index("## At your computer")
+        self.assertLess(phone, markdown.index("PR #11"))
+        self.assertLess(computer, markdown.index("Bet `bet0000001`"))
+        self.assertLess(computer, markdown.index("PR #15"))
+        self.assertIn("2 more not shown.", markdown)
+        self.assertIn("Nothing proceeds without your answer.", markdown)
+
+    def test_nothing_waiting(self):
+        empty = FakeBrief(self.root / "empty", []).brief()
+        self.assertEqual((empty["items"], empty["more"]), ([], 0))
+        self.assertIn("Nothing waits for you.", gb.as_markdown(empty))
+
+    def test_default_proceed_is_off_and_only_eligible_kinds_can_be_named(self):
+        self.assertFalse(gb.DEFAULT_PROCEED_ENABLED)
+        write(self.root / "brief" / gb.SETTINGS_NAME, {"default_proceed": {
+            "problem_handed_back": {"after_hours": 72}, "pr_held": {"after_hours": 72},
+            "bet_stopped": {"after_hours": 1}}})
+        setting = self.brief()["default_proceed"]
+        self.assertFalse(setting["enabled"])
+        self.assertEqual(setting["configured"], {"problem_handed_back": {"after_hours": 72,
+                                                                         "answers": ["expected", "wontfix"]}})
+        self.assertEqual({r["kind"] for r in setting["refused"]}, {"pr_held", "bet_stopped"})
+        self.assertEqual(setting["eligible_kinds"], ["problem_handed_back"])
+
+    def test_the_brief_writes_nothing(self):
+        before = sorted(p for p in self.root.rglob("*"))
+        self.brief()
+        self.assertEqual(sorted(p for p in self.root.rglob("*")), before)
+
+
+if __name__ == "__main__":
+    unittest.main()
