@@ -846,8 +846,9 @@ class Evolution:
         draft_version = self._draft_version(state, domain)
         legacy_predecessor = None
         for old in state.get('candidates', {}).values():
-            if old['domain'] != domain or old['status'] in ('promoted', 'rejected', 'superseded', 'abandoned'):
-                continue
+            if (old['domain'] != domain or old['status'] in ('promoted', 'rejected', 'superseded', 'abandoned')
+                    or old.get('change') == 'add_optional_fields'):
+                continue  # An added field rests on the contract in force, not on the claims (evolution_fields).
             if old['base_fingerprint'] == fingerprint:
                 draft = state['jobs'][old['work_id']]
                 if draft_version != 4 or draft['spec']['version'] >= 4:
@@ -866,7 +867,10 @@ class Evolution:
         if not provisional:
             if batch and not gaps:
                 evolution_batch.close(state, batch, 'no_model_gap', reason, now())
-            return {'status': 'no_model_gap', 'domain': domain, 'source_gaps': len(gaps)}
+            return {'status': 'no_model_gap', 'domain': domain, 'source_gaps': len(gaps),
+                    'next_step': ('Every saved claim fits the contract in force, so there is nothing to draft. To add '
+                                  'an optional field to an existing predicate before any claim uses it, call '
+                                  'nominate_domain again with add_fields={predicate: {field: type}}.')}
         identity = [domain, fingerprint]
         if batch:
             identity.append(batch['batch_id'])
@@ -900,7 +904,14 @@ class Evolution:
         candidate=state.get('candidates',{}).get(contract.get('candidate_id'))
         if candidate and not self._candidate_available(candidate):
             return {'version':contract['version'],'candidate_id':candidate['candidate_id'],'source_status':'unavailable','details_withheld':True}
-        return copy.deepcopy(contract)
+        shown=copy.deepcopy(contract)
+        record=state.get('contract_approvals',{}).get(contract.get('candidate_id'))
+        if (record and record['version']==contract['version']
+                and all(s['availability']=='available' for s in self._sources(record['approval_sources']))):
+            shown.update(approved_by=record['approved_by'],approval_sources=copy.deepcopy(record['approval_sources']))
+        elif contract.get('approval')==evolution_approval.EXPLICIT:
+            shown['approval_evidence']='withdrawn'  # The yes was withdrawn or purged; the contract stays in force.
+        return shown
 
     def discover_evolution(self, domain: str | None = None, include_details: bool = True) -> dict[str, Any]:
         """List domain names/revision cheaply, or include source-checked contracts and candidates."""
@@ -1045,6 +1056,8 @@ class Evolution:
         approval='proposed' leaves the claim as it is and saves the change to wait for the user, listed by
         query_domain under proposed. An explicit update to the same values settles it as accepted.
         When they answer, record it with answer_claim_proposal.
+        A field the contract does not declare is refused: propose it as an optional field with
+        nominate_domain(add_fields=...) on a local Gizmo connection, and update the claim once the owner approves it.
         """
         import evolution_updates
         if self.worker_id: raise PermissionError('Workers contribute through their fenced assignments.')
@@ -1362,11 +1375,23 @@ class Evolution:
                 'coverage':report or {'status':'not_assessed'}, 'source_check':source_check,
                 'semantic_verification':'not_established'}
 
-    def nominate_domain(self, operation_id: str, domain: str, reason: str, expected_revision: str) -> dict[str, Any]:
+    def nominate_domain(self, operation_id: str, domain: str, reason: str, expected_revision: str,
+                        add_fields: dict[str, dict[str, Any]] | None = None) -> dict[str, Any]:
+        """Ask for a reviewed contract change. Without add_fields, saved claims that don't fit the contract start
+        drafting work; status no_model_gap means every claim fits. With add_fields={predicate: {field: type}},
+        propose optional fields for existing object predicates, such as a field update_claim refused: Core adds them
+        to the contract in force, none required, checks that no claim is lost, and returns a candidate awaiting the
+        owner's review. Only additions: no new predicate, rename, removal, type change or required field. It is not
+        in force until the owner approves it with review_domain_change on the operator connection."""
         if self.worker_id: raise PermissionError('Workers cannot assign themselves new scope.')
         domain_name(domain);text(reason)
-        return self._write(operation_id,{'method':'nominate','domain':domain,'reason':reason},expected_revision,
-                           lambda state,_:self._nominate(state,domain,reason))
+        if add_fields is None:
+            return self._write(operation_id,{'method':'nominate','domain':domain,'reason':reason},expected_revision,
+                               lambda state,_:self._nominate(state,domain,reason))
+        import evolution_fields
+        evolution_fields.checked(add_fields)
+        return self._write(operation_id,{'method':'nominate','domain':domain,'reason':reason,'add_fields':add_fields},
+                           expected_revision,lambda state,_:evolution_fields.nominate(self,state,domain,reason,add_fields))
 
     def _root_assignment(self, work_type, domain, sources, claim_ids, **scope):
         if work_type not in evolution_batch.ROOTS:
@@ -1745,12 +1770,19 @@ class Evolution:
 
     def _validate_candidate(self,state,candidate):
         domain=candidate['domain']
-        if candidate['base_fingerprint']!=self._fingerprint(state,domain):raise ValueError('Candidate evidence or active contract changed; nominate again.')
+        added=candidate.get('change')=='add_optional_fields'
+        if added:
+            import evolution_fields
+            reason=evolution_fields.stale(self,state,candidate)
+            if reason:raise ValueError(reason)
+        elif candidate['base_fingerprint']!=self._fingerprint(state,domain):raise ValueError('Candidate evidence or active contract changed; nominate again.')
         before,old_missing,old_gaps=self._view(state,domain)
         after,new_missing,new_gaps=self._view(state,domain,candidate['contract'])
         old_ids={c['claim_id'] for c in before};new_ids={c['claim_id'] for c in after}
         lost=sorted(old_ids-new_ids);resolved=sorted(new_ids-old_ids)
-        valid=not lost and bool(resolved) and not new_gaps
+        # An added optional field is checked against the claims as they are now: none may be lost. It need not
+        # resolve a gap, since no claim can use the field before it is declared, and withdrawn claims stay as they were.
+        valid=not lost and (added or (bool(resolved) and not new_gaps))
         before_contract = (self._active(state, domain) or {}).get('contract')
         changed = sorted(set((before_contract or {}).get('predicates',{})) | set(candidate['contract']['predicates']))
         changed = [p for p in changed if (before_contract or {}).get('predicates',{}).get(p) != candidate['contract']['predicates'].get(p)]
@@ -1759,7 +1791,8 @@ class Evolution:
                 'remaining_model_gap_reasons':{reason:sum(c['reason']==reason for c in new_missing)
                     for reason in sorted({c['reason'] for c in new_missing})},
                 'claim_count':len(self._claims(state,domain)),'assessment':'deterministic_schema_fit_only',
-                'semantic_verification':'not_established','baseline_fingerprint':candidate['base_fingerprint'],
+                'semantic_verification':'not_established',
+                'baseline_fingerprint':self._fingerprint(state,domain) if added else candidate['base_fingerprint'],
                 'contract_diff':{'before':copy.deepcopy(before_contract),'after':copy.deepcopy(candidate['contract']),'changed_predicates':changed},
                 'migration_preview':[{'claim_id':c['claim_id'],'from_predicate':c.get('original_predicate',c['predicate']),
                                       'to_predicate':c['predicate'],'canonical_claim_unchanged':True} for c in after]}
@@ -1895,7 +1928,17 @@ class Evolution:
         return self._write(operation_id,{'method':'requeue','work_id':work_id},expected_revision,apply,review=True)
 
     def review_domain_change(self, operation_id: str, candidate_id: str, approve: bool, reason: str,
-                             expected_revision: str, repair_claim_ids: list[str] | None = None) -> dict[str, Any]:
+                             expected_revision: str, repair_claim_ids: list[str] | None = None,
+                             approved_by: str | None = None,
+                             approval_sources: list[dict[str, str]] | None = None) -> dict[str, Any]:
+        """Operator review: promote an evaluated candidate contract (approve=true) or reject it. A candidate that adds
+        optional fields (from nominate_domain(add_fields=...)) is approved only with the owner's saved yes: save
+        the question and their answer with capture_input, then pass approved_by (their entity handle) and
+        approval_sources=[{source_id, revision, locator}]. Rejection may name 1-16 faulty claims for repair."""
+        if (approved_by is not None or approval_sources is not None) and approve is not True:
+            raise ValueError('approved_by and approval_sources go with approve=true.')
+        if approved_by is not None or approval_sources is not None:
+            evolution_approval.checked(evolution_approval.EXPLICIT, approved_by, approval_sources)
         if repair_claim_ids is not None and (approve or not isinstance(repair_claim_ids,list) or not 1<=len(repair_claim_ids)<=16 or len(set(repair_claim_ids))!=len(repair_claim_ids)):
             raise ValueError('Rejection may identify 1–16 distinct faulty claims for repair.')
         text(reason)
@@ -1918,22 +1961,43 @@ class Evolution:
                         repairs.append(evolution_repair.request(self,state,claim_id,reason,candidate_id=candidate_id))
                 candidate.update(status='rejected',review_reason=reason)
                 return {'candidate_id':candidate_id,'status':'rejected',**({'repairs':repairs} if repairs else {})}
+            added=candidate.get('change')=='add_optional_fields'
+            if added and approved_by is None:
+                raise PermissionError("Adding a field to a contract needs the owner's yes. " + evolution_approval.CITE.replace(
+                    "approval='explicit', ", ''))
+            evolution_approval.verified(self, evolution_approval.EXPLICIT if approved_by is not None else None,
+                                        approved_by, approval_sources)
             validation=self._validate_candidate(state,candidate)
             if not validation['passed']:raise ValueError('Candidate failed server-side preservation/coverage checks.')
             if batch and validation['remaining_model_gaps']:
                 raise ValueError('Batch activation requires no remaining model gaps.')
             domain=candidate['domain'];entry=state.setdefault('domains',{}).setdefault(domain,{'versions':{},'history':[]})
             version=max([int(v) for v in entry['versions']]+[0])+1
+            # The contract and the candidate record only the level. Who said yes, and their cited words, are a
+            # record of their own, so withdrawing or purging those words later never takes a contract out of force.
+            approval=({'approval':evolution_approval.EXPLICIT} if approved_by is not None else {})
             entry['versions'][str(version)]={'version':version,'contract':copy.deepcopy(candidate['contract']),
-                'candidate_id':candidate_id,'reason':reason,'reviewed_at':now(),'authority':'operator_review','validation':validation}
+                'candidate_id':candidate_id,'reason':reason,'reviewed_at':now(),'authority':'operator_review','validation':validation,
+                **({'change':candidate['change'],'added_fields':copy.deepcopy(candidate['added_fields'])} if added else {}),
+                **approval}
             entry['active_version']=version;entry['history'].append({'action':'promote','version':version,'candidate_id':candidate_id})
-            candidate.update(status='promoted',promoted_version=version,review_reason=reason)
-            result = {'candidate_id':candidate_id,'domain':domain,'version':version,'status':'promoted','validation':validation}
+            candidate.update(status='promoted',promoted_version=version,review_reason=reason,**approval)
+            if approval:
+                state.setdefault('contract_approvals',{})[candidate_id]={'candidate_id':candidate_id,'domain':domain,
+                    'version':version,'approval':evolution_approval.EXPLICIT,'approved_by':approved_by,
+                    'approval_sources':copy.deepcopy(approval_sources),'recorded_at':now()}
+            import evolution_fields
+            evolution_fields.supersede_others(state,domain,candidate_id)
+            result = {'candidate_id':candidate_id,'domain':domain,'version':version,'status':'promoted','validation':validation,
+                      **approval,**({'approved_by':approved_by,'approval_sources':copy.deepcopy(approval_sources)} if approval else {})}
             if batch:
                 evolution_batch.close(state, batch, 'promoted', reason, now())
                 result['batch_id'] = batch['batch_id']
             return result
-        return self._write(operation_id,{'method':'review','candidate_id':candidate_id,'approve':approve,'reason':reason,**({'repair_claim_ids':repair_claim_ids} if repair_claim_ids is not None else {})},expected_revision,apply,review=True)
+        return self._write(operation_id,{'method':'review','candidate_id':candidate_id,'approve':approve,'reason':reason,
+            **({'repair_claim_ids':repair_claim_ids} if repair_claim_ids is not None else {}),
+            **({'approved_by':approved_by,'approval_sources':approval_sources} if approved_by is not None else {})},
+            expected_revision,apply,review=True)
 
     def rollback_domain(self, operation_id: str, domain: str, version: int, reason: str,
                         expected_revision: str) -> dict[str, Any]:
@@ -1943,6 +2007,8 @@ class Evolution:
             if not entry or str(version) not in entry['versions']:raise ValueError('Unknown reviewed contract version.')
             old=entry['active_version'];entry['active_version']=version
             entry['history'].append({'action':'rollback','from_version':old,'version':version,'reason':reason,'recorded_at':now()})
+            import evolution_fields
+            evolution_fields.supersede_others(state,domain,None)
             matches,provisional,gaps=self._view(state,domain)
             if evolution_batch.active(state, domain):
                 self._nominate(state, domain, 'Reviewed contract rollback changed the batch baseline.')

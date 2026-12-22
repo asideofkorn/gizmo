@@ -39,7 +39,51 @@ whole value of a single-value claim), cites a saved input or record that shows t
 claim's ID, its other fields, their sources, its authors and every earlier version. `query_domain` shows
 each updated field's source, reason, version and `as_of` day under `field_updates`; a field updated again
 drops the earlier update's source. An update must fit the active contract if the claim did, and it starts
-no drafting work of its own.
+no drafting work of its own. A field the contract doesn't declare is refused; add it first as an optional
+field (next section).
+
+### Adding an optional field to a predicate
+
+No claim can carry a field the contract doesn't declare, so drafting never sees a need for one:
+`update_claim` refuses the field, and `nominate_domain` returns `no_model_gap` because every saved claim
+fits. Both refusals point here. The path for an optional field on an existing predicate:
+
+1. **An agent proposes it** on an ordinary local `--write` connection:
+   `nominate_domain(domain, reason, expected_revision, add_fields={predicate: {field: type}})`, for example
+   `{"record": {"source_link": {"type": "object", "fields": {"source_id": "string", "revision": "string",
+   "locator": "string"}, "required": ["source_id", "revision", "locator"]}}}`. Types are the ones a contract
+   declares; at most 8 fields per call.
+2. **Core builds and checks the candidate.** It adds the fields to the contract in force, none of them
+   required, and runs the server-side preservation check over every claim in the domain, as the evaluation
+   step does. No drafting or evaluation worker is needed: the change is fully stated, and a worker's draft
+   could only differ by changing something else. The result is a candidate with `change:
+   add_optional_fields`, `status: awaiting_review`, its `validation` and a `next_step`. Proposing the same
+   fields again returns the same candidate. `discover_evolution(domain)` lists it.
+3. **Only additions.** Refused with what to do instead: a predicate the contract doesn't have, a predicate
+   whose value is a single value (making it an object is a type change), a field the predicate already
+   declares (a type change or rename), and a domain with no contract in force. Those changes go through
+   capturing claims in the new shape and ordinary drafting. A field is never required through this path,
+   so every claim that fits today still fits.
+4. **The owner approves it at the Mac**, on the operator connection (`--write --execute`):
+   `review_domain_change(candidate_id, approve=true, reason, expected_revision, approved_by,
+   approval_sources)`. Save the question and the owner's yes with `capture_input` first and cite it, as for
+   any explicit approval. Without `approved_by` and `approval_sources` the approval is refused. Workers,
+   unattended connections (`--unattended`) and hosted connections (`serve-http`, which serves neither tool)
+   can't put it in force. Declining needs no saved words; the same fields can't then be proposed again
+   unchanged.
+5. **`update_claim` then accepts the field** on existing claims, with the usual sources, approval levels and
+   standing rules, and `get_claim_history` shows the version that added it.
+
+- **What stays current.** The candidate rests on the contract version it was built on, not on the claims:
+  claims saved meanwhile don't make it stale. Promoting any other contract version or rolling back
+  supersedes it; propose it again. While a sealed batch is open for the domain, its candidate goes first.
+- **The record of the yes.** The contract version and the candidate record `approval: explicit`.
+  `query_domain(include_contract=True)` shows `approved_by` and `approval_sources` from a separate record,
+  `contract_approvals`. Withdrawing or purging the owner's words removes that record and shows
+  `approval_evidence: withdrawn`, but never takes the contract out of force; `rollback_domain` does that.
+- **Storage.** No format change. A nested object field sets the same evolution format marker (5) that a
+  version 4 draft sets, so an older runtime refuses a contract it can't check. An older runtime treats an
+  open added-field candidate as stale and never promotes it.
 
 An update is the agent's own unless it carries the user's approval (next section). It never relabels
 the claim's origin, contributor or authors.

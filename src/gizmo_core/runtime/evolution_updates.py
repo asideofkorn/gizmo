@@ -92,8 +92,13 @@ def prepared(engine, state, claim, sources, changes, value, as_of, correction=Fa
     later_event(claim, contract, as_of)
     # A correction may not fit the contract; it asks for a model review of the contract instead.
     if contract and not correction and projected(claim, contract)[1] is None:
-        issue = projected(claim | {'value': after}, contract)[1]
+        shown, issue = projected(claim | {'value': after}, contract)
         if issue:
+            import evolution_fields
+            undeclared = evolution_fields.refusal(state, claim['domain'], shown['predicate'],
+                                                  contract['predicates'].get(shown['predicate']), shown['value'])
+            if undeclared:
+                raise ValueError(undeclared)
             raise ValueError(f"This change does not fit the {claim['domain']} contract ({ISSUES.get(issue, issue)}). "
                              'See query_domain(include_contract=True).')
     if not available(engine._sources(sources)):

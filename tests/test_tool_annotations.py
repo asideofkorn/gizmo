@@ -95,7 +95,8 @@ class ToolAnnotationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("enqueue_evolution_batch", write)
         execute = await self.observed_tools(("--write", "--execute"))
         self.check_annotations(execute, read_names,
-                               destructive=("execute_operation", "rollback_domain", "close_evolution_batch"))
+                               destructive=("execute_operation", "rollback_domain", "close_evolution_batch",
+                                            "review_domain_change", "nominate_domain"))
 
         async with session(self.root, stderr=self.stderr) as client:
             discovery = await client.call_tool("discover", {})

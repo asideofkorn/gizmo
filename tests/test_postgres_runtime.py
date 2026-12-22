@@ -27,6 +27,7 @@ import evolution_identity
 from test_evolution_batch import SealedBatchTests
 from test_evolution_repair import RepairTests
 import test_claim_history
+import test_contract_fields
 import test_claim_updates
 import test_standing_approval
 from store import Conflict
@@ -118,6 +119,30 @@ class PostgresClaimUpdateTests(PostgreSQLFixture, test_claim_updates.ClaimUpdate
         self.withdraw(source); self.core.store.purge_withdrawn()
         with self.assertRaisesRegex(ValueError, 'erased'):
             self.e.rollback_claim_repair(self.op(), repair, 'Undo', self.rev())
+
+
+class PostgresContractFieldTests(PostgreSQLFixture, test_contract_fields.ContractFieldTests):
+    def test_erasing_the_owners_yes_keeps_the_added_field_in_force(self):
+        approval = owner_word(self.core, 'Fictional owner: yes, add the private-notice field.')
+        candidate = self.propose()['candidate_id']
+        self.approve(candidate, **approval)
+        self.core.withdraw_input(self.op(), approval['approval_sources'][0]['source_id'], 'Fictional withdrawal',
+                                 self.core.discover()['revision'])
+        self.core.store.purge_withdrawn()
+        state = self.e.store.read()[1]
+        self.assertNotIn(candidate, state.get('contract_approvals', {}))
+        self.assertEqual(state['candidates'][candidate]['status'], 'promoted')
+        contract = self.contract()
+        self.assertEqual((contract['version'], contract['approval'], contract['approval_evidence']), (2, 'explicit', 'withdrawn'))
+        self.assertIn('notice', contract['contract']['predicates']['loan']['fields'])
+        with self.e.store._connect() as conn:
+            rows = conn.execute('SELECT version, active FROM gizmo_pg_contract_versions WHERE workspace=%s AND domain=%s '
+                                'ORDER BY version', (self.e.store.workspace, 'library')).fetchall()
+            kept = conn.execute('SELECT payload::text FROM gizmo_pg_records WHERE workspace=%s',
+                                (self.e.store.workspace,)).fetchall()
+        self.assertEqual([tuple(row) for row in rows], [(1, False), (2, True)])
+        self.assertNotIn('private-notice', str(kept))
+        self.assertEqual(self.update({'notice': self.notice()})['version'], 2)
 
 
 class PostgresClaimHistoryTests(PostgreSQLFixture, test_claim_history.ClaimHistoryTests):
