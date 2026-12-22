@@ -1,5 +1,7 @@
 """The first-run path: `gizmo-core quickstart`, then an MCP client saves a fact and gets it back cited."""
 import asyncio
+from contextlib import redirect_stdout
+import io
 import json
 import os
 import re
@@ -10,8 +12,10 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest import mock
 from uuid import uuid4
 
+import gizmo_core
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
@@ -202,27 +206,132 @@ class QuickstartTests(unittest.TestCase):
             self.assertIn("inside the Git repository", self.refusal("--workspace", str(inside)))
             self.assertFalse(inside.exists())
 
-    def test_hooks_from_the_persons_git_config_never_run(self):
-        log = self.root / "hook.log"
+    def test_nothing_from_the_persons_git_config_runs_during_setup_or_later_saves(self):
+        # Hooks (global and system core.hooksPath, template), signing, fsmonitor and a filter driver, all
+        # set before setup. Each logs and fails, so it would abort setup or a save if Git ran it.
+        log = self.root / "git-config.log"
         hooks = self.root / "global-hooks"
         template = self.root / "template"
         for folder in (hooks, template / "hooks"):
             folder.mkdir(parents=True)
-            for name in ("reference-transaction", "pre-commit", "post-commit"):
+            for name in ("reference-transaction", "pre-commit", "commit-msg", "post-commit", "post-index-change"):
                 hook = folder / name
-                hook.write_text(f"#!/bin/sh\necho {name} >> '{log}'\nexit 1\n")
+                hook.write_text(f"#!/bin/sh\necho {folder.parent.name}/{name} >> '{log}'\nexit 1\n")
                 hook.chmod(0o755)
+        for name in ("fake-gpg", "fake-fsmonitor", "fake-filter"):
+            script = self.root / name
+            script.write_text(f"#!/bin/sh\necho {name} >> '{log}'\nexit 1\n")
+            script.chmod(0o755)
+        attributes = self.root / "attributes"
+        attributes.write_text("* filter=fictional\n")
         config = self.root / "gitconfig"
-        config.write_text(f"[init]\n\ttemplateDir = {template}\n")
-        env = {**self.env, "GIT_CONFIG_GLOBAL": str(config)}
-        workspace = self.root / "ws-template"
-        done = quickstart(env, "--workspace", str(workspace))
-        self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertEqual(list((workspace / ".git").glob("hooks/*")), [])
-        config.write_text(f"[init]\n\ttemplateDir = {template}\n[core]\n\thooksPath = {hooks}\n")
-        server = json.loads(done.stdout)["mcp_servers"]["mcpServers"]["gizmo"]
-        save_and_cite(server["command"], server["args"], env)  # a later write, through the store
-        self.assertFalse(log.exists(), log.read_text() if log.exists() else "")
+        config.write_text(f"[init]\n\ttemplateDir = {template}\n[core]\n\thooksPath = {hooks}\n"
+                          f"\tfsmonitor = {self.root / 'fake-fsmonitor'}\n\tattributesFile = {attributes}\n"
+                          f"[commit]\n\tgpgsign = true\n[gpg]\n\tprogram = {self.root / 'fake-gpg'}\n"
+                          f"[filter \"fictional\"]\n\tclean = {self.root / 'fake-filter'}\n"
+                          f"\tsmudge = {self.root / 'fake-filter'}\n\trequired = true\n")
+        env = {key: value for key, value in self.env.items() if key != "GIT_CONFIG_NOSYSTEM"}
+        for global_config, system_config in ((config, os.devnull), (os.devnull, config)):
+            with self.subTest(global_config=str(global_config), system_config=str(system_config)):
+                env.update(GIT_CONFIG_GLOBAL=str(global_config), GIT_CONFIG_SYSTEM=str(system_config))
+                workspace = self.root / f"ws-{uuid4().hex}"
+                log.unlink(missing_ok=True)
+                done = quickstart(env, "--workspace", str(workspace))
+                self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                self.assertFalse(log.exists(), log.read_text() if log.exists() else "")
+                self.assertEqual(list((workspace / ".git").glob("hooks/*")), [])
+                server = json.loads(done.stdout)["mcp_servers"]["mcpServers"]["gizmo"]
+                save_and_cite(server["command"], server["args"], env)  # a later write, through the store
+                self.assertFalse(log.exists(), log.read_text() if log.exists() else "")
+
+    def test_a_failed_setup_leaves_nothing_behind(self):
+        quickstart_module = gizmo_core.load("quickstart")
+        real_git = quickstart_module._git
+
+        def failing_commit(*args, **kwargs):
+            if "commit" in args:
+                raise subprocess.CalledProcessError(1, ["git", *args], stderr="fictional failure")
+            return real_git(*args, **kwargs)
+
+        parent = self.root / "parent"
+        workspace = parent / "ws"
+        with mock.patch.object(quickstart_module, "_git", failing_commit), \
+                mock.patch.dict(os.environ, self.env, clear=True):
+            with self.assertRaisesRegex(quickstart_module.SetupError, "Nothing was left behind"):
+                quickstart_module.prepare(workspace)
+        self.assertEqual(list(parent.iterdir()), [])
+
+    def test_an_existing_workspace_is_reused_without_any_change(self):
+        workspace = self.root / "ws"
+        self.assertEqual(quickstart(self.env, "--workspace", str(workspace)).returncode, 0)
+        os.chmod(workspace, 0o750)
+
+        def snapshot():
+            entries = {}
+            for path in [workspace, *sorted(workspace.rglob("*"))]:
+                info = path.lstat()
+                entries[str(path.relative_to(workspace))] = (
+                    stat.S_IMODE(info.st_mode), info.st_mtime_ns, info.st_size,
+                    path.read_bytes() if path.is_file() and not path.is_symlink() else None)
+            return entries
+
+        before = snapshot()
+        again = quickstart(self.env, "--workspace", str(workspace))
+        self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertEqual(json.loads(again.stdout)["status"], "existing")
+        self.assertIn("chmod 700", " ".join(json.loads(again.stdout)["notes"]))
+        human = subprocess.run([GIZMO_CORE, "quickstart", "--workspace", str(workspace)], capture_output=True,
+                               text=True, env=self.env, stdin=subprocess.DEVNULL, timeout=120)
+        self.assertEqual(human.returncode, 0, human.stderr)
+        self.assertNotIn("private to you", human.stdout)
+        self.assertIn("readable by others (mode 750)", human.stdout)
+        self.assertEqual(snapshot(), before)
+
+    def run_in_process(self, folder, dsn, extra_env=None):
+        """quickstart's main() on a PostgreSQL folder, with the database check stubbed (no server needed)."""
+        quickstart_module = gizmo_core.load("quickstart")
+        env = {**self.env, "QS_FICTIONAL_DSN": dsn, **(extra_env or {})}
+        out = io.StringIO()
+        with mock.patch.object(quickstart_module, "_check", return_value="fictional-revision"), \
+                mock.patch.dict(os.environ, env, clear=True), redirect_stdout(out):
+            try:
+                quickstart_module.main(["--json", "--workspace", str(folder)])
+                code = 0
+            except SystemExit as exc:
+                code = exc.code
+        return code, out.getvalue()
+
+    def test_connection_strings_are_parsed_for_secrets(self):
+        folder = self.root / "pg"
+        folder.mkdir()
+        os.chmod(folder, 0o755)
+        (folder / "postgres.json").write_text(json.dumps({"workspace": "synthetic", "dsn_env": "QS_FICTIONAL_DSN"}))
+        secret = "fictional-s3cret"
+        refused = [f"postgresql://gizmo:{secret}@localhost/x", f"postgres://gizmo:{secret}@h1,h2/x",
+                   f"postgresql://localhost/x?password={secret}", f"postgresql:///x?host=/tmp&sslpassword={secret}",
+                   f"postgresql:///x?pass%77ord={secret}", f"host=/tmp password = '{secret} x'",
+                   f"host=/tmp sslpassword={secret}", f"PASSWORD={secret}", secret, f"host=/tmp {secret}"]
+        for dsn in refused:
+            with self.subTest(dsn=dsn):
+                code, out = self.run_in_process(folder, dsn)
+                self.assertEqual(code, 1, out)
+                self.assertFalse(json.loads(out)["ok"])
+                self.assertNotIn(secret, out)
+        accepted = ["host=/tmp dbname=passwords", "host=/tmp user='password reset' dbname=x",
+                    "postgresql:///passwords?host=/tmp", "postgresql://gizmo@localhost/x", "service=fictional",
+                    "postgresql://gizmo:@localhost/x"]
+        for dsn in accepted:
+            with self.subTest(dsn=dsn):
+                code, out = self.run_in_process(folder, dsn)
+                self.assertEqual(code, 0, out)
+                report = json.loads(out)
+                self.assertEqual(report["mcp_servers"]["mcpServers"]["gizmo"]["env"], {"QS_FICTIONAL_DSN": dsn})
+        # A password in PGPASSWORD is never printed; the output says the app won't get it.
+        code, out = self.run_in_process(folder, "service=fictional", {"PGPASSWORD": secret})
+        self.assertEqual(code, 0, out)
+        self.assertNotIn(secret, out)
+        self.assertIn("PGPASSWORD is set", " ".join(json.loads(out)["notes"]))
+        self.assertEqual(stat.S_IMODE(folder.stat().st_mode), 0o755)  # reused without a chmod
 
     def test_messages_fit_the_situation(self):
         subprocess.run(["git", "init", "-q", str(self.home)], check=True, env=self.env)

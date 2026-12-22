@@ -32,23 +32,28 @@ gizmo-core quickstart [--workspace PATH] [--json]
 
 1. Picks the workspace folder: `--workspace`, or `$XDG_DATA_HOME/gizmo/workspace` (by default
    `~/.local/share/gizmo/workspace`).
-2. If that folder is already a Gizmo workspace, it reuses it unchanged. For a PostgreSQL workspace
-   (`postgres.json`), the variable its `dsn_env` names (by default `GIZMO_POSTGRES_DSN`) must be set in the
-   shell, and the printed configuration passes it to the app as `env`. A connection string that holds a
-   password is refused: keep the password in a libpq password or service file instead. Otherwise it
+2. If that folder is already a Gizmo workspace, it reuses it without changing its files or permissions
+   (if the folder is readable by others, the output says so and how to make it private). For a PostgreSQL
+   workspace (`postgres.json`), the variable its `dsn_env` names (by default `GIZMO_POSTGRES_DSN`) must be
+   set in the shell, and the printed configuration passes it to the app as `env`. Quickstart reads the
+   connection string the way libpq does, in keyword or `postgresql://` form, and refuses one that holds a
+   `password`, an `sslpassword` or a password in the URI, or that it can't read: keep the password in a
+   libpq password or service file instead. Only that one variable reaches the app, so a password in
+   `PGPASSWORD` doesn't; the output notes this when `PGPASSWORD` is set. Otherwise it
    refuses a folder that isn't empty, a path that isn't a folder, and any path inside a Git repository (a
    work tree, a `.git` folder or a bare repository), so workspace records can't end up committed or pushed
    with other code.
-3. Creates the workspace: a dedicated Git repository holding only a `.gizmo-workspace` marker, built in a
-   hidden sibling folder and moved into place, so an interrupted run leaves either nothing or a complete
-   workspace. It uses its own Git identity and no commit signing, copies no Git template, and sets the
-   workspace's `core.hooksPath` to `/dev/null`, so hooks from the person's Git settings never run, then or
-   on later saves.
+3. Creates the workspace: an owner-only (0700) dedicated Git repository holding only a `.gizmo-workspace`
+   marker, built in a hidden sibling folder and moved into place, so the workspace folder appears only once
+   it is complete; a failed run removes the staging folder. Every Git command in setup reads no global or
+   system Git config and copies no template, so the person's hooks, identity, signing, fsmonitor and
+   filters play no part. The workspace's own config sets `core.hooksPath` to `/dev/null` and
+   `core.fsmonitor` to `false`, so the person's hooks and fsmonitor don't run on later saves either.
 4. Opens the workspace the way the server will and runs `discover`, so problems show up now rather than
-   in the app. Only then does it make the folder owner-only (0700).
+   in the app.
 5. Prints the client configuration (below). With `--json` it prints one object instead: `ok`, `workspace`,
    `status` (`created` or `existing`), `store`, `revision`, `version`, `command`, `args`, `env`,
-   `mcp_servers` and `claude_code`. On failure it exits 1 with `{"ok": false, "error": ...}`, and the error
+   `mcp_servers`, `claude_code` and `notes` (a list, usually empty). On failure it exits 1 with `{"ok": false, "error": ...}`, and the error
    says what to do. A refused folder is left as it was.
 
 It never prompts and is safe to run again; run it any time to print the configuration again.

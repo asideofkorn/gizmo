@@ -5,18 +5,21 @@ install or run. It is a private folder (0700) that opens no port and listens on 
 starts Gizmo over stdio. PostgreSQL stays the recommended store for everyday use (see POSTGRES.md and
 docs/QUICKSTART.md for how to move).
 
-No prompts, and safe to run again: an existing Gizmo workspace at the path is reused unchanged, and any
-other non-empty folder is refused with what to do instead.
+No prompts, and safe to run again: an existing Gizmo workspace at the path is reused without changing its
+files or permissions, and any other non-empty folder is refused with what to do instead.
 """
 import argparse
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
+from urllib.parse import unquote
 
 from core_version import DESCRIPTION
 
@@ -38,8 +41,15 @@ def _git_env():
     return git_env()
 
 
-def _git(*args, cwd=None, check=True):
-    return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, env=_git_env(),
+def _git(*args, cwd=None, check=True, isolated=False):
+    """Run git. isolated: read no global or system Git config, so nothing from the person's Git setup
+    (hooks, a template, identity, signing, filters) takes part; used for every command that builds the
+    workspace."""
+    env = _git_env()
+    if isolated:
+        env = {**env, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+        env.pop("GIT_CONFIG_SYSTEM", None)
+    return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, env=env,
                           stdin=subprocess.DEVNULL, check=check)
 
 
@@ -78,6 +88,52 @@ POSTGRES_HELP = ("See https://github.com/asideofkorn/gizmo/blob/main/POSTGRES.md
                  "folder for a first-try workspace that needs no database.")
 
 
+# Connection parameters that carry a secret. libpq reads both from a keyword string or a URI query.
+SECRET_PARAMETERS = {"password", "sslpassword"}
+
+
+def _keyword_parameters(dsn):
+    """The parameter names in a libpq keyword/value connection string, or None if it doesn't parse."""
+    names, i, size = [], 0, len(dsn)
+    while True:
+        while i < size and dsn[i].isspace():
+            i += 1
+        if i == size:
+            return names
+        match = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)\s*=\s*").match(dsn, i)
+        if not match:
+            return None
+        names.append(match.group(1).lower())
+        i = match.end()
+        if i < size and dsn[i] == "'":
+            i += 1
+            while i < size and dsn[i] != "'":
+                i += 2 if dsn[i] == "\\" else 1
+            if i >= size:
+                return None
+            i += 1
+        else:
+            while i < size and not dsn[i].isspace():
+                i += 2 if dsn[i] == "\\" else 1
+
+
+def _secrets_in(dsn):
+    """Which secrets a connection string holds, as libpq would read it; None if it isn't one libpq reads."""
+    scheme, sep, rest = dsn.partition("://")
+    if sep and scheme.lower() in {"postgresql", "postgres"}:
+        authority = re.split(r"[/?]", rest, maxsplit=1)[0]
+        found = []
+        if "@" in authority and authority.rsplit("@", 1)[0].partition(":")[2]:
+            found.append("a password before the @")
+        query = rest.partition("?")[2]
+        for pair in filter(None, query.split("&")):
+            if unquote(pair.partition("=")[0]).lower() in SECRET_PARAMETERS:
+                found.append(unquote(pair.partition("=")[0]).lower())
+        return found
+    names = _keyword_parameters(dsn)
+    return None if not names else [name for name in names if name in SECRET_PARAMETERS]
+
+
 def _postgres_environment(path):
     """The environment an app needs to start the server on this PostgreSQL workspace: its DSN variable."""
     try:
@@ -94,10 +150,15 @@ def _postgres_environment(path):
         raise SetupError(f"{path} is a PostgreSQL workspace, and the app will need its connection string. Set "
                          f"{variable} in this shell, as POSTGRES.md shows, and run quickstart again so it can "
                          "check the workspace and print a configuration that passes it on.")
-    if "password" in dsn.lower():
-        raise SetupError(f"{variable} holds a password, and quickstart won't print it into an app's "
-                         "configuration. Keep the password in a libpq password file or service file and leave it "
-                         "out of the connection string, then run quickstart again.")
+    secrets = _secrets_in(dsn)
+    if secrets is None:
+        raise SetupError(f"{variable} doesn't hold a connection string quickstart can read (keyword=value pairs "
+                         "or a postgresql:// URI), so it won't print it into an app's configuration. Fix "
+                         f"{variable} and run quickstart again.")
+    if secrets:
+        raise SetupError(f"{variable} holds a secret ({', '.join(secrets)}), and quickstart won't print it into "
+                         "an app's configuration. Keep the password in a libpq password file or service file and "
+                         "leave it out of the connection string, then run quickstart again.")
     return {variable: dsn}
 
 
@@ -117,8 +178,8 @@ def _is_workspace(path):
 
 
 def _create(path):
-    """Build the workspace in a private sibling folder and move it into place, so an interrupted run
-    leaves either nothing or a complete workspace."""
+    """Build the workspace in a private sibling folder and move it into place, so the workspace folder
+    appears only once it is complete. A failed run removes the staging folder."""
     parent = path.parent
     try:
         parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -128,17 +189,17 @@ def _create(path):
                          "a folder you can write to.") from exc
     try:
         os.chmod(staging, 0o700)
-        # No template: hooks or settings from the person's init.templateDir never reach the workspace.
-        _git("init", "-q", "--template=", str(staging))
-        _git("symbolic-ref", "HEAD", "refs/heads/main", cwd=staging)
-        # Ignore hooks for every later write too, including a core.hooksPath in the person's Git config.
-        _git("config", "core.hooksPath", "/dev/null", cwd=staging)
+        # Every command here reads no global or system Git config, and no template is copied.
+        _git("init", "-q", "--template=", str(staging), isolated=True)
+        _git("symbolic-ref", "HEAD", "refs/heads/main", cwd=staging, isolated=True)
+        # Later writes go through the store with the person's Git config; these settings in the workspace's
+        # own config take precedence over their core.hooksPath or core.fsmonitor.
+        for name, value in (("core.hooksPath", "/dev/null"), ("core.fsmonitor", "false")):
+            _git("config", name, value, cwd=staging, isolated=True)
         (staging / MARKER).write_text("Gizmo workspace created by gizmo-core quickstart\n")
-        _git("add", MARKER, cwd=staging)
-        # Fixed identity, no signing and no hooks: nothing from the person's Git setup can prompt or fail.
-        _git("-c", "user.name=Gizmo Core", "-c", "user.email=gizmo@localhost", "-c", "commit.gpgsign=false",
-             "-c", "core.hooksPath=/dev/null", "commit", "-q", "--no-verify", "-m", "Create Gizmo workspace",
-             cwd=staging)
+        _git("add", MARKER, cwd=staging, isolated=True)
+        _git("-c", "user.name=Gizmo Core", "-c", "user.email=gizmo@localhost", "commit", "-q", "--no-verify",
+             "-m", "Create Gizmo workspace", cwd=staging, isolated=True)
         if path.exists():
             path.rmdir()  # only reached for an empty folder
         os.rename(staging, path)
@@ -232,7 +293,6 @@ def main(argv=None):
         status = prepare(workspace)
         environment = _postgres_environment(workspace) if (workspace / "postgres.json").is_file() else {}
         revision = _check(workspace)
-        os.chmod(workspace, 0o700)  # only once it is known to be a workspace that opens
     except (SetupError, OSError) as exc:
         message = str(exc) if isinstance(exc, SetupError) else (
             f"{exc}. Nothing was changed; pass --workspace with a new folder you can write to.")
@@ -242,12 +302,23 @@ def main(argv=None):
         parser.exit(1, f"gizmo-core quickstart: {message}\n")
     store = "postgresql" if environment else "git"
     config = client_config(workspace, environment)
+    mode = stat.S_IMODE(workspace.stat().st_mode)
+    notes = []
+    if mode & 0o077:
+        notes.append(f"The workspace folder is readable by others (mode {mode:o}); quickstart leaves an existing "
+                     f"workspace as it is. To make it private: chmod 700 {shlex.quote(str(workspace))}")
+    if environment and os.environ.get("PGPASSWORD"):
+        notes.append(f"PGPASSWORD is set in this shell, and the configuration passes only {next(iter(environment))} "
+                     "to the app. If the database needs that password, put it in a libpq password file.")
     if args.json:
         print(json.dumps({"ok": True, "workspace": str(workspace), "status": status, "store": store,
-                          "revision": revision, "version": DESCRIPTION, **config}, indent=2))
+                          "revision": revision, "version": DESCRIPTION, **config, "notes": notes}, indent=2))
         return
     verb = "Created" if status == "created" else "Using existing"
-    print(f"{verb} Gizmo workspace: {workspace} ({store} store, private to you, no network port)\n")
+    private = "" if mode & 0o077 else "private to you, "
+    print(f"{verb} Gizmo workspace: {workspace} ({store} store, {private}Gizmo opens no network port)\n")
+    for note in notes:
+        print(f"Note: {note}\n")
     print("Add Gizmo to your MCP client. For apps that read an mcpServers JSON file (Claude Desktop, Cursor "
           "and others), paste:\n")
     print(json.dumps(config["mcp_servers"], indent=2))
