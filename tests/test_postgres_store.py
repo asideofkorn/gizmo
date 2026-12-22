@@ -744,6 +744,13 @@ class TransactRuleTests(unittest.TestCase):
             with self.subTest(scope=scope, operation=name), self.assertRaises(Applied):
                 self.write(scope, name, 'pg:stale')
 
+    def test_a_per_record_operation_carrying_an_approval_is_strict(self):
+        for field, value in (('approval', 'explicit'), ('approval', 'proposed'), ('approved_by', 'ent-fixture'),
+                             ('approval_sources', []), ('standing_rule', {})):
+            with self.subTest(field=field), self.assertRaisesRegex(Conflict, r'^Workspace revision changed\.$'):
+                bare_store('evolution').transact('op-fixture', {'method': 'capture', field: value}, 'pg:stale',
+                                                 lambda state, rev: {})
+
     def test_a_payload_without_an_operation_name_is_strict(self):
         with self.assertRaisesRegex(Conflict, 'Workspace revision changed'):
             bare_store().transact('op-fixture', ['not', 'a', 'dict'], 'pg:stale', lambda state, rev: {})

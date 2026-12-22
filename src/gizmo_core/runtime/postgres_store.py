@@ -39,6 +39,9 @@ PER_RECORD_OPERATIONS = {
                               'evidence; the records it supersedes or closes (an earlier draft, a dated claim) '
                               'are changed and so in the check.',
 }
+# Whatever its operation, a write whose payload carries an approval (a claim capture saved
+# with approval='explicit', 'standing' or 'proposed') keeps the whole-scope check.
+APPROVAL_FIELDS = ('approval', 'approved_by', 'approval_sources', 'standing_rule')
 
 
 def _raced(message):
@@ -847,6 +850,8 @@ class PostgresStore:
         """Whether this write's stale expected_revision is checked per record (PER_RECORD_OPERATIONS)."""
         if not isinstance(payload, dict):
             return False
+        if any(key in payload for key in APPROVAL_FIELDS):
+            return False  # A write carrying the user's approval keeps the whole-scope check.
         name = payload.get('tool' if self.scope == 'core' else 'method')
         return isinstance(name, str) and (self.scope, name) in PER_RECORD_OPERATIONS
 

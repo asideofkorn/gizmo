@@ -80,7 +80,8 @@ the event sequence see one gapless history. A stale revision is handled like thi
   current one. A few operations are checked per record instead, each listed with
   its reason in `PER_RECORD_OPERATIONS` (`postgres_store.py`): task edits and
   status changes (`update_task`, `set_task_status`) and claim captures
-  (`capture_claim`). Their outcome depends only on the records they change and on
+  (`capture_claim`) saved without an approval; a write carrying an approval is
+  always checked against the whole scope. Their outcome depends only on the records they change and on
   checks their apply runs against current state. Every other write, such as an
   identity merge, a correction, a withdrawal, an approval, a rule, a contract
   review or `execute_operation`, keeps the whole-scope check, because it can rest
