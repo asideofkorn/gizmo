@@ -128,10 +128,10 @@ class EvolutionGatewayTests(unittest.TestCase):
                        sources=[moved], approval='standing', standing_rule={'rule_id': made, 'evidence': {'notice': moved}})
         self.assertEqual(changed['approval'], 'standing')
 
-    def test_contract_fields_are_added_on_write_and_unattended_and_reviewed_only_attended(self):
+    def test_contract_additions_are_added_on_write_and_unattended_and_reviewed_only_attended(self):
         from core import Core
         from test_evolution import owner_word
-        tools = {'add_contract_fields', 'review_contract_fields'}
+        tools = {'add_to_contract', 'review_contract_additions'}
         self.assertLessEqual(tools, self.names(writable=True))
         self.assertLessEqual(tools, self.names(writable=True, unattended=True))
         self.assertFalse(tools & self.names())
@@ -155,20 +155,21 @@ class EvolutionGatewayTests(unittest.TestCase):
                                                'fields': {'stage': 'string'}, 'required': ['stage']}}})
         claim = call(agent, 'capture_claim', operation_id='fixture-claim', domain='library', subject='Tidal Atlas',
                      predicate='loan', value={'stage': 'requested'}, sources=[source])['claim_id']
-        with self.assertRaisesRegex(Exception, 'add_contract_fields'):
+        with self.assertRaisesRegex(Exception, 'add_to_contract'):
             call(agent, 'update_claim', operation_id='fixture-early', claim_id=claim, sources=[source],
                  reason='Fictional', changes={'shelf': 'B2'})
-        added = call(unattended, 'add_contract_fields', operation_id='fixture-add', domain='library', predicate='loan',
-                     fields={'shelf': 'string'}, reason='Loans keep a shelf mark', existing_fields=['stage'])
+        added = call(unattended, 'add_to_contract', operation_id='fixture-add', domain='library', predicate='loan',
+                     fields={'shelf': 'string'}, reason='Loans keep a shelf mark', sources=[source],
+                     existing=['stage'])
         self.assertEqual(added['status'], 'provisional')
         updated = call(unattended, 'update_claim', operation_id='fixture-shelf', claim_id=claim, sources=[source],
                        reason='Fictional', changes={'shelf': 'B2'})
         self.assertEqual(updated['changed_fields'], ['shelf'])
         review = {'operation_id': 'fixture-review', 'reason': 'Fictional owner said yes', **approval,
-                  'decisions': [{'field_id': added['added'][0]['field_id'], 'decision': 'accept'}]}
+                  'decisions': [{'addition_id': added['added'][0]['addition_id'], 'decision': 'confirm'}]}
         with self.assertRaisesRegex(Exception, 'user present'):
-            call(unattended, 'review_contract_fields', **review)
-        self.assertEqual(call(agent, 'review_contract_fields', **review)['versions'], {'library': 2})
+            call(unattended, 'review_contract_additions', **review)
+        self.assertEqual(call(agent, 'review_contract_additions', **review)['versions'], {'library': 2})
 
     def test_stdio_discovery_and_cli_share_separate_revision(self):
         async def check():

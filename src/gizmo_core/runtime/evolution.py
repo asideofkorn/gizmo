@@ -31,7 +31,8 @@ READ_TOOLS = ('discover_evolution', 'query_domain', 'get_evolution_worker_skill'
               'get_extraction_coverage', 'get_claim_history')
 WRITE_TOOLS = ('capture_claim', 'update_claim', 'correct_claim', 'create_standing_rule',
                'remove_standing_rule', 'answer_claim_proposal', 'relabel_claims', 'retire_claims',
-               'undo_claim_change', 'add_contract_fields', 'review_contract_fields', 'nominate_domain', 'enqueue_evolution_work', 'enqueue_identity_reconciliation',
+               'undo_claim_change', 'add_to_contract', 'review_contract_additions', 'nominate_domain',
+               'enqueue_evolution_work', 'enqueue_identity_reconciliation',
                'enqueue_evolution_batch')
 REVIEW_TOOLS = ('bootstrap_domain', 'review_domain_change', 'rollback_domain', 'requeue_evolution_work', 'request_claim_repair', 'rollback_claim_repair', 'close_evolution_batch')
 WORKER_TOOLS = ('list_evolution_work', 'claim_evolution_work', 'get_evolution_work',
@@ -492,16 +493,17 @@ class Evolution:
                 pin["history"][revision] = load()
         return pin["history"][revision]
 
-    @staticmethod
-    def _active(state, domain):
-        """The contract version in force, with any provisional fields added (see evolution_fields)."""
+    def _active(self, state, domain):
+        """The contract version in force, with any provisional additions in force (see evolution_additions)."""
         row = state.get('domains', {}).get(domain, {})
         version = row.get('active_version')
         found = row.get('versions', {}).get(str(version)) if version is not None else None
-        if found is None or not state.get('contract_fields'):
+        if found is None or not state.get('contract_additions'):
             return found
-        import evolution_fields
-        return evolution_fields.overlaid(state, domain, found)
+        import evolution_additions
+        _, core = self._core_read()
+        withdrawn = set(core.get('withdrawn_inputs', {})) | set(core.get('withdrawn_records', {}))
+        return evolution_additions.overlaid(state, domain, found, withdrawn)
 
     @staticmethod
     def _latest(row):
@@ -604,13 +606,10 @@ class Evolution:
                              'sources': [{k: v for k, v in x.items() if k != 'author'} for x in evidence]})
                 continue
             item, issue = self._read_claim(state, claim, contract, evidence, rule_status)
-            if active is not None and contract is active['contract'] and state.get('contract_fields'):
-                import evolution_fields
-                marked = evolution_fields.provisional_in(active, item)
-                if marked:
-                    item['provisional_fields'] = marked  # in force, awaiting the owner's review
-                if issue == 'object_fields' and evolution_fields.rejected_in(active, item):
-                    issue = 'rejected_field'
+            if active is not None and contract is active['contract'] and state.get('contract_additions'):
+                import evolution_additions
+                item.update(evolution_additions.marked(active, item))  # in force, awaiting the owner's review
+                issue = evolution_additions.rolled_back(active, item, issue) or issue
             if any(row['canonical'] is None for row in self._entity_status(claim).values()):
                 issue = 'unknown_entity'
             if issue:
@@ -880,8 +879,8 @@ class Evolution:
                 evolution_batch.close(state, batch, 'no_model_gap', reason, now())
             return {'status': 'no_model_gap', 'domain': domain, 'source_gaps': len(gaps),
                     'next_step': ('Every saved claim fits the contract in force, so there is nothing to draft. To add '
-                                  'an optional field to an existing predicate, use add_contract_fields: it is usable '
-                                  'at once as provisional, and the owner reviews it later.')}
+                                  'an optional field to an existing predicate, or a new predicate, use add_to_contract: '
+                                  'it is usable at once as provisional, and the owner reviews it later.')}
         identity = [domain, fingerprint]
         if batch:
             identity.append(batch['batch_id'])
@@ -916,10 +915,10 @@ class Evolution:
         if candidate and not self._candidate_available(candidate):
             return {'version':contract['version'],'candidate_id':candidate['candidate_id'],'source_status':'unavailable','details_withheld':True}
         shown=copy.deepcopy(contract)
-        if contract.get('authority')=='owner_field_review':
+        if contract.get('authority')=='owner_addition_review':
             # Who said yes is kept apart (contract_approvals), so withdrawn words never hide or end a version.
             record=next((r for r in state.get('contract_approvals',{}).values() if r['version']==contract['version']
-                         and r['field_ids']==contract.get('accepted_fields')),None)
+                         and r.get('addition_ids')==contract.get('confirmed_additions')),None)
             if record and all(s['availability']=='available' for s in self._sources(record['approval_sources'])):
                 shown.update(approved_by=record['approved_by'],approval_sources=copy.deepcopy(record['approval_sources']))
             else:
@@ -954,56 +953,61 @@ class Evolution:
         return self._discovered(revision, state, domain, False), self._approvals(state)
 
     def _approvals(self, state):
-        waiting, fields = {}, {}
+        waiting = {}
         for row in claim_proposals.waiting(self, state):
             waiting[row['domain']] = waiting.get(row['domain'], 0) + 1
-        for row in state.get('contract_fields', {}).values():
-            if row['status'] == 'provisional':
-                fields[row['domain']] = fields.get(row['domain'], 0) + 1
-        return {'rules': standing_rules.listed(self, state), 'waiting': waiting, 'fields': fields}
+        return {'rules': standing_rules.listed(self, state), 'waiting': waiting}
 
-    def add_contract_fields(self, operation_id: str, domain: str, predicate: str, fields: dict[str, Any], reason: str,
-                            existing_fields: list[str], expected_revision: str,
-                            not_same_as: list[str] | None = None) -> dict[str, Any]:
-        """Add optional fields to an existing object predicate of a domain contract, when a claim needs a field the
-        contract doesn't declare (update_claim refuses it). They are in force at once and provisional: update_claim
-        and capture_claim accept them, query_domain marks claims that use them, and the owner reviews them later.
-        First read the predicate's fields with query_domain(domain, include_contract=True) (provisional ones are
-        listed under provisional_fields) and use one that already fits. Pass every current field name in
-        existing_fields; an exact duplicate is refused, and a name close to an existing one needs it in not_same_as.
-        fields={name: type}, at most 8, never required. reason says why the claims need it. Only additions: a new
-        predicate comes from capturing claims, and removing, renaming, retyping or requiring a field goes through
-        nominate_domain and operator review. Uses the evolution revision."""
-        import evolution_fields
+    def add_to_contract(self, operation_id: str, domain: str, predicate: str, reason: str,
+                        sources: list[dict[str, str]], existing: list[str], expected_revision: str,
+                        fields: dict[str, Any] | None = None, new_predicate: dict[str, Any] | None = None,
+                        not_same_as: list[str] | None = None) -> dict[str, Any]:
+        """Add to a domain's contract when claims need what it doesn't declare (update_claim refuses an undeclared
+        field): optional fields on an existing object predicate (fields={name: type}, at most 8, never required),
+        or a new predicate (new_predicate={value_type, cardinality, temporal, fields?, required?}). It is in force
+        at once and provisional: capture_claim, update_claim and query_domain use it in the next call, readers see
+        it under the contract's provisional_fields or provisional_predicates and on the claims that use it, and the
+        owner reviews it later. First read the contract with query_domain(domain, include_contract=True) and use
+        what already fits. Pass in existing every field name the predicate has now, or for a new predicate every
+        predicate name the contract has now (provisional ones included); an exact duplicate is refused, and a name
+        close to an existing one needs it in not_same_as. reason says why the claims need it; sources cites an
+        available source showing that, [{source_id, revision, locator}]. Only additions: removing, renaming,
+        retyping or requiring a field goes through nominate_domain and operator review. Uses the evolution
+        revision."""
+        import evolution_additions
         if self.worker_id: raise PermissionError('Workers contribute through their fenced assignments.')
         if not self.writable: raise PermissionError('Read-only evolution connection.')
         domain_name(domain)
-        evolution_fields.checked(predicate, fields, reason, existing_fields, not_same_as)
-        return self._write(operation_id, {'method': 'add_contract_fields', 'domain': domain, 'predicate': predicate,
-                                          'fields': fields, 'reason': reason, 'existing_fields': existing_fields,
-                                          'not_same_as': not_same_as}, expected_revision,
-                           lambda state, _: evolution_fields.add(self, state, domain, predicate, fields, reason,
-                                                                 existing_fields, not_same_as))
+        evolution_additions.checked(predicate, fields, new_predicate, reason, existing, not_same_as)
+        return self._write(operation_id, {'method': 'add_to_contract', 'domain': domain, 'predicate': predicate,
+                                          'fields': fields, 'new_predicate': new_predicate, 'reason': reason,
+                                          'sources': sources, 'existing': existing, 'not_same_as': not_same_as},
+                           expected_revision,
+                           lambda state, _: evolution_additions.add(self, state, domain, predicate, fields,
+                                                                    new_predicate, reason, sources, existing,
+                                                                    not_same_as))
 
-    def review_contract_fields(self, operation_id: str, decisions: list[dict[str, str]], reason: str,
-                               approved_by: str, approval_sources: list[dict[str, str]],
-                               expected_revision: str) -> dict[str, Any]:
-        """Record the owner's review of provisional contract fields, up to 16 at once: decisions=[{field_id,
-        decision: 'accept' or 'reject'}]. discover lists how many wait per domain under fields_to_review, and
-        discover_evolution(domain) lists them, with their field_id, under each contract's provisional_fields. Save
-        your question and the owner's answer with capture_input first, then pass approved_by (their entity handle)
-        and approval_sources=[{source_id, revision, locator}]. Accepting writes a new contract version declaring the
-        fields. Rejecting takes a field out: claims holding a value in it keep it and stay readable, listed under
-        provisional with reason rejected_field. All decisions apply or none. Needs an attended local connection."""
-        import evolution_fields
+    def review_contract_additions(self, operation_id: str, decisions: list[dict[str, str]], reason: str,
+                                  approved_by: str, approval_sources: list[dict[str, str]],
+                                  expected_revision: str) -> dict[str, Any]:
+        """Record the owner's review of provisional contract additions, up to 16 at once: decisions=[{addition_id,
+        decision: 'confirm' or 'roll_back'}]. discover_evolution(domain) lists them, with their addition_id, under
+        each contract's provisional_fields and provisional_predicates. Save your question and the owner's answer
+        with capture_input first, then pass approved_by (their entity handle) and approval_sources=[{source_id,
+        revision, locator}]. Confirming writes a new contract version declaring the additions. Rolling back takes
+        one out of the contract and changes no claim: claims holding a value in it keep it and stay readable,
+        listed under provisional with reason rolled_back_field or rolled_back_predicate. All decisions apply or
+        none. Needs an attended local connection."""
+        import evolution_additions
         if self.worker_id: raise PermissionError('Workers contribute through their fenced assignments.')
         if not self.writable: raise PermissionError('Read-only evolution connection.')
-        evolution_fields.decisions_checked(decisions, reason, approved_by, approval_sources)
-        return self._write(operation_id, {'method': 'review_contract_fields', 'decisions': decisions, 'reason': reason,
-                                          'approved_by': approved_by, 'approval_sources': approval_sources},
+        evolution_additions.decisions_checked(decisions, reason, approved_by, approval_sources)
+        return self._write(operation_id, {'method': 'review_contract_additions', 'decisions': decisions,
+                                          'reason': reason, 'approved_by': approved_by,
+                                          'approval_sources': approval_sources},
                            expected_revision,
-                           lambda state, _: evolution_fields.review(self, state, decisions, reason, approved_by,
-                                                                    approval_sources))
+                           lambda state, _: evolution_additions.review(self, state, decisions, reason, approved_by,
+                                                                       approval_sources))
 
     def bootstrap_domain(self, operation_id: str, domain: str, contract: dict[str, Any], reason: str,
                          expected_revision: str) -> dict[str, Any]:
@@ -1116,7 +1120,7 @@ class Evolution:
         query_domain under proposed. An explicit update to the same values settles it as accepted.
         When they answer, record it with answer_claim_proposal.
         A field the contract does not declare is refused: add it as an optional field first with
-        add_contract_fields on a local Gizmo connection; it is usable at once.
+        add_to_contract on a local Gizmo connection; it is usable at once.
         """
         import evolution_updates
         if self.worker_id: raise PermissionError('Workers contribute through their fenced assignments.')

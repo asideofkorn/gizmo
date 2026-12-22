@@ -336,13 +336,6 @@ class Core:
                 "in_force": [rule for rule in found["rules"] if rule["domain"] in wanted],
                 **({"other_domains": others, "detail": 'discover(domain="<domain>")'} if others and everything else {}),
                 "use": standing_rules.USE}
-        if found.get("fields"):
-            result["fields_to_review"] = {
-                "provisional_fields": found["fields"],
-                "note": "Contract fields an agent added are in force and provisional until the owner reviews them. "
-                        "discover_evolution(domain) lists them under each contract's provisional_fields; when the "
-                        "owner is here and it fits the conversation, ask, then record the answer with "
-                        "review_contract_fields."}
         if found["waiting"]:
             result["waiting_for_user"] = {
                 "claim_changes": found["waiting"],

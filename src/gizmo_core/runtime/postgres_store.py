@@ -28,7 +28,7 @@ COLLECTIONS = {
     'identity_judgements':'identity', 'identity_decisions':'identity', 'proposals':'proposal',
     # Added without a schema change: a record each, so withdrawal and purging act on one rule or proposal.
     'standing_rules':'extension', 'claim_proposals':'extension', 'claim_changes':'extension',
-    'retired_claims':'extension', 'contract_approvals':'extension', 'contract_fields':'extension',
+    'retired_claims':'extension', 'contract_approvals':'extension', 'contract_additions':'extension',
 }
 
 

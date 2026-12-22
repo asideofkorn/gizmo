@@ -94,8 +94,8 @@ def prepared(engine, state, claim, sources, changes, value, as_of, correction=Fa
     if contract and not correction and projected(claim, contract)[1] is None:
         shown, issue = projected(claim | {'value': after}, contract)
         if issue:
-            import evolution_fields
-            undeclared = evolution_fields.refusal(engine._active(state, claim['domain']), claim['domain'],
+            import evolution_additions
+            undeclared = evolution_additions.refusal(engine._active(state, claim['domain']), claim['domain'],
                                                   shown['predicate'], contract['predicates'].get(shown['predicate']),
                                                   shown['value'])
             if undeclared:

@@ -163,10 +163,10 @@ class RemoteGatewayTests(GatewayCase):
         self.assertEqual(write & set(evolution.WRITE_TOOLS), {"update_claim", "correct_claim"})
         self.assertFalse(write & {"capture_claim", "bootstrap_domain", "review_domain_change", "request_claim_repair"})
         # Adding a provisional contract field, and reviewing one, need a local connection; hosted assistants are told so.
-        self.assertFalse(write & {"add_contract_fields", "review_contract_fields", "nominate_domain"})
+        self.assertFalse(write & {"add_to_contract", "review_contract_additions", "nominate_domain"})
         listed = await self.rpc("tools/list", token="fixture-write-token")
         update = next(t for t in listed.json()["result"]["tools"] if t["name"] == "update_claim")["description"]
-        self.assertIn("add_contract_fields on a local Gizmo connection", update)
+        self.assertIn("add_to_contract on a local Gizmo connection", update)
         # Earlier versions are a read; relabelling, retiring and undoing need a local, attended connection.
         self.assertIn("get_claim_history", read)
         self.assertFalse(write & {"relabel_claims", "retire_claims", "undo_claim_change"})
