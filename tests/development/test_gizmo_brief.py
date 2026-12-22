@@ -17,7 +17,7 @@ SIG_A, SIG_B = "a" * 12, "b" * 12
 def pr(number, labels=(), title=None, at="2026-12-20T10:00:00Z"):
     return {"number": number, "title": title or f"Add fictional thing {number}", "body": SECRET,
             "author": {"login": gr.OWNER}, "isCrossRepository": False, "baseRefName": "main",
-            "labels": [{"name": n} for n in labels], "createdAt": at}
+            "labels": [{"name": n} for n in labels], "createdAt": at, "headRefOid": f"head-{number}"}
 
 
 class FakeBrief(gb.Brief):
@@ -27,6 +27,9 @@ class FakeBrief(gb.Brief):
 
     def pull_requests(self):
         return self.pulls
+
+    def pr_state(self, number):
+        return None
 
 
 def write(path, value):
@@ -51,6 +54,9 @@ class BriefTest(unittest.TestCase):
             {"event": "held_for_owner", "pr": 11, "paths": [], "label": True},
             {"event": "held_for_owner", "pr": 15, "paths": ["ops/install.sh"], "label": False},
             {"event": "merge_refused", "pr": 13, "detail": SECRET}])
+        write(self.root / "review" / "state.json", {"reviews": {
+            "k11": {"verdict": "pass", "head": "head-11", "at": "2026-12-19T11:00:00Z"},
+            "k15": {"verdict": "pass", "head": "head-15", "at": "2026-12-20T12:00:00Z"}}})
         write(self.root / "fix" / "state.json", {"attempts": {
             SIG_A: [{"at": "2026-12-17T10:00:00Z", "run": "fx-1", "outcome": "correct_refusal"}],
             SIG_B: [{"at": "2026-12-16T10:00:00Z", "run": "fx-2", "outcome": "not_fixed"}],
@@ -90,6 +96,23 @@ class BriefTest(unittest.TestCase):
                          ("phone", "computer", "phone"))
         self.assertEqual(items["pr-12"]["reason"], "no agent-ready label, so not reviewed")
         self.assertEqual(items["pr-11"]["title"], "Add fictional thing 11")
+
+    def test_a_held_pr_whose_later_review_failed_is_not_listed_as_passed(self):
+        # Held on its first head, then a new head failed review: the agents fix it; it isn't the owner's yet.
+        write(self.root / "review" / "state.json", {"reviews": {
+            "k11a": {"verdict": "pass", "head": "head-11-old", "at": "2026-12-19T11:00:00Z"},
+            "k11b": {"verdict": "fail", "head": "head-11", "at": "2026-12-20T11:00:00Z"},
+            "k15": {"verdict": "pass", "head": "head-15", "at": "2026-12-20T12:00:00Z"}}})
+        ids = [i["id"] for i in self.brief()["items"]]
+        self.assertNotIn("pr-11", ids)
+        self.assertIn("pr-15", ids)
+        # A new head the gate hasn't reviewed yet isn't "passed review" either.
+        pulls = [dict(p, headRefOid="head-15-new") if p["number"] == 15 else p for p in self.pulls]
+        self.assertNotIn("pr-15", [i["id"] for i in self.brief(pulls)["items"]])
+        rows = [{"event": "held_for_owner", "pr": 11, "paths": [], "label": True},
+                {"event": "reviewed", "pr": 11, "verdict": "fail"}]
+        items = gb.pr_items(self.pulls, rows, {"reviews": {"k": {"verdict": "fail", "head": "head-11", "at": "x"}}})
+        self.assertEqual([i for i in items if i["subject"] == 11], [])
 
     def test_problems_appear_once_room_allows(self):
         report = self.brief(pulls=[])

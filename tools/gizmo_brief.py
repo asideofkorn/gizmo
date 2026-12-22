@@ -4,9 +4,12 @@
   gizmo_brief.py brief [--json] [--no-github]   at most MAX_ITEMS decisions, most consequential first
 
 It reads what the other tools already record under the local root and takes no action:
-- bets the feature lane stopped or could not plan, and plans it cut short (feature/state.json)
+- bets the feature lane stopped or could not plan, and plans it cut short (feature/state.json), after the
+  feature lane's own `reconcile` and `advance_bets` on a copy, so a step's pull request is judged by what
+  GitHub and the review gate say now, not by the local record
 - pull requests from the owner's own branches that wait for the owner: held by the review gate
-  (`held_for_owner` in review/review-log.jsonl), or open without the agent-ready label (GitHub, read only)
+  (`held_for_owner` in review/review-log.jsonl) while the gate's latest verdict on the current head
+  (review/state.json) is a pass, or open without the agent-ready label (GitHub, read only)
 - problems the fixer handed back as a correct refusal or not fixable, still untriaged (fix/state.json,
   problems/state.json)
 Where the decision judge has a prediction for an item (judge/predictions.jsonl, see docs/JUDGE.md), the brief
@@ -22,12 +25,15 @@ docs/BRIEF.md describes the default-proceed setting that is designed but switche
 item that could ever qualify (ELIGIBLE_DEFAULT_KINDS).
 """
 import argparse
+import copy
 from datetime import datetime, timezone
+import subprocess
 import json
 from pathlib import Path
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # launchd runs this with -I; siblings are trusted
+import gizmo_feature  # noqa: E402
 import gizmo_fix  # noqa: E402
 import gizmo_judge  # noqa: E402
 import gizmo_review  # noqa: E402
@@ -102,11 +108,16 @@ def bet_items(feature_state):
     return items
 
 
-def pr_items(pulls, review_rows):
+def pr_items(pulls, review_rows, review_state):
+    """Held means held now: the gate held the pull request and its latest verdict on the current head is a pass.
+    One whose later review failed, or whose new head isn't reviewed yet, is the agents' to fix, not the owner's."""
+    heads = {p.get("number"): p.get("headRefOid") for p in pulls}
     held = {}
     for row in review_rows:
-        if row.get("event") == "held_for_owner":
-            held[row.get("pr")] = row
+        number = row.get("pr")
+        if row.get("event") == "held_for_owner" and \
+                gizmo_feature.review_of_head(review_state, heads.get(number)) == "pass":
+            held[number] = row
     items = []
     for question in gizmo_judge.pr_questions(pulls, set(held)):
         number = question["subject"]
@@ -188,12 +199,34 @@ class Brief:
             return []
         return json.loads(gizmo_judge.GitHub()("pr", "list", "--repo", REPOSITORY, "--state", "open", "--limit",
                                                "50", "--json", "number,title,author,isCrossRepository,baseRefName,"
-                                                               "labels,createdAt"))
+                                                               "labels,createdAt,headRefOid"))
+
+    def pr_state(self, number):
+        """MERGED, CLOSED or OPEN from GitHub, read only; None without GitHub or when it can't say."""
+        if not self.github:
+            return None
+        try:
+            return json.loads(gizmo_judge.GitHub()("pr", "view", str(number), "--repo", REPOSITORY, "--json",
+                                                   "state"))["state"]
+        except (subprocess.CalledProcessError, OSError, ValueError, KeyError, TypeError):
+            return None
+
+    def feature_state(self, pulls, review_state, review_rows):
+        """feature/state.json as the feature lane would see it now: reconciled and advanced on a copy, never saved."""
+        state = copy.deepcopy(_json(self.root / "feature" / "state.json", {}))
+        state["requests"] = state.get("requests") if isinstance(state.get("requests"), dict) else {}
+        state["bets"] = state.get("bets") if isinstance(state.get("bets"), dict) else {}
+        gizmo_feature.reconcile(state, pulls, self.pr_state, review_state, review_rows)
+        gizmo_feature.advance_bets(state, self.clock())
+        return state
 
     def gather(self):
         root = self.root
-        items = bet_items(_json(root / "feature" / "state.json", {}))
-        items += pr_items(self.pull_requests(), _lines(root / "review" / "review-log.jsonl"))
+        pulls = self.pull_requests()
+        review_state = _json(root / "review" / "state.json", {})
+        review_rows = _lines(root / "review" / "review-log.jsonl")
+        items = bet_items(self.feature_state(pulls, review_state, review_rows))
+        items += pr_items(pulls, review_rows, review_state)
         items += problem_items(_json(root / "fix" / "state.json", {}), _json(root / "problems" / "state.json", {}),
                                root / "fix" / "ledger")
         predictions = _lines(root / "judge" / "predictions.jsonl")

@@ -8,9 +8,9 @@ on nothing.
 
 | Kind | Source | Answer | Where |
 | --- | --- | --- | --- |
-| `bet_stopped` | a bet the feature lane stopped or could not plan (`feature/state.json`) | resume with `approve-plan`, plan again with `approve-bet`, or `withdraw` | computer |
+| `bet_stopped` | a bet the feature lane stopped or could not plan (`feature/state.json`, after the feature lane's own `reconcile` with GitHub and the review gate, on a copy) | resume with `approve-plan`, plan again with `approve-bet`, or `withdraw` | computer |
 | `plan_waiting` | a plan with specifications the privacy check dropped | `approve-plan` the rest, or `withdraw` | computer |
-| `pr_held` | a PR the review gate passed and held for the owner (`held_for_owner` in `review/review-log.jsonl`) | merge or close | phone, or computer when it touches the schema or `ops/`, since the deploy then waits for the owner |
+| `pr_held` | a PR the review gate held for the owner (`held_for_owner` in `review/review-log.jsonl`) whose current head passed review (`review/state.json`); one whose later review failed, or whose new head isn't reviewed yet, is left out | merge or close | phone, or computer when it touches the schema or `ops/`, since the deploy then waits for the owner |
 | `pr_unlabelled` | an open PR from the owner's own branch without `agent-ready` | merge or close | phone |
 | `problem_handed_back` | a problem the fixer reported as a correct refusal or not fixable, still untriaged | `gizmo_problems.py mark` | computer |
 

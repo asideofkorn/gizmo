@@ -35,11 +35,22 @@ checks and pins it as `approve` does a request; its text stays in feature/bets/ 
 planner, a pinned read-only session (PLANNER) in the builder's sandbox with Read, Grep and Glob over a clone of
 main and no shell or write tools, turns it into at most MAX_STEPS ordered feature specifications as structured
 output. Each specification holds only product specification, is privacy-checked, and is kept in
-feature/requests/ as a request of its own, marked with its bet and step. A specification that fails the check
-is dropped and reported, and the bet waits for `approve-plan` (or a new `approve-bet`, which plans it again).
-Steps are built in order through the same builder, checks, labels and review as any request: a step is queued
-only after the step before it merged. A step that is not built or not published, whose pull request is closed
-unmerged, or whose review failed MAX_REVIEW_FAILS times stops the bet. At most PLANNER_DAILY_CAP planner
+feature/requests/ as a request of its own, marked with its bet and step; a step's ID is drawn from the bet, its
+position and its text (step_id), so it never collides with a single request or another step. A specification
+that fails the check, or repeats an earlier one, is dropped and reported, and the bet waits for
+`approve-plan` (or a new `approve-bet`, which plans it again). Steps are built in order through the same
+builder, checks, labels and review as any request: a step is queued only after the step before it merged. A
+step that is not built or not published, whose pull request is closed unmerged, or whose review failed
+MAX_REVIEW_FAILS times stops the bet.
+
+The local record is not the truth about a pull request: GitHub is, and the review gate's records on this
+machine are the truth about its reviews. `reconcile` brings every step's stored status in line with them
+(merged, closed or open, and the gate's latest verdict on the pull request's current head) and is the one
+function that `run`, `approve-plan`, `approve-bet` and the brief (gizmo_brief.py) go through before anything
+can start a session or tell the owner what to do. A stored status is never overwritten by a weaker one
+(STRENGTH: merged, then an open pull request, then the rest), and a step whose text is already merged, or
+already has an open pull request, in any bet is that work and is never built again, whatever a replan
+returns. `run --no-publish` runs no planner session. At most PLANNER_DAILY_CAP planner
 sessions per local day, counted from feature/plan-ledger/. The owner may change either daily cap in
 feature/settings.json (`builder_daily_cap`, `planner_daily_cap`), never above MAX_CAPS.
 """
@@ -192,6 +203,135 @@ def spec_text(spec):
     return f"# {spec['title'].strip()}\n\n{spec['specification'].strip()}\n"
 
 
+def step_id(bet, step, digest):
+    """A step's feature ID: its bet, its position and the SHA-256 of its text, so that neither a single request
+    with the same text nor the same text at another position or in another bet shares it."""
+    return hashlib.sha256(f"bet {bet}\nstep {step}\n{digest}".encode()).hexdigest()[:10]
+
+
+# ---- what GitHub and the review gate say about a step, and the one place a step's status meets them ----------
+STRENGTH = {"merged": 2, "pr": 1}  # every other status is 0; a status is never overwritten by a weaker one
+GITHUB_STATUS = {"MERGED": "merged", "CLOSED": "closed", "OPEN": "pr"}
+
+
+def strength(status):
+    return STRENGTH.get(status, 0)
+
+
+def pr_number(request):
+    return (request.get("attempts") or [{}])[-1].get("pr")
+
+
+def review_of_head(review_state, head):
+    """The review gate's latest verdict on exactly this head (review/state.json), or None."""
+    found = [r for r in ((review_state or {}).get("reviews") or {}).values()
+             if isinstance(r, dict) and head and r.get("head") == head]
+    return max(found, key=lambda r: str(r.get("at") or ""))["verdict"] if found else None
+
+
+def failed_reviews(review_rows, number):
+    """How many times the review gate failed this pull request (review/review-log.jsonl)."""
+    return sum(1 for row in review_rows
+               if row.get("event") == "reviewed" and row.get("pr") == number and row.get("verdict") == "fail")
+
+
+def adopt_twins(state):
+    """The same text is the same work: a step whose text is merged, or has an open pull request, in any bet
+    takes that status and that pull request, so it is never built again. Returns whether anything changed."""
+    steps = [r for r in state["requests"].values() if r.get("bet")]
+    best = {}
+    for request in steps:
+        digest = request.get("content_sha256")
+        if strength(request.get("status")) > strength((best.get(digest) or {}).get("status")):
+            best[digest] = request
+    changed = False
+    for request in steps:
+        twin = best.get(request.get("content_sha256"))
+        if twin is None or twin is request or strength(request.get("status")) >= strength(twin.get("status")):
+            continue
+        request.update(status=twin["status"], same_as=twin["feature"])
+        request["attempts"] = request.get("attempts", []) + [{"same_as": twin["feature"], "pr": pr_number(twin),
+                                                              "outcome": twin["status"]}]
+        if twin.get("review") is not None:
+            request["review"] = dict(twin["review"])
+        if "fails_seen" in twin:
+            request["fails_seen"] = twin["fails_seen"]
+        changed = True
+    return changed
+
+
+def reconcile(state, pulls, pr_state, review_state, review_rows):
+    """Bring every bet step's stored status in line with GitHub and the review gate, in place. `pulls` are the
+    open pull requests (with headRefOid), `pr_state(number)` says MERGED, CLOSED, OPEN or None (unknown: the
+    status stays). A merged step stays merged; an open or closed one follows GitHub. Each step with a pull request
+    also records the gate's latest verdict on its current head and how often the gate failed it. Then
+    adopt_twins. Returns whether anything changed."""
+    open_prs = {p.get("number"): p for p in pulls}
+    known, changed = {}, False
+    for request in state["requests"].values():
+        number = pr_number(request)
+        if not request.get("bet") or request.get("status") not in ("pr", "closed") or number is None:
+            continue
+        if number not in known:
+            pr = open_prs.get(number)
+            github = "OPEN" if pr is not None else pr_state(number)
+            head = (pr or {}).get("headRefOid")
+            known[number] = (github, {"head": head, "verdict": review_of_head(review_state, head),
+                                      "failed": failed_reviews(review_rows, number)})
+        github, review = known[number]
+        status = GITHUB_STATUS.get(github)
+        if status and status != request["status"]:
+            request["status"] = status
+            changed = True
+        if github == "OPEN" and request.get("review") != review:
+            request["review"] = review
+            changed = True
+    return adopt_twins(state) or changed
+
+
+def advance_bets(state, at):
+    """Plain code, on reconciled state: queue each building bet's next step once the one before it merged, finish
+    bets whose steps all merged, and stop bets whose step failed. Returns whether the state changed and the
+    events, each with the note for the owner."""
+    changed, events = False, []
+
+    def stop(bet, reason):
+        bet.update(status="stopped", stop_reason=reason, stopped_at=at.isoformat())
+        events.append({"event": "bet_stopped", "bet": bet["bet"], "reason": reason,
+                       "note": f"Bet {bet['bet']} stopped: {reason}"})
+
+    for bet in sorted(state["bets"].values(), key=lambda b: b["bet"]):
+        if bet.get("status") != "building":
+            continue
+        for feature in bet["steps"]:
+            request = state["requests"].get(feature) or {}
+            status, step = request.get("status"), request.get("step")
+            if status == "merged":
+                continue
+            if status == "planned":
+                request.update(status="approved", approved_at=at.isoformat())
+                changed = True
+            elif status == "pr":
+                review = request.get("review") or {}
+                fails = review.get("failed", 0) - request.get("fails_seen", 0)
+                if fails >= MAX_REVIEW_FAILS and review.get("verdict") != "pass":
+                    stop(bet, f"step {step}: review of #{pr_number(request)} failed {fails} times")
+                    changed = True
+            elif status == "closed":
+                stop(bet, f"step {step}: #{pr_number(request)} was closed without merging")
+                changed = True
+            elif status != "approved":
+                stop(bet, f"step {step}: {str(status).replace('_', ' ')}")
+                changed = True
+            break
+        else:
+            bet.update(status="done", done_at=at.isoformat())
+            events.append({"event": "bet_done", "bet": bet["bet"], "steps": len(bet["steps"]),
+                           "note": f"Bet {bet['bet']}: all {len(bet['steps'])} steps merged"})
+            changed = True
+    return changed, events
+
+
 def valid_outcome(outcome):
     return (isinstance(outcome, dict) and outcome.get("outcome") in OUTCOMES
             and all(isinstance(outcome.get(k), str) for k in ("summary", "test", "remaining")))
@@ -302,21 +442,25 @@ class Builder(gizmo_fix.Fixer):
         except (subprocess.CalledProcessError, OSError, ValueError, KeyError, TypeError):
             return None
 
-    def failed_reviews(self, number):
-        """How many times the review gate failed this pull request, from the gate's own log on this machine."""
+    def review_records(self):
+        """The review gate's records on this machine: its state (a verdict per reviewed head) and its log rows."""
+        try:
+            review_state = json.loads((self.root / "review" / "state.json").read_text())
+        except (OSError, ValueError):
+            review_state = {}
         try:
             lines = (self.root / "review" / "review-log.jsonl").read_text().splitlines()
         except OSError:
-            return 0
-        count = 0
+            lines = []
+        rows = []
         for line in lines:
             try:
                 row = json.loads(line)
             except ValueError:
                 continue
-            if row.get("event") == "reviewed" and row.get("pr") == number and row.get("verdict") == "fail":
-                count += 1
-        return count
+            if isinstance(row, dict):
+                rows.append(row)
+        return review_state if isinstance(review_state, dict) else {}, rows
 
     # ---- the request -------------------------------------------------------------------------------------
     def read_request(self, source_id):
@@ -525,7 +669,8 @@ def ledger_folder(builder, name, prefix, key, at):
 
 
 def plan(builder, bet, at):
-    """One planner session for one bet. Returns the run ID, the result and the specification texts kept."""
+    """One planner session for one bet. Returns the run ID, the result and the specifications kept, each with
+    its position in the planner's list, which is also how `dropped` numbers them."""
     run_id, folder = ledger_folder(builder, "plan-ledger", "pl", bet["bet"], at)
     record = {"run_id": run_id, "bet": bet["bet"], "started_at": at.isoformat(), "model": PLANNER["model"],
               "effort": PLANNER["effort"], "max_turns": PLANNER["max_turns"],
@@ -550,10 +695,12 @@ def plan(builder, bet, at):
     elif proposed["outcome"] == "not_planned":
         result = {"outcome": "not_planned"}
     else:
-        dropped = []
+        dropped, seen = [], {}
         for step, spec in enumerate(proposed["specs"], 1):
             text = spec_text(spec)
             reasons = [] if spec["specification"].strip() else ["it is empty"]
+            if text in seen:
+                reasons.append(f"it repeats step {seen[text]}")
             if len(text) > MAX_REQUEST_CHARS:
                 reasons.append(f"it is longer than {MAX_REQUEST_CHARS} characters")
             findings = builder.text_findings([text]) if not reasons else []
@@ -562,7 +709,8 @@ def plan(builder, bet, at):
             if reasons:
                 dropped.append({"step": step, "reasons": reasons})
             else:
-                texts.append(text)
+                seen[text] = step
+                texts.append({"step": step, "text": text})
         result = {"outcome": "planned", "steps": len(texts), "dropped": dropped}
     record.update(result=result, finished_at=builder.clock().isoformat())
     (folder / "run.json").write_text(json.dumps(record, indent=2) + "\n")
@@ -577,19 +725,24 @@ def store_plan(builder, state, bet, run_id, result, texts, at):
         builder.notify(f"Bet {bet['bet']}: {result['outcome'].replace('_', ' ')}; see feature/plan-ledger/{run_id}")
         return
     steps = []
-    for step, text in enumerate(texts, 1):
+    for kept in texts:
+        step, text = kept["step"], kept["text"]
         digest = hashlib.sha256(text.encode()).hexdigest()
-        feature = digest[:10]
+        feature = step_id(bet["bet"], step, digest)
         path = builder.request_path(feature)
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         path.write_text(text)
         path.chmod(0o600)
         earlier = state["requests"].get(feature, {})
-        state["requests"][feature] = {"feature": feature, "source_id": bet["source_id"], "bet": bet["bet"],
-                                      "step": step, "content_sha256": digest, "approved_at": None,
-                                      "auto_merge": bet.get("auto_merge", False), "status": "planned",
-                                      "attempts": earlier.get("attempts", [])}
+        if strength(earlier.get("status")):  # merged, or its pull request is open: a replan never weakens it
+            earlier.update(step=step, auto_merge=bet.get("auto_merge", False))
+        else:
+            state["requests"][feature] = {"feature": feature, "source_id": bet["source_id"], "bet": bet["bet"],
+                                          "step": step, "content_sha256": digest, "approved_at": None,
+                                          "auto_merge": bet.get("auto_merge", False), "status": "planned",
+                                          "attempts": earlier.get("attempts", [])}
         steps.append(feature)
+    adopt_twins(state)
     bet.update(steps=steps, dropped=result["dropped"])
     if not steps:
         bet["status"] = "plan_rejected"
@@ -602,54 +755,23 @@ def store_plan(builder, state, bet, run_id, result, texts, at):
         bet["status"] = "building"
 
 
-def stop_bet(builder, bet, reason, at):
-    bet.update(status="stopped", stop_reason=reason, stopped_at=at.isoformat())
-    builder.notify(f"Bet {bet['bet']} stopped: {reason}")
-    builder.log("bet_stopped", bet=bet["bet"], reason=reason)
+def refresh(builder, state, pulls=None):
+    """reconcile with this machine's view of GitHub and of the review gate. Returns whether anything changed."""
+    if pulls is None:
+        tracked = any(r.get("bet") and r.get("status") in ("pr", "closed") for r in state["requests"].values())
+        pulls = builder.pull_requests() if tracked else []
+    review_state, review_rows = builder.review_records()
+    return reconcile(state, pulls, builder.pr_state, review_state, review_rows)
 
 
-def advance_bets(builder, state, pulls, at):
-    """Plain code, every run: queue each building bet's next step once the one before it merged, finish bets
-    whose steps all merged, and stop bets whose step failed. Returns whether the state changed."""
-    open_numbers = {p.get("number") for p in pulls}
-    changed = False
-    for bet in sorted(state["bets"].values(), key=lambda b: b["bet"]):
-        if bet.get("status") != "building":
-            continue
-        for feature in bet["steps"]:
-            request = state["requests"].get(feature) or {}
-            status, step = request.get("status"), request.get("step")
-            if status == "merged":
-                continue
-            if status == "planned":
-                request.update(status="approved", approved_at=at.isoformat())
-                changed = True
-            elif status == "pr":
-                number = (request.get("attempts") or [{}])[-1].get("pr")
-                if number in open_numbers:
-                    fails = builder.failed_reviews(number)
-                    if fails >= MAX_REVIEW_FAILS:
-                        stop_bet(builder, bet, f"step {step}: review of #{number} failed {fails} times", at)
-                        changed = True
-                    break
-                merged = builder.pr_state(number)
-                if merged == "MERGED":
-                    request["status"] = "merged"
-                    changed = True
-                    continue
-                if merged == "CLOSED":
-                    stop_bet(builder, bet, f"step {step}: #{number} was closed without merging", at)
-                    changed = True
-            elif status != "approved":
-                stop_bet(builder, bet, f"step {step}: {str(status).replace('_', ' ')}", at)
-                changed = True
-            break
-        else:
-            bet.update(status="done", done_at=at.isoformat())
-            builder.notify(f"Bet {bet['bet']}: all {len(bet['steps'])} steps merged")
-            builder.log("bet_done", bet=bet["bet"], steps=len(bet["steps"]))
-            changed = True
-    return changed
+def settle(builder, state, pulls, at):
+    """reconcile, then advance_bets, logging and telling the owner what happened. Returns whether it changed."""
+    changed = refresh(builder, state, pulls)
+    moved, events = advance_bets(state, at)
+    for event in events:
+        builder.notify(event.pop("note"))
+        builder.log(event.pop("event"), **event)
+    return changed or moved
 
 
 def run(builder, publish=True):
@@ -663,20 +785,21 @@ def run(builder, publish=True):
         state = builder.state()
         pulls = builder.pull_requests() if state["requests"] or state["bets"] else []
         at = builder.clock()
-        if advance_bets(builder, state, pulls, at) and publish:
+        if settle(builder, state, pulls, at) and publish:
             builder.save(state)
         caps = builder.caps()
         unplanned = sorted((b for b in state["bets"].values() if b.get("status") == "approved"),
                            key=lambda b: (b["approved_at"], b["bet"]))
-        if unplanned:
+        if unplanned and not publish:
+            builder.log("planner_skipped", bet=unplanned[0]["bet"], reason="--no-publish runs no planner session")
+        elif unplanned:
             used = builder.planner_sessions_today()
             if used < caps["planner_daily_cap"]:
                 bet = unplanned[0]
                 run_id, result, texts = plan(builder, bet, at)
-                if publish:
-                    store_plan(builder, state, bet, run_id, result, texts, at)
-                    builder.save(state)
-                return builder.log("planned", bet=bet["bet"], run=run_id, published=publish, **result)
+                store_plan(builder, state, bet, run_id, result, texts, at)
+                builder.save(state)
+                return builder.log("planned", bet=bet["bet"], run=run_id, **result)
             builder.log("waiting_planner_cap", bet=unplanned[0]["bet"], used=used)
         request, why = select(state, pulls)
         if request is None:
@@ -724,7 +847,8 @@ def approve(builder, source_id, auto_merge=False):
 
 def approve_bet(builder, source_id, auto_merge=False):
     """Queue a saved bet for the planner, pinned by the SHA-256 of its text. Approving a bet again plans it
-    again: its steps that are still queued are withdrawn; a step's open pull request is left to the owner."""
+    again: its steps that are still queued are withdrawn after reconcile; a step that merged stays merged and is
+    not built again if the new plan repeats it, and a step's open pull request is left to the owner."""
     match = builder.read_request(source_id)
     reasons = request_problems(match, source_id, kind=BET_TYPE, limit=MAX_BET_CHARS)
     if reasons:
@@ -744,11 +868,14 @@ def approve_bet(builder, source_id, auto_merge=False):
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         path.write_text(text)
         path.chmod(0o600)
+        refresh(builder, state)
         earlier = state["bets"].get(bet_id, {})
         for feature in earlier.get("steps", []):
             request = state["requests"].get(feature) or {}
             if request.get("status") in ("planned", "approved"):
                 request["status"] = "withdrawn"
+            elif request.get("status") == "pr":  # approving again is a fresh go-ahead: earlier failures are seen
+                request["fails_seen"] = (request.get("review") or {}).get("failed", 0)
         state["bets"][bet_id] = {"bet": bet_id, "source_id": source_id, "content_sha256": digest,
                                  "approved_at": builder.clock().isoformat(), "auto_merge": auto_merge,
                                  "status": "approved", "steps": [], "dropped": [],
@@ -759,7 +886,8 @@ def approve_bet(builder, source_id, auto_merge=False):
 
 def approve_plan(builder, bet_id):
     """Build a plan whose dropped specifications the owner has seen, with the specifications that passed; or
-    resume a stopped bet from its first step that hasn't merged, which is built again."""
+    resume a stopped bet. After reconcile, a merged step stays merged, a step whose pull request is open waits
+    for it (and its earlier failed reviews no longer count), and every other step is planned again."""
     with builder.locked() as locked:
         if not locked:
             return builder.log("busy")
@@ -770,9 +898,14 @@ def approve_plan(builder, bet_id):
         if bet.get("status") not in ("needs_approval", "stopped") or not bet.get("steps"):
             return builder.log("refused", bet=bet_id, reasons=[f"the bet is {bet.get('status')}, not waiting for "
                                                                "approval of its plan"])
+        refresh(builder, state)
         for feature in bet["steps"]:
             request = state["requests"].get(feature) or {}
-            if request and request.get("status") != "merged":
+            if not request:
+                continue
+            if request.get("status") == "pr":
+                request["fails_seen"] = (request.get("review") or {}).get("failed", 0)
+            elif not strength(request.get("status")):
                 request.update(status="planned", approved_at=None)
         bet.pop("stop_reason", None)
         bet.update(status="building", plan_approved_at=builder.clock().isoformat())
@@ -797,7 +930,11 @@ def withdraw(builder, feature):
             return builder.log("withdrawn", bet=feature)
         if feature not in state["requests"]:
             return builder.log("unknown", feature=feature)
-        state["requests"][feature]["status"] = "withdrawn"
+        request = state["requests"][feature]
+        if request.get("bet") and strength(request.get("status")):
+            return builder.log("refused", feature=feature, reasons=[f"the step is {request['status']}; close its pull "
+                                                                    "request on GitHub instead"])
+        request["status"] = "withdrawn"
         builder.save(state)
     return builder.log("withdrawn", feature=feature)
 
@@ -818,7 +955,8 @@ def main(argv=None):
     withdrawing.add_argument("feature", help="a feature ID or a bet ID")
     ran = sub.add_parser("run")
     ran.add_argument("--no-publish", action="store_true",
-                     help="run the builder and check its commits, keep them as patches, push nothing")
+                     help="run the builder and check its commits, keep them as patches, push nothing; "
+                          "runs no planner session and saves no state")
     sub.add_parser("status")
     args = parser.parse_args(argv)
     builder = Builder()
