@@ -242,6 +242,74 @@ class GateTests(unittest.TestCase):
         self.assertNotIn("none raised", review_comment)
         self.assertIn("**Risk flags:** the risk report is missing or malformed", review_comment)
 
+    def on_branch(self, number, branch, files, report, labels=(gr.LABEL,)):
+        change = pr(number, files=files, labels=labels)
+        change["headRefName"] = branch
+        self.g.prs = [change]
+        self.g.diffs[number] = f"diff {number} {branch} {files}"
+        verdict = {k: v for k, v in PASS.items() if k != "risk"}
+        if report is not None:
+            verdict["risk"] = report
+        self.g.reviewer_output = (0, stream(verdict))
+        return self.events()
+
+    def test_an_auto_merge_feature_touching_permission_code_is_held_by_path(self):
+        gateway = "src/gizmo_core/runtime/gateway.py"
+        events = self.on_branch(50, gr.FEATURE_PREFIX + "abc123-20261209", (gateway, "tests/x.py"), risk())
+        self.assertEqual(events, ["reviewed", "held_for_owner"])  # labelled agent-ready only, no flag raised
+        held = self.g.calls[-1][2]
+        self.assertIn(f"`{gateway}`", held)
+        self.assertIn("unattended tool", held)
+        self.assertNotIn("merge", self.g.kinds())
+
+    def test_a_fixer_revision_touching_approval_code_is_held_by_path(self):
+        branch = gr.FIX_PREFIX + "aaaa111111-20261209-100000-aaaa1111"
+        self.assertEqual(self.on_branch(51, branch, ("src/x.py",), risk(), ), ["reviewed", "merged"])
+        events = self.on_branch(52, branch, ("src/x.py", "src/gizmo_core/runtime/record_approval.py"), risk())
+        self.assertEqual(events, ["reviewed", "held_for_owner"])
+        self.assertIn("record_approval.py", self.g.calls[-1][2])
+
+    @mock.patch.object(gr, "DAILY_CAP", 100)
+    def test_hold_or_merge_by_branch_file_and_risk_report(self):
+        branches = {"fixer": gr.FIX_PREFIX + "bbbb222222-20261209-100000-bbbb2222",
+                    "feature": gr.FEATURE_PREFIX + "def456-20261209", "other": "claude/some-change"}
+        files = {"always": "ops/install.sh", "sensitive": "src/gizmo_core/runtime/standing_rules.py",
+                 "ordinary": "src/gizmo_core/runtime/recipes.py"}
+        reports = {"no flag": risk(), "a flag": risk(exposes_network="binds to every interface"), "no report": None}
+        number = 100
+        for branch_kind, branch in branches.items():
+            for file_kind, path in files.items():
+                for report_kind, report in reports.items():
+                    number += 1
+                    merges = report_kind == "no flag" and (
+                        file_kind == "ordinary" or (file_kind == "sensitive" and branch_kind == "other"))
+                    with self.subTest(branch=branch_kind, file=file_kind, report=report_kind):
+                        events = self.on_branch(number, branch, (path,), report)
+                        self.assertEqual(events, ["reviewed", "merged" if merges else "held_for_owner"])
+
+    def test_a_stored_risk_report_in_any_other_shape_holds(self):
+        good = {"raised": {}, "problem": None}
+        self.assertEqual(gr.risk_reasons({"risk": good}), [])
+        for shape in ({}, {"raised": {}}, {"problem": None}, {**good, "extra": 1}, {"raised": [], "problem": None},
+                      {"raised": {"changes_billing": "x"}, "problem": None},
+                      {"raised": {"exposes_network": 3}, "problem": None}, {"raised": {}, "problem": 5}):
+            with self.subTest(shape=shape):
+                self.assertEqual(gr.risk_reasons({"risk": shape}), ["the stored risk report is malformed"])
+
+    def test_evidence_and_unknown_flags_cannot_change_how_the_comment_renders(self):
+        evidence = "see <!-- hidden --> <b>bold</b> @someone [link](https://example.invalid) `x` **y** # z"
+        self.g.prs = [pr(7)]
+        self.g.reviewer_output = (0, stream({**PASS, "risk": {**risk(handles_credentials=evidence),
+                                                              "<!-- @x [y](https://example.invalid)": {}}}))
+        self.assertEqual(self.events(), ["reviewed", "held_for_owner"])
+        shown = "`see <!-- hidden --> <b>bold</b> @someone [link](https://example.invalid) 'x' **y** # z`"
+        for body in [c[2] for c in self.g.calls if c[0] == "comment"]:
+            self.assertIn(shown, body)
+            self.assertIn("unknown risk flag `<!-- @x [y](https://example.invalid)`", body)
+            outside = "".join(body.split("`")[0::2])  # the text outside code spans
+            for markup in ("<!--", "<b>", "@someone", "](", "@x"):
+                self.assertNotIn(markup, outside)
+
     def test_missing_or_malformed_risk_report_holds(self):
         reports = {"missing": None, "not an object": "none", "flag missing": {
             k: v for k, v in risk().items() if k != "handles_credentials"},

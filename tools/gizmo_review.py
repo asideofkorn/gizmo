@@ -19,7 +19,8 @@ the branch from main does not cost another review.
 The gate merges only when the review passed, the required checks passed, GitHub reports the PR
 mergeable, the head commit is the reviewed one, the PR touches no HELD path, carries no HOLD_LABEL and the
 reviewer raised no RISK_FLAGS; then it deploys. What waits for the owner is decided by risk, not by file:
-HELD is the short list of gates and policy files the owner always merges himself, and for everything else
+HELD is the short list of gates and policy files the owner always merges himself (on a branch the fixer or the
+feature builder opened, UNATTENDED_HELD, which adds the permission and approval code), and for everything else
 the reviewer reports, with evidence, whether the change does any of the things in RISK_FLAGS. Any raised
 flag, a missing or malformed risk report, or an unknown flag holds the PR; the code applies that rule, not
 the model's verdict. A held PR is reviewed and left for the owner with a comment naming why. Feature
@@ -53,6 +54,9 @@ REVIEWER = {"model": "claude-fable-5-2", "effort": "medium", "max_turns": 80, "t
 # Same pin, more room: a feature diff spans several files and needs its own tests read and run.
 REVIEWER_FEATURE = {**REVIEWER, "max_turns": 150, "timeout_seconds": 5400}
 FEATURE_PREFIX = "feature/"
+# Branches the unattended tools open: tools/gizmo_fix.py imports FIX_PREFIX, tools/gizmo_feature.py FEATURE_PREFIX.
+FIX_PREFIX = "fix/problem-"
+UNATTENDED_PREFIXES = (FIX_PREFIX, FEATURE_PREFIX)
 # Reviewed like any agent-ready PR, but only the owner merges it.
 HOLD_LABEL = "hold-for-owner"
 DAILY_CAP = 30
@@ -66,10 +70,11 @@ HELD = ("src/gizmo_core/runtime/postgres_schema.sql", ".github/*", "ops/*", "too
         "tools/gizmo_review.py", "tools/gizmo_fix.py", "tools/gizmo_feature.py",
         "tools/privacy_check.py", "tools/privacy-allow.json", "PROMOTION.md",
         "AGENTS.md", "SECURITY.md", "LICENSE")
-# The code that decides what a connection, profile or agent may call, approve or replace. The gate holds a PR here
-# only when a flag is raised, and the reviewer prompt names every one of them. The unattended fixer and feature
-# builder still treat them as held (UNATTENDED_HELD): this list leaves the owner's merge for supervised work, not
-# for sessions nobody watches.
+# The code that decides what a connection, profile or agent may call, approve or replace. On a supervised branch the
+# gate holds a PR here only when a flag is raised, and the reviewer prompt names every one of them. On a branch an
+# unattended tool opened (UNATTENDED_PREFIXES) the gate holds by path on UNATTENDED_HELD, whatever the labels and
+# flags say: this list leaves the owner's merge for supervised work, not for sessions nobody watches. The tools'
+# own prompts and labelling use the same list, as defence in depth.
 RISK_SENSITIVE = ("src/gizmo_core/runtime/gateway.py", "src/gizmo_core/runtime/evolution.py",
                   "src/gizmo_core/runtime/evolution_updates.py", "src/gizmo_core/runtime/evolution_approval.py",
                   "src/gizmo_core/runtime/evolution_succession.py", "src/gizmo_core/runtime/evolution_additions.py",
@@ -391,7 +396,7 @@ def check_risk(risk):
     malformed = [flag for flag in RISK_FLAGS if flag in risk and not (
         isinstance(risk[flag], dict) and isinstance(risk[flag].get("raised"), bool)
         and isinstance(risk[flag].get("evidence"), str))]
-    problems = ([f"unknown risk flag {', '.join(f'`{f}`' for f in unknown)}"] if unknown else []) + \
+    problems = ([f"unknown risk flag {', '.join(literal(f) for f in unknown)}"] if unknown else []) + \
                ([f"no answer for {', '.join(f'`{f}`' for f in missing)}"] if missing else []) + \
                ([f"malformed answer for {', '.join(f'`{f}`' for f in malformed)}"] if malformed else [])
     raised = {flag: risk[flag]["evidence"] for flag in RISK_FLAGS
@@ -400,19 +405,31 @@ def check_risk(risk):
 
 
 def one_line(text):
-    """Model text flattened for one Markdown bullet: every run of whitespace, line and paragraph separators
-    included, becomes a single space, so it cannot start bullets or headings of its own."""
+    """Text flattened for one Markdown bullet: every run of whitespace, line and paragraph separators included,
+    becomes a single space, so it cannot start bullets or headings of its own."""
     return " ".join(str(text).split())
 
 
+def literal(text):
+    """Model text shown as a one-line code span, so nothing in it renders: no HTML or comment openers, links,
+    mentions, emphasis or headings. Backticks, which would close the span, become apostrophes."""
+    flat = one_line(text).replace("`", "'")
+    return f"`{flat}`" if flat else "(empty)"
+
+
 def risk_reasons(stored):
-    """Why the stored review's risk report holds the PR; empty when it does not. No report at all holds."""
+    """Why the stored review's risk report holds the PR; empty when it does not. A report that is missing, or
+    stored in any shape but the one check_risk writes, holds."""
     check = stored.get("risk")
     if not isinstance(check, dict):
         return ["the review has no risk report"]
-    reasons = [f"the reviewer raised `{flag}` (the change {RISK_FLAGS.get(flag, 'raises an unknown flag')}): "
-               f"{evidence}" for flag, evidence in (check.get("raised") or {}).items()]
-    return [one_line(r) for r in reasons + ([check["problem"]] if check.get("problem") else [])]
+    raised, problem = check.get("raised"), check.get("problem")
+    if not (set(check) == {"raised", "problem"} and isinstance(raised, dict) and set(raised) <= set(RISK_FLAGS)
+            and all(isinstance(e, str) for e in raised.values()) and (problem is None or isinstance(problem, str))):
+        return ["the stored risk report is malformed"]
+    reasons = [f"the reviewer raised `{flag}` (the change {RISK_FLAGS[flag]}): {literal(evidence)}"
+               for flag, evidence in raised.items()]
+    return [one_line(r) for r in reasons + ([problem] if problem else [])]
 
 
 def eligible(pr):
@@ -429,9 +446,16 @@ def hold_labelled(pr):
     return any(label.get("name") == HOLD_LABEL for label in pr.get("labels") or [])
 
 
+def unattended(pr):
+    """A branch the fixer or the feature builder opened, which nobody watched being written."""
+    return (pr.get("headRefName") or "").startswith(UNATTENDED_PREFIXES)
+
+
 def held_paths(pr):
+    """The PR's paths the owner merges himself: HELD, and on an unattended branch UNATTENDED_HELD."""
+    patterns = UNATTENDED_HELD if unattended(pr) else HELD
     paths = [f.get("path", "") for f in pr.get("files") or []]
-    return sorted(p for p in paths if any(fnmatch.fnmatch(p, pattern) for pattern in HELD))
+    return sorted(p for p in paths if any(fnmatch.fnmatch(p, pattern) for pattern in patterns))
 
 
 def checks_passed(pr):
@@ -456,7 +480,7 @@ def comment_for(review):
         headline = "the risk report is missing or malformed, so the owner merges this PR" + (
             f"; raised: {headline}" if raised else "")
     lines += ["", "**Risk flags:** " + headline]
-    lines += [f"- `{flag}`: {one_line(evidence)}" for flag, evidence in raised.items()]
+    lines += [f"- `{flag}`: {literal(evidence)}" for flag, evidence in raised.items()]
     if check["problem"]:
         lines += [f"- {one_line(check['problem'])}"]
     return "\n".join(lines)
@@ -550,7 +574,9 @@ def run(g):
             held_files, labelled, risks = held_paths(pr), hold_labelled(pr), risk_reasons(stored)
             if held_files or labelled or risks:
                 if stored.get("held_noted") != head:
-                    why = ([f"it touches paths the owner always merges: {', '.join(f'`{p}`' for p in held_files)}"]
+                    whose = ("paths the owner merges when an unattended tool opened the branch" if unattended(pr)
+                             else "paths the owner always merges")
+                    why = ([f"it touches {whose}: {', '.join(f'`{p}`' for p in held_files)}"]
                            if held_files else []) + ([f"it is labelled `{HOLD_LABEL}`"] if labelled else []) + risks
                     g.comment(number, "Review passed, but the owner merges this PR:\n" +
                               "\n".join(f"- {reason}" for reason in why))

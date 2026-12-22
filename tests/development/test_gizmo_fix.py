@@ -595,6 +595,12 @@ class PinAndOutput(Base):
             "k1": {"verdict": "pass", "review_id": "rv-3", "head": "head7", "at": "2026-12-09T10:00:00+00:00",
                    "held_noted": "head7"}}}))
         self.assertTrue(gf.Fixer(root=self.fixer.root, clock=lambda: T0).review_of(pull(7))["held"])
+        (gate / "state.json").write_text(json.dumps({"reviews": {  # held for an earlier head: not this one
+            "k1": {"verdict": "pass", "review_id": "rv-3", "head": "old7", "status_head": "head7",
+                   "at": "2026-12-09T10:00:00+00:00", "held_noted": "old7"}}}))
+        self.assertNotIn("held", gf.Fixer(root=self.fixer.root, clock=lambda: T0).review_of(pull(7)))
+        self.assertEqual(gf.next_step(pull(7), problem(status="expected"), held, [], T0),
+                         ("close", "its problem is marked expected"))
 
     def test_no_publish_runs_the_session_but_pushes_and_records_nothing(self):
         row = gf.run(self.fixer, publish=False)

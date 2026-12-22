@@ -65,7 +65,7 @@ FIXER = {"model": "claude-opus-5-5", "effort": "medium", "max_turns": 120, "time
          "claude": str(Path("~/.local/bin/claude").expanduser())}
 DAILY_CAP = 8
 WINDOW_DAYS = 14
-BRANCH_PREFIX = "fix/problem-"
+BRANCH_PREFIX = gizmo_review.FIX_PREFIX  # the gate holds this branch by path on UNATTENDED_HELD
 OWN_BRANCH = re.compile(re.escape(BRANCH_PREFIX) + r"([0-9a-f]+)-[0-9A-Za-z-]+\Z")  # group 1: the problem's signature
 # One or two failed or slow calls in the window are not worth a session yet; the problem is picked once it keeps
 # happening. Other sources (server, deploy, backup, dispatch, coordinator, review) count from the first occurrence.
@@ -316,11 +316,11 @@ def next_step(pr, problem, review, attempts, at, conflict=False):
         return None, "the owner reopened it after the fixer closed it, so it waits for the owner"
     if any(a.get("held") for a in mine):
         return None, "a revision touched held paths, so it waits for the owner"
-    if review and review.get("held"):
-        return None, "the review gate held it for the owner"
     status = (problem or {}).get("status")
     if status in CLOSED_STATUSES:
         return "close", f"its problem is marked {status}"
+    if review and review.get("held"):
+        return None, "the review gate held it for the owner"
     # Stale counts from the fixer's last push to it, so a pull request just revised gets its new review.
     pushed = [_parse(a.get("at")) for a in mine if a.get("outcome") in {"pr", "revised"}]
     active = max([t for t in [_parse(pr.get("createdAt")), *pushed] if t], default=None)
@@ -552,7 +552,7 @@ class Fixer:
             verdict = {}
         return {"verdict": found[-1].get("verdict"), "review_id": found[-1].get("review_id"),
                 "summary": verdict.get("summary") or "", "findings": verdict.get("findings") or [],
-                **({"held": True} if found[-1].get("held_noted") else {})}
+                **({"held": True} if found[-1].get("held_noted") == head else {})}
 
     def identity(self):
         def get(key):
