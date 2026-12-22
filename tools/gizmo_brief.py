@@ -7,9 +7,10 @@ It reads what the other tools already record under the local root and takes no a
 - bets the feature lane stopped or could not plan, and plans it cut short (feature/state.json), after the
   feature lane's own `reconcile` and `advance_bets` on a copy, so a step's pull request is judged by what
   GitHub and the review gate say now, not by the local record
-- pull requests from the owner's own branches that wait for the owner: held by the review gate
-  (`held_for_owner` in review/review-log.jsonl) while the gate's latest verdict on the current head
-  (review/state.json) is a pass, or open without the agent-ready label (GitHub, read only)
+- pull requests from the owner's own branches that wait for the owner (GitHub, read only), judged by the
+  review gate's own record of the current head, read through gizmo_fix.Fixer.review_of, and the gate's own
+  hold rule: passed and held, a feature branch whose review failed (nothing revises it), or open without the
+  agent-ready label
 - problems the fixer handed back as a correct refusal or not fixable, still untriaged (fix/state.json,
   problems/state.json)
 Where the decision judge has a prediction for an item (judge/predictions.jsonl, see docs/JUDGE.md), the brief
@@ -42,7 +43,8 @@ ROOT = gizmo_fix.ROOT
 REPOSITORY = gizmo_review.REPOSITORY
 MAX_ITEMS = 5
 # Most consequential first: halted work, then work ready to ship, then work not yet reviewed, then triage.
-RANK = {"bet_stopped": 0, "plan_waiting": 1, "pr_held": 2, "pr_unlabelled": 3, "problem_handed_back": 4}
+RANK = {"bet_stopped": 0, "plan_waiting": 1, "pr_failed": 2, "pr_held": 3, "pr_unlabelled": 4,
+        "problem_handed_back": 5}
 # A held pull request touching these paths means a deploy that waits for the owner at the computer.
 AT_COMPUTER_PATHS = ("src/gizmo_core/runtime/postgres_schema.sql", "ops/")
 BET_FAILURES = {"stopped": "stopped", "plan_failed": "the planner session failed",
@@ -84,10 +86,11 @@ def _json(path, default):
 
 def bet_items(feature_state):
     items = []
+    requests = feature_state.get("requests") or {}
     for bet in (feature_state.get("bets") or {}).values():
         status, bet_id = bet.get("status"), bet.get("bet")
         steps = bet.get("steps") or []
-        merged = sum(1 for f in steps if (feature_state.get("requests") or {}).get(f, {}).get("status") == "merged")
+        merged = sum(1 for f in steps if requests.get(f, {}).get("status") == "merged")
         if status == "needs_approval":
             dropped = len(bet.get("dropped") or [])
             items.append({"id": f"bet-{bet_id}", "kind": "plan_waiting", "subject": bet_id, "where": "computer",
@@ -95,46 +98,72 @@ def bet_items(feature_state):
                           "reason": f"{dropped} of {dropped + len(steps)} planned specifications failed the checks",
                           "action": f"build the other {len(steps)}: `gizmo_feature.py approve-plan {bet_id}`; "
                                     f"or `withdraw {bet_id}`"})
+        elif status == "stopped":
+            item = {"id": f"bet-{bet_id}", "kind": "bet_stopped", "subject": bet_id, "where": "computer",
+                    "at": bet.get("stopped_at") or bet.get("approved_at"),
+                    "reason": f"stopped at {bet.get('stop_reason') or 'a step'}; {merged} of {len(steps)} steps merged",
+                    "action": f"resume: `gizmo_feature.py approve-plan {bet_id}`; or `withdraw {bet_id}`"}
+            stopped = bet.get("stopped_step") or {}
+            request, number = requests.get(stopped.get("feature")) or {}, stopped.get("pr")
+            if request.get("status") == "pr" and (request.get("review") or {}).get("verdict") == "fail":
+                item.update(where="phone", pr=number, action=(
+                    f"from a phone: close #{number}, or leave it open; at the computer: fix it and push to "
+                    f"#{number}, then `gizmo_feature.py approve-plan {bet_id}`"))
+            elif request.get("status") == "pr":
+                item.update(pr=number, action=f"#{number} has a head the review gate hasn't failed: resume with "
+                                              f"`gizmo_feature.py approve-plan {bet_id}`; or `withdraw {bet_id}`")
+            elif request.get("status") == "closed":
+                item["action"] = (f"resume, building step {stopped.get('step')} again: `gizmo_feature.py approve-plan "
+                                  f"{bet_id}`; or `withdraw {bet_id}`")
+            items.append(item)
         elif status in BET_FAILURES:
-            why = BET_FAILURES[status]
-            if status == "stopped":
-                why = f"stopped at {bet.get('stop_reason') or 'a step'}"  # fixed templates in gizmo_feature
-            resume = (f"resume: `gizmo_feature.py approve-plan {bet_id}`" if status == "stopped"
-                      else "plan again: `gizmo_feature.py approve-bet <its input>`")
             items.append({"id": f"bet-{bet_id}", "kind": "bet_stopped", "subject": bet_id, "where": "computer",
-                          "at": bet.get("stopped_at") or bet.get("approved_at"),
-                          "reason": f"{why}; {merged} of {len(steps)} steps merged",
-                          "action": f"{resume}; or `withdraw {bet_id}`"})
+                          "at": bet.get("approved_at"), "reason": BET_FAILURES[status],
+                          "action": f"plan again: `gizmo_feature.py replan {bet_id}`; or `withdraw {bet_id}`"})
     return items
 
 
-def pr_items(pulls, review_rows, review_state):
-    """Held means held now: the gate held the pull request and its latest verdict on the current head is a pass.
-    One whose later review failed, or whose new head isn't reviewed yet, is the agents' to fix, not the owner's."""
-    heads = {p.get("number"): p.get("headRefOid") for p in pulls}
-    held = {}
-    for row in review_rows:
-        number = row.get("pr")
-        if row.get("event") == "held_for_owner" and \
-                gizmo_feature.review_of_head(review_state, heads.get(number)) == "pass":
-            held[number] = row
+def pr_items(pulls, review_of, listed=()):
+    """The owner's open pull requests that wait for the owner, judged by the review gate's own record of the
+    current head (review_of, which is gizmo_fix.Fixer.review_of) and the gate's own hold rule:
+    - pr_held: the gate passed the current head and holds it (hold-for-owner, or a held path), so the owner merges;
+    - pr_failed: a feature branch whose current head failed review. Nothing revises a feature pull request, so it
+      waits for the owner; it also keeps the feature lane from building. Left out when a bet item names it.
+    - pr_unlabelled: no agent-ready label, so the gate never reviews it.
+    A pull request whose new head the gate hasn't reviewed yet waits for the gate, not the owner."""
+    by_number = {p.get("number"): p for p in pulls}
+    kinds = {}
+    for pr in pulls:
+        if not gizmo_review.eligible(pr):
+            continue
+        verdict = (review_of(pr) or {}).get("verdict")
+        if verdict == "pass" and (gizmo_review.hold_labelled(pr) or gizmo_review.held_paths(pr)):
+            kinds[pr["number"]] = "pr_held"
+        elif verdict == "fail" and (pr.get("headRefName") or "").startswith(gizmo_feature.BRANCH_PREFIX) \
+                and pr["number"] not in listed:
+            kinds[pr["number"]] = "pr_failed"
     items = []
-    for question in gizmo_judge.pr_questions(pulls, set(held)):
+    for question in gizmo_judge.pr_questions(pulls, set(kinds)):
         number = question["subject"]
-        row = held.get(number)
-        if row is not None:
-            paths = [p for p in row.get("paths") or [] if isinstance(p, str)]
+        pr, kind = by_number.get(number) or {}, kinds.get(number, "pr_unlabelled")
+        computer = False
+        if kind == "pr_held":
+            paths = gizmo_review.held_paths(pr)
             parts = ([f"touches {len(paths)} held path(s)"] if paths else []) + \
-                    (["labelled hold-for-owner"] if row.get("label") else [])
-            reason = "passed review; " + (" and ".join(parts) or "held by the review gate")
+                    (["labelled hold-for-owner"] if gizmo_review.hold_labelled(pr) else [])
+            reason = "passed review; " + " and ".join(parts)
             computer = any(p.startswith(AT_COMPUTER_PATHS) for p in paths)
-            kind = "pr_held"
+            action = f"merge or close #{number}" + (" (a deploy then waits for you at the computer)"
+                                                    if computer else "")
+        elif kind == "pr_failed":
+            reason = "its current head failed review, and nothing revises a feature pull request"
+            action = (f"from a phone: close #{number}, or leave it open (no other feature is built while it is); "
+                      f"at the computer: fix it and push to #{number}")
         else:
-            reason, computer, kind = "no agent-ready label, so not reviewed", False, "pr_unlabelled"
+            reason, action = "no agent-ready label, so not reviewed", f"merge or close #{number}"
         items.append({"id": question["id"], "kind": kind, "subject": number, "title": question.get("title") or "",
                       "where": "computer" if computer else "phone", "at": question.get("asked_at"), "reason": reason,
-                      "action": f"merge or close #{number}" + (" (a deploy then waits for you at the computer)"
-                                                               if computer else "")})
+                      "action": action})
     return items
 
 
@@ -199,7 +228,7 @@ class Brief:
             return []
         return json.loads(gizmo_judge.GitHub()("pr", "list", "--repo", REPOSITORY, "--state", "open", "--limit",
                                                "50", "--json", "number,title,author,isCrossRepository,baseRefName,"
-                                                               "labels,createdAt,headRefOid"))
+                                                               "labels,createdAt,headRefOid,headRefName,files"))
 
     def pr_state(self, number):
         """MERGED, CLOSED or OPEN from GitHub, read only; None without GitHub or when it can't say."""
@@ -211,22 +240,24 @@ class Brief:
         except (subprocess.CalledProcessError, OSError, ValueError, KeyError, TypeError):
             return None
 
-    def feature_state(self, pulls, review_state, review_rows):
+    def review_of(self, pr):
+        """The review gate's own record for the pull request's current head: the fixer's reader, read only."""
+        return gizmo_fix.Fixer(root=self.root, clock=self.clock).review_of(pr)
+
+    def feature_state(self, pulls):
         """feature/state.json as the feature lane would see it now: reconciled and advanced on a copy, never saved."""
         state = copy.deepcopy(_json(self.root / "feature" / "state.json", {}))
         state["requests"] = state.get("requests") if isinstance(state.get("requests"), dict) else {}
         state["bets"] = state.get("bets") if isinstance(state.get("bets"), dict) else {}
-        gizmo_feature.reconcile(state, pulls, self.pr_state, review_state, review_rows)
+        gizmo_feature.reconcile(state, pulls, self.pr_state, self.review_of)
         gizmo_feature.advance_bets(state, self.clock())
         return state
 
     def gather(self):
         root = self.root
         pulls = self.pull_requests()
-        review_state = _json(root / "review" / "state.json", {})
-        review_rows = _lines(root / "review" / "review-log.jsonl")
-        items = bet_items(self.feature_state(pulls, review_state, review_rows))
-        items += pr_items(pulls, review_rows, review_state)
+        items = bet_items(self.feature_state(pulls))
+        items += pr_items(pulls, self.review_of, {i["pr"] for i in items if i.get("pr") is not None})
         items += problem_items(_json(root / "fix" / "state.json", {}), _json(root / "problems" / "state.json", {}),
                                root / "fix" / "ledger")
         predictions = _lines(root / "judge" / "predictions.jsonl")

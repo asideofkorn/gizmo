@@ -6,15 +6,17 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest import mock
 
 import gizmo_brief as gb
 import gizmo_feature as gft
 import gizmo_review as gr
 from test_gizmo_feature import FakeBuilder, T0, TEXT, SOURCE, saved, stream, outcome
+import test_gizmo_review as tgr
 
 BET = ("# Fictional bet\n\nAdd a `ping` tool, a `pong` tool and a `status` tool.\n\n"
        "## Success\n\nAn agent can call all three and a test proves it.\n")
-BET_ID = hashlib.sha256(BET.encode()).hexdigest()[:10]
+BET_ID = "a1b2c3d4e5"  # what secrets.token_hex(5) returns in these tests; see test_bet_ids_reveal_nothing
 BET_SOURCE = "input-" + "b" * 64
 SPECS = [{"title": f"Add the {name} tool", "specification": f"Add a `{name}` tool.\n\n1. A test calls it."}
          for name in ("ping", "pong", "status")]
@@ -39,6 +41,7 @@ class BetBuilder(FakeBuilder):
         self.states, self.heads = {}, 0
         self.next_pr = 60
         self.current = None
+        self.gate = Gate(self)
 
     def text_findings(self, texts):
         return [{"file": "text-0.md", "line": 1, "rule": "private-term"}] if any(map(self.flagged, texts)) else []
@@ -78,36 +81,41 @@ class BetBuilder(FakeBuilder):
         self.heads += 1
         return f"head{self.heads:04d}"
 
-    def push(self, number):
-        """The owner or an agent pushes a new commit to the pull request: a head the gate hasn't reviewed."""
-        next(p for p in self.pulls if p["number"] == number)["headRefOid"] = self.new_head()
+    def pr(self, number):
+        return next(p for p in self.pulls if p["number"] == number)
 
-    def review(self, number, verdict):
-        """The review gate reviews the pull request's current head, in its own files as it writes them."""
-        pr = next(p for p in self.pulls if p["number"] == number)
-        folder = self.root / "review"
-        folder.mkdir(parents=True, exist_ok=True)
-        try:
-            state = json.loads((folder / "state.json").read_text())
-        except OSError:
-            state = {"schema": 1, "reviews": {}, "noted": {}}
-        at = (self.clock() + timedelta(seconds=len(state["reviews"]))).isoformat()
-        state["reviews"][f"diff-{pr['headRefOid']}"] = {"verdict": verdict, "review_id": f"rv-{len(state['reviews'])}",
-                                                        "head": pr["headRefOid"], "at": at}
-        (folder / "state.json").write_text(json.dumps(state))
-        rows = [{"event": "reviewed", "pr": number, "verdict": verdict}]
-        if verdict == "pass" and any(l["name"] == gr.HOLD_LABEL for l in pr["labels"]):
-            rows.append({"event": "held_for_owner", "pr": number, "paths": [], "label": True})
-        with open(folder / "review-log.jsonl", "a") as log:
-            log.write("".join(json.dumps(r) + "\n" for r in rows))
+    def push(self, number, diff=None):
+        """A new commit on the pull request: a new head, and a new diff unless `diff` names an earlier one or
+        the push only updated the branch (diff="same")."""
+        self.pr(number)["headRefOid"] = self.new_head()
+        if diff != "same":
+            self.gate.diffs[number] = diff or f"diff {self.heads} for {number}"
+
+    def review(self, verdict="pass"):
+        """One pass of the real review gate (gizmo_review.run) over these pull requests, with the reviewer
+        returning `verdict` for any diff it hasn't seen."""
+        self.gate.clock = self.clock
+        self.gate.reviewer_output = (0, tgr.stream(tgr.PASS if verdict == "pass" else tgr.FAIL))
+        return [e["event"] for e in gr.run(self.gate)]
 
     def merge(self, number):
-        self.pulls = [p for p in self.pulls if p["number"] != number]
+        self.pulls[:] = [p for p in self.pulls if p["number"] != number]
         self.states[number] = "MERGED"
 
     def close(self, number):
-        self.pulls = [p for p in self.pulls if p["number"] != number]
+        self.pulls[:] = [p for p in self.pulls if p["number"] != number]
         self.states[number] = "CLOSED"
+
+
+class Gate(tgr.FakeGate):
+    """The review gate's own run loop and files, over the builder's faked GitHub."""
+
+    def __init__(self, builder):
+        super().__init__(builder.root)
+        self.b = builder
+
+    def pull_requests(self):
+        return self.b.pulls
 
 
 class FakeBrief(gb.Brief):
@@ -132,6 +140,9 @@ class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
+        ids = mock.patch.object(gft.secrets, "token_hex", side_effect=[BET_ID] + [f"{n:010x}" for n in range(1, 9)])
+        ids.start()
+        self.addCleanup(ids.stop)
         self.b = BetBuilder(Path(self.tmp.name))
         self.b.inputs[BET_SOURCE] = saved(text=BET, kind="bet", source=BET_SOURCE)
         self.day = 0
@@ -275,19 +286,20 @@ class Building(Base):
         self.assertIn("closed without merging", self.bet()["stop_reason"])
         self.assertEqual(self.b.state()["requests"][FEATURES[1]]["status"], "planned")
 
-    def test_a_step_that_fails_review_twice_stops_the_bet(self):
+    def test_a_failed_review_stops_the_bet_at_once(self):
+        # Nothing revises a feature pull request, so waiting for a second review would wait for ever.
         self.approve()
         gft.run(self.b)
         self.next_day()
         number = self.build_next(FEATURES[0])
-        self.b.review(number, "fail")
+        self.assertEqual(self.b.review("fail"), ["reviewed"])
         self.next_day()
         gft.run(self.b)
-        self.assertEqual(self.bet()["status"], "building")
-        self.b.push(number)
-        self.b.review(number, "fail")
-        gft.run(self.b)
-        self.assertEqual(self.bet()["stop_reason"], f"step 1: review of #{number} failed 2 times")
+        bet = self.bet()
+        self.assertEqual((bet["status"], bet["stop_reason"]), ("stopped", f"step 1: review of #{number} failed"))
+        self.assertEqual(bet["stopped_step"], {"step": 1, "feature": FEATURES[0], "pr": number,
+                                               "cause": "review_failed"})
+        self.assertTrue(any(f"review of #{number} failed" in n for n in self.b.notes))
 
     def test_an_unpinned_planner_session_counts_as_failed(self):
         self.approve()
@@ -307,30 +319,35 @@ class Building(Base):
 
 
 CHANGED = [SPECS[1], SPECS[0], SPECS[2]]  # a replan that moves `ping` to step 2
-COMMANDS = ("run", "approve_plan", "approve_bet_same", "approve_bet_changed", "withdraw")
+COMMANDS = ("run", "approve_plan", "approve_bet_same", "approve_bet_changed", "replan", "withdraw")
 # What the builder is given after each command (and three daily runs), for a bet whose step 1 (`ping`) has
-# pull request #61, by what GitHub and the review gate then say about #61. `ping` is built again only when
-# #61 was closed unmerged and the owner then approved the plan or the bet again.
-BUILDING = {  # the bet is building while #61 is open
-    "unreviewed": ([], [], [], [], []),
-    "passed": ([], [], [], [], []),
-    "failed_once": ([], [], [], [], []),
-    "failed_twice": ([], [], [], [], []),
-    "merged": (["pong"], ["pong"], ["pong"], ["pong"], []),
-    "closed": ([], [], ["ping"], ["pong"], []),
+# pull request #61, by what then happened to #61, with the real review gate's run loop reviewing it. `ping`
+# is built again only when #61 was closed unmerged and the owner then resumed or planned the bet again.
+NONE = ([],) * 6
+BUILDING = {  # the bet was building when this happened to #61
+    "unreviewed": NONE,
+    "passed": NONE,
+    "passed_then_branch_updated": NONE,  # same diff, new head: the gate keeps its pass (status_head)
+    "failed": NONE,
+    "failed_then_fixed": NONE,  # a new diff, and the gate passed it
+    "failed_then_pushed": NONE,  # a new diff the gate hasn't reviewed yet
+    "merged": (["pong"], ["pong"], ["pong"], ["pong"], ["pong"], []),
+    "closed": ([], [], ["ping"], ["pong"], ["ping"], []),
 }
-STOPPED = {  # review failed #61 twice and a run stopped the bet; then this happened to #61
-    "still_failed": ([], [], [], [], []),
-    "unreviewed": ([], [], [], [], []),
-    "passed": ([], [], [], [], []),
-    "merged": ([], ["pong"], ["pong"], ["pong"], []),
-    "closed": ([], ["ping"], ["ping"], ["pong"], []),
+STOPPED = {  # the review gate failed #61 and a run stopped the bet; then this happened to #61
+    "left_alone": NONE,
+    "branch_updated": NONE,  # same diff, new head: still failed
+    "reverted": NONE,  # a new diff, then back to the failed one: the gate's earlier review of that diff holds
+    "fixed_unreviewed": NONE,
+    "fixed_passed": NONE,
+    "merged": ([], ["pong"], ["pong"], ["pong"], ["pong"], []),
+    "closed": ([], ["ping"], ["ping"], ["pong"], ["ping"], []),
 }
-NOT_BUILT = ([], ["ping"], ["ping"], ["pong"], [])  # step 1 was not built, so it has no pull request
+NOT_BUILT = ([], ["ping"], ["ping"], ["pong"], ["ping"], [])  # step 1 was not built, so it has no pull request
 
 
 class Steps(Base):
-    """A bet whose step 1 has a pull request, and what GitHub and the review gate can then say about it."""
+    """A bet whose step 1 has a pull request, and what then happens to it, reviewed by the real gate."""
 
     def building(self):
         self.approve()
@@ -340,35 +357,46 @@ class Steps(Base):
 
     def stopped(self):
         number = self.building()
-        self.b.review(number, "fail")
-        self.b.push(number)
-        self.b.review(number, "fail")
+        self.assertEqual(self.b.review("fail"), ["reviewed"])
         self.next_day()
         gft.run(self.b)
         self.assertEqual(self.bet()["status"], "stopped")
         return number
 
-    def github(self, number, what):
+    def happen(self, number, what):
+        b = self.b
         if what == "unreviewed":
-            self.b.push(number)
+            b.push(number)
         elif what == "passed":
-            self.b.push(number)
-            self.b.review(number, "pass")
-        elif what == "failed_once":
-            self.b.review(number, "fail")
-        elif what == "failed_twice":
-            self.b.review(number, "fail")
-            self.b.push(number)
-            self.b.review(number, "fail")
+            b.review("pass")
+        elif what == "passed_then_branch_updated":
+            b.review("pass")
+            b.push(number, diff="same")
+            self.assertEqual(b.review("fail"), ["held_for_owner"])  # no new review: the stored pass holds
+        elif what == "failed":
+            b.review("fail")
+        elif what in ("failed_then_fixed", "fixed_passed"):
+            if what == "failed_then_fixed":
+                b.review("fail")
+            b.push(number)
+            b.review("pass")
+        elif what in ("failed_then_pushed", "fixed_unreviewed"):
+            if what == "failed_then_pushed":
+                b.review("fail")
+            b.push(number)
+        elif what == "branch_updated":
+            b.push(number, diff="same")
+            b.review("pass")  # the gate reviews nothing new: its fail of this diff holds
+        elif what == "reverted":
+            failed = b.gate.diff(number)
+            b.push(number)
+            b.review("pass")
+            b.push(number, diff=failed)
+            b.review("pass")  # nothing new to review: the earlier fail of this diff holds on the new head
         elif what == "merged":
-            self.b.merge(number)
+            b.merge(number)
         elif what == "closed":
-            self.b.close(number)
-
-
-class StateTable(Steps):
-    """Every step status crossed with what GitHub says and each command: what is built, what the brief says,
-    and that a step already on main, or with its pull request open, is never attempted again."""
+            b.close(number)
 
     def command(self, name):
         before = len(self.b.built())
@@ -380,6 +408,8 @@ class StateTable(Steps):
         elif name == "approve_bet_changed":
             self.b.planner_output = (0, plan_stream(CHANGED))
             self.approve()
+        elif name == "replan":
+            gft.replan(self.b, BET_ID)
         elif name == "withdraw":
             gft.withdraw(self.b, BET_ID)
         for _ in range(3):
@@ -387,42 +417,79 @@ class StateTable(Steps):
             gft.run(self.b)
         return self.b.built()[before:]
 
-    def check_brief(self, number, what):
+    def brief_items(self):
+        return {i["id"]: i for i in FakeBrief(self.b).gather()}
+
+    def check_brief(self):
         """The brief says what the state says, after the same reconcile."""
         state = self.b.state()
         bet = state["bets"][BET_ID]
-        items = {i["id"]: i for i in FakeBrief(self.b).gather()}
+        items = self.brief_items()
         item = items.get(f"bet-{BET_ID}")
         self.assertEqual(item is not None and item["kind"] == "bet_stopped", bet["status"] == "stopped", items)
         if item is not None and bet["status"] == "stopped":
             merged = sum(1 for f in bet["steps"] if state["requests"][f]["status"] == "merged")
             self.assertIn(f"; {merged} of {len(bet['steps'])} steps merged", item["reason"])
-        held = items.get(f"pr-{number}", {}).get("kind") == "pr_held"
-        self.assertEqual(held, what == "passed", items)  # "passed review" only for a pass on the current head
+        for number, verdict in self.verdicts().items():
+            listed = items.get(f"pr-{number}", {}).get("kind")
+            if verdict == "pass":
+                self.assertEqual(listed, "pr_held", items)
+            elif verdict is None:
+                self.assertIsNone(listed, items)  # the gate reviews it next; nothing for the owner yet
+            else:
+                named = listed == "pr_failed" or any(i.get("pr") == number for i in items.values())
+                self.assertTrue(named, items)
+
+    def verdicts(self):
+        """The real gate's verdict on each open pull request's current head, read the fixer's way."""
+        return {p["number"]: (self.b.review_of(p) or {}).get("verdict") for p in self.b.pulls}
+
+    def check_never_silent(self):
+        """Once the gate has reviewed what is open, either a run makes progress or the brief has an item for
+        the bet or the pull request it waits on. No bet waits on something that will never happen in silence."""
+        for _ in self.b.pulls:
+            self.b.review("pass")
+        before, calls = json.dumps(self.b.state(), sort_keys=True), len(self.b.calls)
+        items = self.brief_items()
+        self.next_day()
+        gft.run(self.b)
+        progressed = json.dumps(self.b.state(), sort_keys=True) != before or len(self.b.calls) != calls
+        state = json.loads(before)
+        bet = state["bets"][BET_ID]
+        waiting_on = [gft.pr_number(state["requests"][f]) for f in bet["steps"]
+                      if state["requests"][f]["status"] == "pr"]
+        named = f"bet-{BET_ID}" in items or any(f"pr-{n}" in items for n in waiting_on)
+        quiet_ok = bet["status"] in ("done", "withdrawn")
+        self.assertTrue(progressed or named or quiet_ok, (bet["status"], waiting_on, items))
+        for pr in self.b.pulls if not progressed else []:
+            self.assertTrue(f"pr-{pr['number']}" in items or any(i.get("pr") == pr["number"] for i in items.values()),
+                            (pr["number"], items))  # an open feature pull request blocks the lane: never unlisted
+
+
+class StateTable(Steps):
+    """Every step status crossed with what happened to its pull request and each command: what is built, what
+    the brief says, that a step already on main or with its pull request open is never attempted again, and
+    that no state is silent."""
+
+    def cell(self, setup, what, name, built):
+        self.setUp()
+        number = setup()
+        self.happen(number, what)
+        self.assertEqual(self.command(name), built)
+        self.check_brief()
+        self.check_never_silent()
 
     def test_building(self):
         for what, expected in BUILDING.items():
             for name, built in zip(COMMANDS, expected):
-                with self.subTest(github=what, command=name):
-                    self.setUp()
-                    number = self.building()
-                    self.github(number, what)
-                    self.assertEqual(self.command(name), built)
-                    self.check_brief(number, what)
-                    if what == "failed_twice" and name in ("run", "approve_plan"):
-                        self.assertEqual(self.bet()["stop_reason"], f"step 1: review of #{number} failed 2 times")
+                with self.subTest(happened=what, command=name):
+                    self.cell(self.building, what, name, built)
 
     def test_stopped(self):
         for what, expected in STOPPED.items():
             for name, built in zip(COMMANDS, expected):
-                with self.subTest(github=what, command=name):
-                    self.setUp()
-                    number = self.stopped()
-                    self.github(number, what)
-                    self.assertEqual(self.command(name), built)
-                    self.check_brief(number, what)
-                    if name in ("approve_plan", "approve_bet_same") and what != "closed":
-                        self.assertEqual(self.bet()["status"], "building")  # earlier failures were seen
+                with self.subTest(happened=what, command=name):
+                    self.cell(self.stopped, what, name, built)
 
     def test_not_built(self):
         for name, built in zip(COMMANDS, NOT_BUILT):
@@ -439,12 +506,13 @@ class StateTable(Steps):
                 self.b.session_output = (0, stream(outcome()))
                 self.b.calls.clear()
                 self.assertEqual(self.command(name), built)
+                self.check_brief()
+                self.check_never_silent()
 
     def test_a_step_on_main_is_never_attempted_again(self):
-        # Merged once, then every command, each followed by runs, in turn.
         number = self.building()
         self.b.merge(number)
-        for name in COMMANDS[:-1] + ("approve_bet_same", "approve_bet_changed"):
+        for name in COMMANDS[:-1] + ("approve_bet_same", "approve_bet_changed", "replan"):
             self.command(name)
             for pr in list(self.b.pulls):
                 self.b.merge(pr["number"])
@@ -460,24 +528,100 @@ class Reconcile(Steps):
         self.next_day()
         self.assertEqual(self.build_next(FEATURES[1]), number + 1)
 
-    def test_resuming_while_the_step_is_open_waits_for_it_then_builds_the_next_one(self):
+    def test_resuming_waits_for_a_fix_then_for_its_review_then_the_merge(self):
         number = self.stopped()
-        gft.approve_plan(self.b, BET_ID)
-        self.next_day()
+        row = gft.approve_plan(self.b, BET_ID)  # nothing was pushed: resuming would only stop it again
+        self.assertEqual(row["event"], "refused")
+        self.assertIn(f"#{number} failed on its current head", row["reasons"][0])
+        self.b.push(number)  # the owner pushes a fix
+        self.assertEqual(gft.approve_plan(self.b, BET_ID)["event"], "plan_approved")
         built = self.b.built()
-        self.assertEqual(gft.run(self.b)["event"], "idle")  # step 1 waits for its pull request
+        self.next_day()
+        self.assertEqual(gft.run(self.b)["event"], "idle")  # step 1 waits for the gate
+        self.b.review("pass")
+        self.next_day()
+        gft.run(self.b)
         self.assertEqual((self.b.built(), self.bet()["status"]), (built, "building"))
+        self.assertEqual(self.brief_items()[f"pr-{number}"]["kind"], "pr_held")
         self.b.merge(number)
         self.next_day()
         self.assertEqual(self.build_next(FEATURES[1]), number + 1)
+
+    def test_a_held_step_stays_held_after_its_branch_is_updated_with_the_same_diff(self):
+        # The gate keys reviews by diff and records later heads as status_head; the bet must read it that way.
+        number = self.building()
+        self.b.review("fail")
+        self.b.push(number)
+        self.b.review("pass")
+        self.b.push(number, diff="same")
+        self.assertEqual(self.b.review("fail"), ["held_for_owner"])
+        self.next_day()
+        gft.run(self.b)
+        self.assertEqual(self.bet()["status"], "building")
+        self.assertEqual(self.b.state()["requests"][FEATURES[0]]["review"]["verdict"], "pass")
+        self.assertEqual(self.brief_items()[f"pr-{number}"]["kind"], "pr_held")
+
+    def test_a_failed_step_whose_branch_is_updated_with_the_same_diff_still_stops_the_bet(self):
+        number = self.building()
+        self.b.review("fail")
+        self.b.push(number, diff="same")  # e.g. a merge of main into the branch
+        self.b.review("pass")  # nothing new to review: the gate moves its fail to the new head
+        self.next_day()
+        gft.run(self.b)
+        self.assertEqual(self.bet()["stop_reason"], f"step 1: review of #{number} failed")
+
+    def test_a_stopped_step_says_what_the_owner_can_do_from_a_phone_and_at_the_computer(self):
+        number = self.stopped()
+        item = self.brief_items()[f"bet-{BET_ID}"]
+        self.assertEqual((item["kind"], item["where"], item["pr"]), ("bet_stopped", "phone", number))
+        self.assertIn(f"step 1: review of #{number} failed", item["reason"])
+        self.assertIn(f"from a phone: close #{number}, or leave it open", item["action"])
+        self.assertIn(f"push to #{number}, then `gizmo_feature.py approve-plan {BET_ID}`", item["action"])
+        self.assertNotIn(f"pr-{number}", self.brief_items())  # one item, not two
+        self.b.close(number)  # answered from the phone
+        item = self.brief_items()[f"bet-{BET_ID}"]
+        self.assertIn("building step 1 again", item["action"])
+
+    def test_a_failed_feature_pr_outside_a_running_bet_is_listed(self):
+        number = self.building()
+        self.b.review("fail")
+        gft.withdraw(self.b, BET_ID)
+        item = self.brief_items()[f"pr-{number}"]
+        self.assertEqual((item["kind"], item["where"]), ("pr_failed", "phone"))
+        self.assertIn(f"close #{number}", item["action"])
+
+    def test_a_bet_that_could_not_be_planned_says_the_command(self):
+        self.approve()
+        self.b.planner_output = (0, plan_stream([], kind="not_planned"))
+        gft.run(self.b)
+        item = self.brief_items()[f"bet-{BET_ID}"]
+        self.assertEqual(item["action"], f"plan again: `gizmo_feature.py replan {BET_ID}`; or `withdraw {BET_ID}`")
+        self.assertEqual(gft.replan(self.b, BET_ID)["event"], "bet_approved")
+        self.b.planner_output = (0, plan_stream())
+        self.next_day()
+        self.assertEqual(gft.run(self.b)["steps"], 3)
 
     def test_the_brief_reads_github_not_the_local_record(self):
         number = self.stopped()
         self.b.merge(number)  # the local record still says the pull request is open
         self.assertEqual(self.b.state()["requests"][FEATURES[0]]["status"], "pr")
-        item = next(i for i in FakeBrief(self.b).gather() if i["id"] == f"bet-{BET_ID}")
+        item = self.brief_items()[f"bet-{BET_ID}"]
         self.assertIn("1 of 3 steps merged", item["reason"])
         self.assertEqual(self.b.state()["requests"][FEATURES[0]]["status"], "pr")  # the brief saved nothing
+
+    def test_bet_ids_reveal_nothing_about_the_text_and_survive_reapproval(self):
+        mock.patch.stopall()  # real random IDs from here on
+        first = self.approve()["bet"]
+        self.assertEqual(self.approve()["bet"], first)  # approving the same text again keeps its ID
+        self.assertNotIn(first, hashlib.sha256(BET.encode()).hexdigest())
+        other = "input-" + "d" * 64
+        self.b.inputs[other] = saved(text=BET + "\nAlso a `version` tool.\n", kind="bet", source=other)
+        first = gft.approve_bet(self.b, other)["bet"]
+        self.assertEqual(gft.approve_bet(self.b, other)["bet"], first)  # the same text keeps its ID
+        digest = hashlib.sha256((BET + "\nAlso a `version` tool.\n").encode()).hexdigest()
+        self.assertNotIn(first, digest)
+        self.assertRegex(first, r"^[0-9a-f]{10}$")
+        self.assertNotEqual(first, self.approve()["bet"])
 
     def test_a_replan_never_requeues_a_merged_step(self):
         number = self.building()

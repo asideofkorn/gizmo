@@ -8,9 +8,10 @@ on nothing.
 
 | Kind | Source | Answer | Where |
 | --- | --- | --- | --- |
-| `bet_stopped` | a bet the feature lane stopped or could not plan (`feature/state.json`, after the feature lane's own `reconcile` with GitHub and the review gate, on a copy) | resume with `approve-plan`, plan again with `approve-bet`, or `withdraw` | computer |
+| `bet_stopped` | a bet the feature lane stopped or could not plan (`feature/state.json`, after the feature lane's own `reconcile` with GitHub and the review gate, on a copy) | resume with `approve-plan`, plan again with `replan <bet>`, or `withdraw`; for a step whose review failed: close its PR or leave it (phone), or fix and push, then `approve-plan` (computer) | phone when a step's review failed, otherwise computer |
 | `plan_waiting` | a plan with specifications the privacy check dropped | `approve-plan` the rest, or `withdraw` | computer |
-| `pr_held` | a PR the review gate held for the owner (`held_for_owner` in `review/review-log.jsonl`) whose current head passed review (`review/state.json`); one whose later review failed, or whose new head isn't reviewed yet, is left out | merge or close | phone, or computer when it touches the schema or `ops/`, since the deploy then waits for the owner |
+| `pr_failed` | a feature PR (`feature/` branch) whose current head failed review and that no bet item names; nothing revises it, and no other feature is built while it is open | close it or leave it (phone), or fix and push (computer) | phone |
+| `pr_held` | a PR whose current head the review gate passed, and that the gate holds by its own rule (`hold-for-owner`, or a held path); the gate's verdict is read through `gizmo_fix.Fixer.review_of`, so a branch updated with an unchanged diff stays held, and a new head the gate hasn't reviewed waits for the gate | merge or close | phone, or computer when it touches the schema or `ops/`, since the deploy then waits for the owner |
 | `pr_unlabelled` | an open PR from the owner's own branch without `agent-ready` | merge or close | phone |
 | `problem_handed_back` | a problem the fixer reported as a correct refusal or not fixable, still untriaged | `gizmo_problems.py mark` | computer |
 
@@ -45,6 +46,7 @@ spend money or model sessions, or change permissions. Applied to today's kinds:
   decision judge predicted with `decide`. A triage mark is local and reversible (`gizmo_problems.py mark
   <signature> open`). It publishes nothing and spends nothing.
 - `pr_held` and `pr_unlabelled` **never**: merging publishes to a public repository and deploys.
+- `pr_failed` **never**: closing throws away work, and leaving it open holds up the feature lane.
 - `plan_waiting` and `bet_stopped` **never**: building spends sessions and opens public pull requests.
 
 Turning it on would be a code change the owner merges by hand. It would need the action itself, the

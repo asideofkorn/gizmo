@@ -8,16 +8,29 @@ import unittest
 
 import gizmo_brief as gb
 import gizmo_review as gr
+import test_gizmo_review as tgr
 
 T0 = datetime(2026, 12, 21, 9, 0, tzinfo=timezone.utc)
 SECRET = "Fictional private detail 7f3a"  # planted in every free-text field the tools record
 SIG_A, SIG_B = "a" * 12, "b" * 12
 
 
-def pr(number, labels=(), title=None, at="2026-12-20T10:00:00Z"):
+def pr(number, labels=(), title=None, at="2026-12-20T10:00:00Z", files=("src/x.py",)):
     return {"number": number, "title": title or f"Add fictional thing {number}", "body": SECRET,
             "author": {"login": gr.OWNER}, "isCrossRepository": False, "baseRefName": "main",
-            "labels": [{"name": n} for n in labels], "createdAt": at, "headRefOid": f"head-{number}"}
+            "labels": [{"name": n} for n in labels], "createdAt": at, "headRefOid": f"head-{number}",
+            "headRefName": f"b{number}", "files": [{"path": f} for f in files]}
+
+
+class Gate(tgr.FakeGate):
+    """The review gate's own run loop and files, over the brief's faked pull requests."""
+
+    def __init__(self, root, pulls):
+        super().__init__(root)
+        self.pulls = pulls
+
+    def pull_requests(self):
+        return self.pulls
 
 
 class FakeBrief(gb.Brief):
@@ -49,14 +62,9 @@ class BriefTest(unittest.TestCase):
                       pr(12, at="2026-12-18T10:00:00Z"),
                       pr(13, labels=[gr.LABEL]),  # agent-ready and not held: the gate handles it
                       {**pr(14), "author": {"login": "someone-else"}},  # not the owner's
-                      pr(15, labels=[gr.LABEL], at="2026-12-20T11:00:00Z")]
-        write(self.root / "review" / "review-log.jsonl", [
-            {"event": "held_for_owner", "pr": 11, "paths": [], "label": True},
-            {"event": "held_for_owner", "pr": 15, "paths": ["ops/install.sh"], "label": False},
-            {"event": "merge_refused", "pr": 13, "detail": SECRET}])
-        write(self.root / "review" / "state.json", {"reviews": {
-            "k11": {"verdict": "pass", "head": "head-11", "at": "2026-12-19T11:00:00Z"},
-            "k15": {"verdict": "pass", "head": "head-15", "at": "2026-12-20T12:00:00Z"}}})
+                      pr(15, labels=[gr.LABEL], at="2026-12-20T11:00:00Z", files=("ops/install.sh",))]
+        self.gate = Gate(self.root, self.pulls)
+        self.review()  # the real gate passes 11, 13 and 15; it holds 11 (label) and 15 (a held path)
         write(self.root / "fix" / "state.json", {"attempts": {
             SIG_A: [{"at": "2026-12-17T10:00:00Z", "run": "fx-1", "outcome": "correct_refusal"}],
             SIG_B: [{"at": "2026-12-16T10:00:00Z", "run": "fx-2", "outcome": "not_fixed"}],
@@ -79,6 +87,17 @@ class BriefTest(unittest.TestCase):
             {"question": f"problem-{SIG_A}-fx-1", "verdict": "hold", "answer": None, "run": "jd-2",
              "reasoning": SECRET}])
 
+    def review(self, verdict=tgr.PASS):
+        self.gate.reviewer_output = (0, tgr.stream(verdict))
+        for _ in self.pulls:
+            gr.run(self.gate)
+
+    def push(self, number, diff=None):
+        pull = next(p for p in self.pulls if p["number"] == number)
+        pull["headRefOid"] += "+"
+        if diff != "same":
+            self.gate.diffs[number] = f"diff for {pull['headRefOid']}"
+
     def brief(self, pulls=None):
         return FakeBrief(self.root, self.pulls if pulls is None else pulls).brief()
 
@@ -98,21 +117,28 @@ class BriefTest(unittest.TestCase):
         self.assertEqual(items["pr-11"]["title"], "Add fictional thing 11")
 
     def test_a_held_pr_whose_later_review_failed_is_not_listed_as_passed(self):
-        # Held on its first head, then a new head failed review: the agents fix it; it isn't the owner's yet.
-        write(self.root / "review" / "state.json", {"reviews": {
-            "k11a": {"verdict": "pass", "head": "head-11-old", "at": "2026-12-19T11:00:00Z"},
-            "k11b": {"verdict": "fail", "head": "head-11", "at": "2026-12-20T11:00:00Z"},
-            "k15": {"verdict": "pass", "head": "head-15", "at": "2026-12-20T12:00:00Z"}}})
+        self.push(11)
+        self.review(tgr.FAIL)  # a new diff on 11, and the real gate fails it
         ids = [i["id"] for i in self.brief()["items"]]
-        self.assertNotIn("pr-11", ids)
+        self.assertNotIn("pr-11", ids)  # not "passed review"; its branch is the fixer's or the owner's own
         self.assertIn("pr-15", ids)
-        # A new head the gate hasn't reviewed yet isn't "passed review" either.
-        pulls = [dict(p, headRefOid="head-15-new") if p["number"] == 15 else p for p in self.pulls]
-        self.assertNotIn("pr-15", [i["id"] for i in self.brief(pulls)["items"]])
-        rows = [{"event": "held_for_owner", "pr": 11, "paths": [], "label": True},
-                {"event": "reviewed", "pr": 11, "verdict": "fail"}]
-        items = gb.pr_items(self.pulls, rows, {"reviews": {"k": {"verdict": "fail", "head": "head-11", "at": "x"}}})
-        self.assertEqual([i for i in items if i["subject"] == 11], [])
+
+    def test_a_held_pr_stays_held_after_its_branch_is_updated_with_the_same_diff(self):
+        self.push(15, diff="same")
+        self.review(tgr.FAIL)  # nothing new to review: the gate keeps its pass, on the new head (status_head)
+        self.assertEqual(next(i for i in self.brief()["items"] if i["id"] == "pr-15")["kind"], "pr_held")
+
+    def test_a_new_head_the_gate_has_not_reviewed_waits_for_the_gate(self):
+        self.push(15)
+        self.assertNotIn("pr-15", [i["id"] for i in self.brief()["items"]])
+
+    def test_a_failed_feature_pr_waits_for_the_owner(self):
+        self.pulls[0]["headRefName"] = gb.gizmo_feature.BRANCH_PREFIX + "0123456789-x"
+        self.push(11)
+        self.review(tgr.FAIL)
+        item = next(i for i in self.brief()["items"] if i["id"] == "pr-11")
+        self.assertEqual((item["kind"], item["where"]), ("pr_failed", "phone"))
+        self.assertIn("close #11, or leave it open", item["action"])
 
     def test_problems_appear_once_room_allows(self):
         report = self.brief(pulls=[])

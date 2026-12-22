@@ -4,6 +4,7 @@
   gizmo_feature.py approve SOURCE_ID [--auto-merge]  queue a feature request saved in the workspace
   gizmo_feature.py approve-bet SOURCE_ID [--auto-merge]  queue a bet: a larger piece of work, planned into steps
   gizmo_feature.py approve-plan BET                    build a plan the checks cut short, or resume a stopped bet
+  gizmo_feature.py replan BET                          plan a bet again from the text already approved
   gizmo_feature.py withdraw ID                         take a request or a bet off the queue (its feature or bet ID)
   gizmo_feature.py run [--no-publish]                  one pass, hourly from launchd: plan a bet or build a request
   gizmo_feature.py status                              the queue, bets, sessions today, caps and attempts
@@ -38,14 +39,18 @@ output. Each specification holds only product specification, is privacy-checked,
 feature/requests/ as a request of its own, marked with its bet and step; a step's ID is drawn from the bet, its
 position and its text (step_id), so it never collides with a single request or another step. A specification
 that fails the check, or repeats an earlier one, is dropped and reported, and the bet waits for
-`approve-plan` (or a new `approve-bet`, which plans it again). Steps are built in order through the same
-builder, checks, labels and review as any request: a step is queued only after the step before it merged. A
-step that is not built or not published, whose pull request is closed unmerged, or whose review failed
-MAX_REVIEW_FAILS times stops the bet.
+`approve-plan` (or `replan BET`, which plans it again). Steps are built in order through the same builder,
+checks, labels and review as any request: a step is queued only after the step before it merged. A step that
+is not built or not published, whose pull request is closed unmerged, or whose review failed on its current
+head stops the bet at once: nothing revises a feature pull request, so a failed review is the owner's decision
+(close it, or fix and push, then `approve-plan`), and the brief says so. A bet's ID is random, drawn at its
+first approval and kept in feature/state.json, so the public pull requests that name it reveal nothing about
+its text; approving the same text again keeps its ID.
 
 The local record is not the truth about a pull request: GitHub is, and the review gate's records on this
-machine are the truth about its reviews. `reconcile` brings every step's stored status in line with them
-(merged, closed or open, and the gate's latest verdict on the pull request's current head) and is the one
+machine are the truth about its reviews, read only through gizmo_fix.Fixer.review_of, which follows the gate's
+own layout. `reconcile` brings every step's stored status in line with them (merged, closed or open, and the
+gate's verdict on the pull request's current head) and is the one
 function that `run`, `approve-plan`, `approve-bet` and the brief (gizmo_brief.py) go through before anything
 can start a session or tell the owner what to do. A stored status is never overwritten by a weaker one
 (STRENGTH: merged, then an open pull request, then the rest), and a step whose text is already merged, or
@@ -61,6 +66,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import subprocess
 import sys
 import tempfile
@@ -85,7 +91,6 @@ SETTINGS_NAME = "settings.json"
 BET_TYPE = "bet"
 MAX_BET_CHARS = 40000
 MAX_STEPS = 6
-MAX_REVIEW_FAILS = 2
 SUCCESS = re.compile(r"^[ \t]*(?:#+[ \t]*)?success\b", re.I | re.M)  # how the owner would know it worked
 DSN_ENV = "GIZMO_POSTGRES_DSN"
 MAX_REQUEST_CHARS = 20000
@@ -222,19 +227,6 @@ def pr_number(request):
     return (request.get("attempts") or [{}])[-1].get("pr")
 
 
-def review_of_head(review_state, head):
-    """The review gate's latest verdict on exactly this head (review/state.json), or None."""
-    found = [r for r in ((review_state or {}).get("reviews") or {}).values()
-             if isinstance(r, dict) and head and r.get("head") == head]
-    return max(found, key=lambda r: str(r.get("at") or ""))["verdict"] if found else None
-
-
-def failed_reviews(review_rows, number):
-    """How many times the review gate failed this pull request (review/review-log.jsonl)."""
-    return sum(1 for row in review_rows
-               if row.get("event") == "reviewed" and row.get("pr") == number and row.get("verdict") == "fail")
-
-
 def adopt_twins(state):
     """The same text is the same work: a step whose text is merged, or has an open pull request, in any bet
     takes that status and that pull request, so it is never built again. Returns whether anything changed."""
@@ -254,18 +246,17 @@ def adopt_twins(state):
                                                               "outcome": twin["status"]}]
         if twin.get("review") is not None:
             request["review"] = dict(twin["review"])
-        if "fails_seen" in twin:
-            request["fails_seen"] = twin["fails_seen"]
         changed = True
     return changed
 
 
-def reconcile(state, pulls, pr_state, review_state, review_rows):
+def reconcile(state, pulls, pr_state, review_of):
     """Bring every bet step's stored status in line with GitHub and the review gate, in place. `pulls` are the
     open pull requests (with headRefOid), `pr_state(number)` says MERGED, CLOSED, OPEN or None (unknown: the
-    status stays). A merged step stays merged; an open or closed one follows GitHub. Each step with a pull request
-    also records the gate's latest verdict on its current head and how often the gate failed it. Then
-    adopt_twins. Returns whether anything changed."""
+    status stays), and `review_of(pr)` is gizmo_fix.Fixer.review_of: the gate's own record for the pull
+    request's current head. A merged step stays merged; an open or closed one follows GitHub, and an open one
+    records the gate's verdict on its current head (None until the gate reviews it). Then adopt_twins. Returns
+    whether anything changed."""
     open_prs = {p.get("number"): p for p in pulls}
     known, changed = {}, False
     for request in state["requests"].values():
@@ -276,8 +267,8 @@ def reconcile(state, pulls, pr_state, review_state, review_rows):
             pr = open_prs.get(number)
             github = "OPEN" if pr is not None else pr_state(number)
             head = (pr or {}).get("headRefOid")
-            known[number] = (github, {"head": head, "verdict": review_of_head(review_state, head),
-                                      "failed": failed_reviews(review_rows, number)})
+            verdict = (review_of(pr) or {}).get("verdict") if pr is not None else None
+            known[number] = (github, {"head": head, "verdict": verdict})
         github, review = known[number]
         status = GITHUB_STATUS.get(github)
         if status and status != request["status"]:
@@ -295,8 +286,10 @@ def advance_bets(state, at):
     events, each with the note for the owner."""
     changed, events = False, []
 
-    def stop(bet, reason):
-        bet.update(status="stopped", stop_reason=reason, stopped_at=at.isoformat())
+    def stop(bet, reason, request, cause):
+        bet.update(status="stopped", stop_reason=reason, stopped_at=at.isoformat(),
+                   stopped_step={"step": request.get("step"), "feature": request.get("feature"),
+                                 "pr": pr_number(request), "cause": cause})
         events.append({"event": "bet_stopped", "bet": bet["bet"], "reason": reason,
                        "note": f"Bet {bet['bet']} stopped: {reason}"})
 
@@ -312,16 +305,14 @@ def advance_bets(state, at):
                 request.update(status="approved", approved_at=at.isoformat())
                 changed = True
             elif status == "pr":
-                review = request.get("review") or {}
-                fails = review.get("failed", 0) - request.get("fails_seen", 0)
-                if fails >= MAX_REVIEW_FAILS and review.get("verdict") != "pass":
-                    stop(bet, f"step {step}: review of #{pr_number(request)} failed {fails} times")
+                if (request.get("review") or {}).get("verdict") == "fail":  # nothing revises it: the owner decides
+                    stop(bet, f"step {step}: review of #{pr_number(request)} failed", request, "review_failed")
                     changed = True
             elif status == "closed":
-                stop(bet, f"step {step}: #{pr_number(request)} was closed without merging")
+                stop(bet, f"step {step}: #{pr_number(request)} was closed without merging", request, "closed")
                 changed = True
             elif status != "approved":
-                stop(bet, f"step {step}: {str(status).replace('_', ' ')}")
+                stop(bet, f"step {step}: {str(status).replace('_', ' ')}", request, "not_published")
                 changed = True
             break
         else:
@@ -441,26 +432,6 @@ class Builder(gizmo_fix.Fixer):
             return json.loads(self.gh("pr", "view", str(number), "--repo", REPOSITORY, "--json", "state"))["state"]
         except (subprocess.CalledProcessError, OSError, ValueError, KeyError, TypeError):
             return None
-
-    def review_records(self):
-        """The review gate's records on this machine: its state (a verdict per reviewed head) and its log rows."""
-        try:
-            review_state = json.loads((self.root / "review" / "state.json").read_text())
-        except (OSError, ValueError):
-            review_state = {}
-        try:
-            lines = (self.root / "review" / "review-log.jsonl").read_text().splitlines()
-        except OSError:
-            lines = []
-        rows = []
-        for line in lines:
-            try:
-                row = json.loads(line)
-            except ValueError:
-                continue
-            if isinstance(row, dict):
-                rows.append(row)
-        return review_state if isinstance(review_state, dict) else {}, rows
 
     # ---- the request -------------------------------------------------------------------------------------
     def read_request(self, source_id):
@@ -760,8 +731,7 @@ def refresh(builder, state, pulls=None):
     if pulls is None:
         tracked = any(r.get("bet") and r.get("status") in ("pr", "closed") for r in state["requests"].values())
         pulls = builder.pull_requests() if tracked else []
-    review_state, review_rows = builder.review_records()
-    return reconcile(state, pulls, builder.pr_state, review_state, review_rows)
+    return reconcile(state, pulls, builder.pr_state, builder.review_of)
 
 
 def settle(builder, state, pulls, at):
@@ -845,10 +815,24 @@ def approve(builder, source_id, auto_merge=False):
     return builder.log("approved", feature=feature, source=source_id, auto_merge=auto_merge)
 
 
+def queue_bet(builder, state, bet_id, fields):
+    """Queue a bet for the planner. Planning a bet again withdraws its steps that are still queued, after
+    reconcile; a step that merged stays merged and is not built again if the new plan repeats it, and a step's
+    open pull request stays tracked, so a new plan that repeats it waits for it."""
+    refresh(builder, state)
+    earlier = state["bets"].get(bet_id, {})
+    for feature in earlier.get("steps", []):
+        request = state["requests"].get(feature) or {}
+        if request.get("status") in ("planned", "approved"):
+            request["status"] = "withdrawn"
+    state["bets"][bet_id] = {"bet": bet_id, **fields, "approved_at": builder.clock().isoformat(),
+                             "status": "approved", "steps": [], "dropped": [],
+                             "plan_runs": earlier.get("plan_runs", [])}
+
+
 def approve_bet(builder, source_id, auto_merge=False):
-    """Queue a saved bet for the planner, pinned by the SHA-256 of its text. Approving a bet again plans it
-    again: its steps that are still queued are withdrawn after reconcile; a step that merged stays merged and is
-    not built again if the new plan repeats it, and a step's open pull request is left to the owner."""
+    """Queue a saved bet for the planner, pinned by the SHA-256 of its text, under a random ID (the same one
+    when the same text was approved before). Approving a bet again plans it again (queue_bet)."""
     match = builder.read_request(source_id)
     reasons = request_problems(match, source_id, kind=BET_TYPE, limit=MAX_BET_CHARS)
     if reasons:
@@ -859,35 +843,50 @@ def approve_bet(builder, source_id, auto_merge=False):
         return builder.log("refused", source=source_id, reasons=["privacy check: " + ", ".join(
             f"line {f['line']} {f['rule']}" for f in findings[:5])])
     digest = hashlib.sha256(text.encode()).hexdigest()
-    bet_id = digest[:10]
     with builder.locked() as locked:
         if not locked:
             return builder.log("busy")
         state = builder.state()
+        bet_id = next((b["bet"] for b in state["bets"].values() if b.get("content_sha256") == digest), None)
+        while bet_id is None or (bet_id in state["bets"] and state["bets"][bet_id].get("content_sha256") != digest):
+            bet_id = secrets.token_hex(5)  # reveals nothing about the text; the public PRs name it
         path = builder.bet_path(bet_id)
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         path.write_text(text)
         path.chmod(0o600)
-        refresh(builder, state)
-        earlier = state["bets"].get(bet_id, {})
-        for feature in earlier.get("steps", []):
-            request = state["requests"].get(feature) or {}
-            if request.get("status") in ("planned", "approved"):
-                request["status"] = "withdrawn"
-            elif request.get("status") == "pr":  # approving again is a fresh go-ahead: earlier failures are seen
-                request["fails_seen"] = (request.get("review") or {}).get("failed", 0)
-        state["bets"][bet_id] = {"bet": bet_id, "source_id": source_id, "content_sha256": digest,
-                                 "approved_at": builder.clock().isoformat(), "auto_merge": auto_merge,
-                                 "status": "approved", "steps": [], "dropped": [],
-                                 "plan_runs": earlier.get("plan_runs", [])}
+        queue_bet(builder, state, bet_id, {"source_id": source_id, "content_sha256": digest,
+                                           "auto_merge": auto_merge})
         builder.save(state)
     return builder.log("bet_approved", bet=bet_id, source=source_id, auto_merge=auto_merge)
+
+
+def replan(builder, bet_id):
+    """Plan a bet again from the text the owner already approved and pinned, without reading the workspace."""
+    with builder.locked() as locked:
+        if not locked:
+            return builder.log("busy")
+        state = builder.state()
+        bet = state["bets"].get(bet_id)
+        if bet is None:
+            return builder.log("unknown", bet=bet_id)
+        if bet.get("status") in ("approved", "withdrawn", "done"):
+            return builder.log("refused", bet=bet_id, reasons=[f"the bet is {bet.get('status')}"])
+        try:
+            builder.bet_text(bet)
+        except OSError:
+            return builder.log("refused", bet=bet_id, reasons=["the pinned text is missing or changed; approve the "
+                                                               "bet's input again"])
+        queue_bet(builder, state, bet_id, {k: bet[k] for k in ("source_id", "content_sha256", "auto_merge")
+                                           if k in bet})
+        builder.save(state)
+    return builder.log("bet_approved", bet=bet_id, replan=True)
 
 
 def approve_plan(builder, bet_id):
     """Build a plan whose dropped specifications the owner has seen, with the specifications that passed; or
     resume a stopped bet. After reconcile, a merged step stays merged, a step whose pull request is open waits
-    for it (and its earlier failed reviews no longer count), and every other step is planned again."""
+    for it, and every other step is planned again. Refused while a step's pull request still fails review on
+    its current head: resuming would only stop the bet again, so the owner pushes a fix (or closes it) first."""
     with builder.locked() as locked:
         if not locked:
             return builder.log("busy")
@@ -899,15 +898,18 @@ def approve_plan(builder, bet_id):
             return builder.log("refused", bet=bet_id, reasons=[f"the bet is {bet.get('status')}, not waiting for "
                                                                "approval of its plan"])
         refresh(builder, state)
+        failing = [state["requests"][f] for f in bet["steps"] if (state["requests"].get(f) or {}).get("status") == "pr"
+                   and (state["requests"][f].get("review") or {}).get("verdict") == "fail"]
+        if failing:
+            builder.save(state)
+            return builder.log("refused", bet=bet_id, reasons=[
+                f"the review of #{pr_number(failing[0])} failed on its current head; push a fix or close it first"])
         for feature in bet["steps"]:
             request = state["requests"].get(feature) or {}
-            if not request:
-                continue
-            if request.get("status") == "pr":
-                request["fails_seen"] = (request.get("review") or {}).get("failed", 0)
-            elif not strength(request.get("status")):
+            if request and not strength(request.get("status")):
                 request.update(status="planned", approved_at=None)
         bet.pop("stop_reason", None)
+        bet.pop("stopped_step", None)
         bet.update(status="building", plan_approved_at=builder.clock().isoformat())
         builder.save(state)
     return builder.log("plan_approved", bet=bet_id, steps=len(bet["steps"]))
@@ -951,6 +953,7 @@ def main(argv=None):
     betting.add_argument("--auto-merge", action="store_true",
                          help="let the review gate merge each step built in full; by default the owner merges")
     sub.add_parser("approve-plan").add_argument("bet")
+    sub.add_parser("replan", help="plan a bet again from its pinned text").add_argument("bet")
     withdrawing = sub.add_parser("withdraw")
     withdrawing.add_argument("feature", help="a feature ID or a bet ID")
     ran = sub.add_parser("run")
@@ -965,6 +968,8 @@ def main(argv=None):
         return 0 if row["event"] == "approved" else 1
     if args.command == "approve-bet":
         return 0 if approve_bet(builder, args.source_id, auto_merge=args.auto_merge)["event"] == "bet_approved" else 1
+    if args.command == "replan":
+        return 0 if replan(builder, args.bet)["event"] == "bet_approved" else 1
     if args.command == "approve-plan":
         return 0 if approve_plan(builder, args.bet)["event"] == "plan_approved" else 1
     if args.command == "withdraw":
