@@ -84,7 +84,24 @@ def _json(path, default):
     return value if isinstance(value, dict) else default
 
 
-def bet_items(feature_state):
+DROPPED = (("privacy check", "failed the privacy check"), ("it repeats", "repeated an earlier one"),
+           ("", "were empty or too long"))  # a dropped specification's reason, by its fixed template
+
+
+def dropped_reason(dropped, total):
+    counts = {}
+    for entry in dropped:
+        first = next(iter(entry.get("reasons") or [""]), "")
+        label = next(label for prefix, label in DROPPED if first.startswith(prefix))
+        counts[label] = counts.get(label, 0) + 1
+    return (f"{len(dropped)} of {total} planned specifications were dropped: "
+            + ", ".join(f"{n} {label}" for label, n in counts.items()))
+
+
+def bet_items(feature_state, unknown=None, at=None):
+    """`unknown` maps each step pull request GitHub couldn't be read for to its last successful read; `at` is the
+    time of this read, so a failed review counts only when it was read for the current pull request now."""
+    unknown = unknown or {}
     items = []
     requests = feature_state.get("requests") or {}
     for bet in (feature_state.get("bets") or {}).values():
@@ -95,7 +112,7 @@ def bet_items(feature_state):
             dropped = len(bet.get("dropped") or [])
             items.append({"id": f"bet-{bet_id}", "kind": "plan_waiting", "subject": bet_id, "where": "computer",
                           "at": bet.get("approved_at"),
-                          "reason": f"{dropped} of {dropped + len(steps)} planned specifications failed the checks",
+                          "reason": dropped_reason(bet.get("dropped") or [], dropped + len(steps)),
                           "action": f"build the other {len(steps)}: `gizmo_feature.py approve-plan {bet_id}`; "
                                     f"or `withdraw {bet_id}`"})
         elif status == "stopped":
@@ -105,7 +122,15 @@ def bet_items(feature_state):
                     "action": f"resume: `gizmo_feature.py approve-plan {bet_id}`; or `withdraw {bet_id}`"}
             stopped = bet.get("stopped_step") or {}
             request, number = requests.get(stopped.get("feature")) or {}, stopped.get("pr")
-            if request.get("status") == "pr" and (request.get("review") or {}).get("verdict") == "fail":
+            fact = gizmo_feature.github_fact(request) or {}
+            if request.get("status") == "pr" and number in unknown:
+                as_of = unknown[number] or "never"
+                item.update(pr=number, reason=item["reason"] + f"; #{number} could not be read now (its state is as of "
+                                                               f"{as_of}, the last successful read)",
+                            action=f"look at #{number} on GitHub, then resume with `gizmo_feature.py approve-plan "
+                                   f"{bet_id}`; or `withdraw {bet_id}`")
+            elif request.get("status") == "pr" and fact.get("verdict") == "fail" and at is not None \
+                    and fact.get("read_at") == at.isoformat():
                 item.update(where="phone", pr=number, action=(
                     f"from a phone: close #{number}, or leave it open; at the computer: fix it and push to "
                     f"#{number}, then `gizmo_feature.py approve-plan {bet_id}`"))
@@ -163,7 +188,7 @@ def pr_items(pulls, review_of, listed=()):
             reason, action = "no agent-ready label, so not reviewed", f"merge or close #{number}"
         items.append({"id": question["id"], "kind": kind, "subject": number, "title": question.get("title") or "",
                       "where": "computer" if computer else "phone", "at": question.get("asked_at"), "reason": reason,
-                      "action": action})
+                      "action": action, "head": pr.get("headRefOid")})
     return items
 
 
@@ -180,8 +205,15 @@ def problem_items(fix_state, triage, ledger):
 
 
 def recommendation(item, predictions):
-    """The judge's latest prediction for the item, labelled as a prediction, or None. Never its reasoning."""
+    """The judge's latest prediction for the item, labelled as a prediction, or None. Never its reasoning.
+
+    A prediction about a pull request was true of one head and one kind of decision: it is shown only when it
+    records both and both match the item now. The judge's rows record neither today, so pull request items carry
+    no recommendation. A problem's question ID already names the fixer run it was asked about."""
     found = [p for p in predictions if p.get("question") == item["id"]]
+    if item["kind"].startswith("pr_"):
+        found = [p for p in found if p.get("head") and p.get("head") == item.get("head")
+                 and p.get("kind") == item["kind"]]
     if not found:
         return None
     latest = found[-1]
@@ -244,19 +276,21 @@ class Brief:
         """The review gate's own record for the pull request's current head: the fixer's reader, read only."""
         return gizmo_fix.Fixer(root=self.root, clock=self.clock).review_of(pr)
 
-    def feature_state(self, pulls):
-        """feature/state.json as the feature lane would see it now: reconciled and advanced on a copy, never saved."""
+    def feature_state(self, pulls, at):
+        """feature/state.json as the feature lane would see it now: reconciled and advanced on a copy, never saved.
+        Returns it and the step pull requests GitHub couldn't be read for, with their last successful read."""
         state = copy.deepcopy(_json(self.root / "feature" / "state.json", {}))
         state["requests"] = state.get("requests") if isinstance(state.get("requests"), dict) else {}
         state["bets"] = state.get("bets") if isinstance(state.get("bets"), dict) else {}
-        gizmo_feature.reconcile(state, pulls, self.pr_state, self.review_of)
-        gizmo_feature.advance_bets(state, self.clock())
-        return state
+        _, unknown = gizmo_feature.reconcile(state, pulls, self.pr_state, self.review_of, at)
+        gizmo_feature.advance_bets(state, at, unknown)
+        return state, unknown
 
     def gather(self):
         root = self.root
-        pulls = self.pull_requests()
-        items = bet_items(self.feature_state(pulls))
+        pulls, at = self.pull_requests(), self.clock()
+        state, self.unknown = self.feature_state(pulls, at)
+        items = bet_items(state, self.unknown, at)
         items += pr_items(pulls, self.review_of, {i["pr"] for i in items if i.get("pr") is not None})
         items += problem_items(_json(root / "fix" / "state.json", {}), _json(root / "problems" / "state.json", {}),
                                root / "fix" / "ledger")
@@ -273,6 +307,7 @@ class Brief:
             counts[item["kind"]] = counts.get(item["kind"], 0) + 1
         return {"generated_at": self.clock().isoformat(timespec="seconds"), "items": shown,
                 "more": len(items) - len(shown), "counts": counts, "github": self.github,
+                "unknown": [{"pr": n, "as_of": as_of} for n, as_of in sorted(self.unknown.items())],
                 "default_proceed": default_proceed(_json(self.root / "brief" / SETTINGS_NAME, {}))}
 
 
@@ -299,6 +334,9 @@ def as_markdown(report):
         lines.append(f"{report['more']} more not shown.")
     if not report["github"]:
         lines.append("Pull requests were not read (--no-github).")
+    for entry in report.get("unknown") or []:
+        lines.append(f"GitHub could not be read for #{entry['pr']}; what this brief says of it is as of "
+                     f"{entry['as_of'] or 'no successful read'}.")
     lines.append("Nothing proceeds without your answer.")
     return "\n".join(lines).rstrip() + "\n"
 

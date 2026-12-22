@@ -19,6 +19,14 @@ Items are ordered by kind as listed (halted work first, then work ready to ship,
 oldest first within a kind. At most 5 are shown; the rest are counted. The PR and problem sources are the
 same ones the decision judge asks about, so where `judge/predictions.jsonl` has a prediction for an item, it
 is shown as the recommendation and labelled as the judge's prediction, never its reasoning or citations.
+A prediction is a fact about one pull request at one head and one kind of decision: on a PR item it is shown
+only when the prediction records the head and the kind and both match the item now. The judge's rows record
+neither today (they would need `head` and `kind`, a change to `tools/gizmo_judge.py`), so PR items carry no
+recommendation; a problem's question ID already names the fixer run it was asked about.
+
+Unknown is never a state. When GitHub can't be read for a bet step's pull request (offline, `--no-github`, a
+failed lookup), the brief decides nothing on it and says, for each such pull request, that what it says is as
+of the last successful read, with its time.
 
 The brief carries identifiers, titles of public pull requests, counts and reasons built from fixed
 templates. It never carries record content, bet or request text, pull request bodies, fixer reports, judge

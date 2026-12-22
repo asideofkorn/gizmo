@@ -42,6 +42,10 @@ class BetBuilder(FakeBuilder):
         self.next_pr = 60
         self.current = None
         self.gate = Gate(self)
+        self.hidden, self.lookup_fails = set(), False  # GitHub's list misses these; `gh pr view` fails
+
+    def pull_requests(self):
+        return [p for p in self.pulls if p["number"] not in self.hidden]
 
     def text_findings(self, texts):
         return [{"file": "text-0.md", "line": 1, "rule": "private-term"}] if any(map(self.flagged, texts)) else []
@@ -55,7 +59,7 @@ class BetBuilder(FakeBuilder):
         return self.planner_output
 
     def pr_state(self, number):
-        return self.states.get(number, "OPEN")
+        return None if self.lookup_fails else self.states.get(number, "OPEN")
 
     def prepare(self, request, workdir, branch):
         self.current = request["feature"]
@@ -121,15 +125,15 @@ class Gate(tgr.FakeGate):
 class FakeBrief(gb.Brief):
     """The brief, reading the same faked GitHub as the builder."""
 
-    def __init__(self, builder):
-        super().__init__(root=builder.root, clock=builder.clock)
+    def __init__(self, builder, github=True):
+        super().__init__(root=builder.root, clock=builder.clock, github=github)
         self.b = builder
 
     def pull_requests(self):
-        return self.b.pulls
+        return self.b.pull_requests() if self.github else []
 
     def pr_state(self, number):
-        return self.b.pr_state(number)
+        return self.b.pr_state(number) if self.github else None
 
 
 def committed(feature):
@@ -298,7 +302,7 @@ class Building(Base):
         bet = self.bet()
         self.assertEqual((bet["status"], bet["stop_reason"]), ("stopped", f"step 1: review of #{number} failed"))
         self.assertEqual(bet["stopped_step"], {"step": 1, "feature": FEATURES[0], "pr": number,
-                                               "cause": "review_failed"})
+                                               "head": self.b.pr(number)["headRefOid"], "cause": "review_failed"})
         self.assertTrue(any(f"review of #{number} failed" in n for n in self.b.notes))
 
     def test_an_unpinned_planner_session_counts_as_failed(self):
@@ -348,6 +352,16 @@ NOT_BUILT = ([], ["ping"], ["ping"], ["pong"], ["ping"], [])  # step 1 was not b
 
 class Steps(Base):
     """A bet whose step 1 has a pull request, and what then happens to it, reviewed by the real gate."""
+
+    def setUp(self):
+        super().setUp()
+        # The decision judge predicted "merge" for the first pull requests, as its rows are written today: once per
+        # pull request, with no head and no kind. The brief must never show them on a later state.
+        folder = self.b.root / "judge"
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "predictions.jsonl").write_text("".join(
+            json.dumps({"question": f"pr-{n}", "verdict": "decide", "answer": "merge", "run": f"jd-{n}"}) + "\n"
+            for n in (61, 62, 63)))
 
     def building(self):
         self.approve()
@@ -420,11 +434,29 @@ class Steps(Base):
     def brief_items(self):
         return {i["id"]: i for i in FakeBrief(self.b).gather()}
 
+    def check_consistent(self, items):
+        """No item recommends or offers what contradicts its own stated state: a phone action to close a pull
+        request because its review failed only when the real gate's verdict on its current head is a fail; a held
+        item only on a pass; no judge prediction on a pull request item made for another head or kind."""
+        verdicts = self.verdicts()
+        for item in items.values():
+            if "review" in item["action"] and "from a phone: close #" in item["action"] or item["kind"] == "pr_failed":
+                number = item.get("pr", item["subject"])
+                self.assertEqual(verdicts.get(number), "fail", item)
+            if item["kind"] == "pr_held":
+                self.assertEqual(verdicts.get(item["subject"]), "pass", item)
+            if item["kind"].startswith("pr_") and item.get("recommendation"):
+                self.fail(f"a pull request item carried a prediction made for no particular head: {item}")
+            self.assertNotIn("Recommendation: merge", gb.as_markdown({"generated_at": "x", "items": [item], "more": 0,
+                                                                     "github": True}) if item["kind"] == "pr_failed"
+                             else "")
+
     def check_brief(self):
         """The brief says what the state says, after the same reconcile."""
         state = self.b.state()
         bet = state["bets"][BET_ID]
         items = self.brief_items()
+        self.check_consistent(items)
         item = items.get(f"bet-{BET_ID}")
         self.assertEqual(item is not None and item["kind"] == "bet_stopped", bet["status"] == "stopped", items)
         if item is not None and bet["status"] == "stopped":
@@ -444,16 +476,23 @@ class Steps(Base):
         """The real gate's verdict on each open pull request's current head, read the fixer's way."""
         return {p["number"]: (self.b.review_of(p) or {}).get("verdict") for p in self.b.pulls}
 
+    def facts(self):
+        """The state without the times of reads, which change on every run and are not progress."""
+        state = self.b.state()
+        for request in state["requests"].values():
+            (request.get("github") or {}).pop("read_at", None)
+        return json.dumps(state, sort_keys=True)
+
     def check_never_silent(self):
         """Once the gate has reviewed what is open, either a run makes progress or the brief has an item for
         the bet or the pull request it waits on. No bet waits on something that will never happen in silence."""
         for _ in self.b.pulls:
             self.b.review("pass")
-        before, calls = json.dumps(self.b.state(), sort_keys=True), len(self.b.calls)
+        before, calls = self.facts(), len(self.b.calls)
         items = self.brief_items()
         self.next_day()
         gft.run(self.b)
-        progressed = json.dumps(self.b.state(), sort_keys=True) != before or len(self.b.calls) != calls
+        progressed = self.facts() != before or len(self.b.calls) != calls
         state = json.loads(before)
         bet = state["bets"][BET_ID]
         waiting_on = [gft.pr_number(state["requests"][f]) for f in bet["steps"]
@@ -520,6 +559,122 @@ class StateTable(Steps):
         self.assertEqual(self.b.built().count("pong"), 1)
 
 
+READS = ("readable", "list_misses_it", "lookup_fails", "no_github")
+
+
+class Rebuilt(Steps):
+    """A step whose pull request was closed, resumed and built again as a new pull request, crossed with whether
+    GitHub can be read for the new one. Nothing about the old pull request is ever read as true of the new one,
+    and nothing is decided on what couldn't be read."""
+
+    def rebuilt(self):
+        old = self.stopped()
+        self.b.close(old)
+        self.assertEqual(gft.approve_plan(self.b, BET_ID)["event"], "plan_approved")
+        self.next_day()
+        new = self.build_next(FEATURES[0])
+        self.assertNotEqual(new, old)
+        request = self.b.state()["requests"][FEATURES[0]]
+        self.assertNotIn("github", request)  # everything about #old went in the same write as #new
+        return old, new
+
+    def test_rebuild_after_close(self):
+        for read in READS:
+            with self.subTest(read=read):
+                self.setUp()
+                old, new = self.rebuilt()
+                self.next_day()
+                gft.run(self.b)  # one successful read of #new, unreviewed
+                as_of = self.b.state()["requests"][FEATURES[0]]["github"]["read_at"]
+                notes = list(self.b.notes)
+                if read in ("list_misses_it", "lookup_fails"):
+                    self.b.hidden.add(new)
+                    self.b.lookup_fails = read == "lookup_fails"
+                saved = self.facts()
+                self.next_day()
+                gft.run(self.b)
+                self.assertEqual((self.bet()["status"], self.b.notes), ("building", notes))
+                if read in ("list_misses_it", "lookup_fails"):
+                    self.assertEqual(self.facts(), saved)  # nothing changed on what couldn't be read
+                as_of = self.b.state()["requests"][FEATURES[0]]["github"]["read_at"]  # the last successful read
+                brief = FakeBrief(self.b, github=read != "no_github")
+                items = {i["id"]: i for i in brief.gather()}
+                self.assertNotIn(f"bet-{BET_ID}", items)  # nothing says #new failed
+                for item in items.values():
+                    self.assertNotIn(f"close #{new}", item["action"])
+                report = brief.brief()
+                if read == "readable":
+                    self.assertEqual(report["unknown"], [])
+                elif read == "list_misses_it" and self.b.pr_state(new) == "OPEN":
+                    self.assertEqual([u["pr"] for u in report["unknown"]], [new])
+                else:
+                    self.assertEqual(report["unknown"], [{"pr": new, "as_of": as_of}])
+                    self.assertIn(f"GitHub could not be read for #{new}; what this brief says of it is as of {as_of}",
+                                  gb.as_markdown(report))
+
+    def test_a_failed_review_of_the_new_pr_stops_the_bet_only_once_read(self):
+        old, new = self.rebuilt()
+        self.b.review("fail")
+        self.b.hidden.add(new)
+        self.b.lookup_fails = True
+        self.next_day()
+        gft.run(self.b)
+        self.assertEqual(self.bet()["status"], "building")  # the fail is real, but it wasn't read
+        self.b.hidden.clear()
+        self.b.lookup_fails = False
+        self.next_day()
+        gft.run(self.b)
+        self.assertEqual(self.bet()["stop_reason"], f"step 1: review of #{new} failed")
+        item = self.brief_items()[f"bet-{BET_ID}"]
+        self.assertIn(f"close #{new}", item["action"])
+        self.assertIsNone(item["recommendation"])
+
+    def test_a_judge_prediction_from_an_earlier_head_or_kind_is_never_shown(self):
+        old, new = self.rebuilt()
+        head = self.b.pr(new)["headRefOid"]
+        with open(self.b.root / "judge" / "predictions.jsonl", "a") as handle:
+            for row in ({"head": head, "kind": "pr_held"}, {"head": "head0001", "kind": "pr_failed"}):
+                handle.write(json.dumps({"question": f"pr-{new}", "verdict": "decide", "answer": "merge", **row}) + "\n")
+        gft.withdraw(self.b, BET_ID)
+        self.b.review("fail")  # #new is now a failed feature PR with no bet to name it
+        item = self.brief_items()[f"pr-{new}"]
+        self.assertEqual((item["kind"], item["recommendation"]), ("pr_failed", None))
+        self.check_consistent(self.brief_items())
+
+    def test_no_publish_runs_tell_nobody_and_a_real_run_tells_once(self):
+        self.building()
+        self.b.review("fail")
+        notes, saved = list(self.b.notes), (self.b.folder / "state.json").read_text()
+        for _ in range(3):
+            self.next_day()
+            gft.run(self.b, publish=False)
+        self.assertEqual((self.b.notes, (self.b.folder / "state.json").read_text()), (notes, saved))
+        self.next_day()
+        gft.run(self.b)
+        self.next_day()
+        gft.run(self.b)
+        self.assertEqual(len([n for n in self.b.notes if "stopped" in n]), 1)
+        self.assertEqual(len(self.bet()["notified"]), 1)
+
+    def test_withdraw_reconciles_first(self):
+        number = self.building()
+        self.b.close(number)  # closed on GitHub; our record still says open
+        self.assertEqual(gft.withdraw(self.b, FEATURES[0])["event"], "withdrawn")
+
+    def test_a_closed_step_is_not_looked_up_again(self):
+        number = self.building()
+        self.b.close(number)
+        self.next_day()
+        gft.run(self.b)
+        self.assertEqual(self.b.state()["requests"][FEATURES[0]]["status"], "closed")
+        looked = []
+        self.b.pr_state = lambda n: looked.append(n) or "CLOSED"
+        for _ in range(3):
+            self.next_day()
+            gft.run(self.b)
+        self.assertEqual(looked, [])
+
+
 class Reconcile(Steps):
     def test_resuming_after_the_owner_merged_the_stopped_step_builds_the_next_one(self):
         number = self.stopped()
@@ -558,7 +713,7 @@ class Reconcile(Steps):
         self.next_day()
         gft.run(self.b)
         self.assertEqual(self.bet()["status"], "building")
-        self.assertEqual(self.b.state()["requests"][FEATURES[0]]["review"]["verdict"], "pass")
+        self.assertEqual(self.b.state()["requests"][FEATURES[0]]["github"]["verdict"], "pass")
         self.assertEqual(self.brief_items()[f"pr-{number}"]["kind"], "pr_held")
 
     def test_a_failed_step_whose_branch_is_updated_with_the_same_diff_still_stops_the_bet(self):

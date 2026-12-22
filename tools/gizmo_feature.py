@@ -55,7 +55,9 @@ function that `run`, `approve-plan`, `approve-bet` and the brief (gizmo_brief.py
 can start a session or tell the owner what to do. A stored status is never overwritten by a weaker one
 (STRENGTH: merged, then an open pull request, then the rest), and a step whose text is already merged, or
 already has an open pull request, in any bet is that work and is never built again, whatever a replan
-returns. `run --no-publish` runs no planner session. At most PLANNER_DAILY_CAP planner
+returns. Every fact read about a pull request records its number, head and time and counts only for that pull
+request, read in the same pass; when GitHub can't be read, nothing is decided, saved or sent on its account.
+The owner is told each fact once, never from `run --no-publish`, which also runs no planner session. At most PLANNER_DAILY_CAP planner
 sessions per local day, counted from feature/plan-ledger/. The owner may change either daily cap in
 feature/settings.json (`builder_daily_cap`, `planner_daily_cap`), never above MAX_CAPS.
 """
@@ -244,52 +246,72 @@ def adopt_twins(state):
         request.update(status=twin["status"], same_as=twin["feature"])
         request["attempts"] = request.get("attempts", []) + [{"same_as": twin["feature"], "pr": pr_number(twin),
                                                               "outcome": twin["status"]}]
-        if twin.get("review") is not None:
-            request["review"] = dict(twin["review"])
+        if twin.get("github") is not None:
+            request["github"] = dict(twin["github"])  # facts about the twin's pull request, which is now this one's
         changed = True
     return changed
 
 
-def reconcile(state, pulls, pr_state, review_of):
-    """Bring every bet step's stored status in line with GitHub and the review gate, in place. `pulls` are the
-    open pull requests (with headRefOid), `pr_state(number)` says MERGED, CLOSED, OPEN or None (unknown: the
-    status stays), and `review_of(pr)` is gizmo_fix.Fixer.review_of: the gate's own record for the pull
-    request's current head. A merged step stays merged; an open or closed one follows GitHub, and an open one
-    records the gate's verdict on its current head (None until the gate reviews it). Then adopt_twins. Returns
-    whether anything changed."""
+def github_fact(request):
+    """What the last successful read said about this step's current pull request, or None. A fact read for another
+    pull request (an earlier one, before the step was rebuilt) never counts."""
+    fact = request.get("github")
+    return fact if fact and fact.get("pr") is not None and fact.get("pr") == pr_number(request) else None
+
+
+def reconcile(state, pulls, pr_state, review_of, at):
+    """Bring every bet step whose pull request is open in our records in line with GitHub and the review gate, in
+    place. `pulls` are the open pull requests (with headRefOid), `pr_state(number)` says MERGED, CLOSED, OPEN or
+    None, and `review_of(pr)` is gizmo_fix.Fixer.review_of: the gate's own record for the pull request's current
+    head. Each successful read is stored as the step's `github` fact: the pull request number, its state, its
+    head and the gate's verdict on that head (None until the gate reviews it), and when it was read.
+
+    Unknown is never a state. A pull request that isn't in the list and that `pr_state` can't place as merged or
+    closed was not read: its step keeps its status and its last fact, and its number is returned with the time of
+    that last read, so nothing stops, saves or notifies on its account. A closed step is final here (approve-plan
+    builds it again), so it is never looked up again. Then adopt_twins. Returns (changed, unknown)."""
     open_prs = {p.get("number"): p for p in pulls}
-    known, changed = {}, False
+    read, unknown, changed = {}, {}, False
     for request in state["requests"].values():
         number = pr_number(request)
-        if not request.get("bet") or request.get("status") not in ("pr", "closed") or number is None:
+        if not request.get("bet") or request.get("status") != "pr" or number is None:
             continue
-        if number not in known:
+        if number not in read:
             pr = open_prs.get(number)
-            github = "OPEN" if pr is not None else pr_state(number)
-            head = (pr or {}).get("headRefOid")
-            verdict = (review_of(pr) or {}).get("verdict") if pr is not None else None
-            known[number] = (github, {"head": head, "verdict": verdict})
-        github, review = known[number]
-        status = GITHUB_STATUS.get(github)
-        if status and status != request["status"]:
+            if pr is not None:
+                read[number] = {"pr": number, "state": "OPEN", "head": pr.get("headRefOid"),
+                                "verdict": (review_of(pr) or {}).get("verdict"), "read_at": at.isoformat()}
+            else:
+                github = pr_state(number)
+                read[number] = ({"pr": number, "state": github, "head": None, "verdict": None,
+                                 "read_at": at.isoformat()} if github in ("MERGED", "CLOSED") else None)
+        fact = read[number]
+        if fact is None:
+            unknown[number] = (github_fact(request) or {}).get("read_at")
+            continue
+        if request.get("github") != fact:
+            request["github"] = dict(fact)
+            changed = True
+        status = GITHUB_STATUS[fact["state"]]
+        if status != request["status"]:
             request["status"] = status
             changed = True
-        if github == "OPEN" and request.get("review") != review:
-            request["review"] = review
-            changed = True
-    return adopt_twins(state) or changed
+    return adopt_twins(state) or changed, unknown
 
 
-def advance_bets(state, at):
+def advance_bets(state, at, unknown=()):
     """Plain code, on reconciled state: queue each building bet's next step once the one before it merged, finish
-    bets whose steps all merged, and stop bets whose step failed. Returns whether the state changed and the
-    events, each with the note for the owner."""
+    bets whose steps all merged, and stop bets whose step failed. A step whose pull request is in `unknown` (not
+    read this pass) waits: nothing is decided on a fact that may be stale. A failed review counts only when it
+    was read for the step's current pull request in this pass. Returns whether the state changed and the events,
+    each with the note for the owner."""
     changed, events = False, []
 
     def stop(bet, reason, request, cause):
         bet.update(status="stopped", stop_reason=reason, stopped_at=at.isoformat(),
                    stopped_step={"step": request.get("step"), "feature": request.get("feature"),
-                                 "pr": pr_number(request), "cause": cause})
+                                 "pr": pr_number(request), "head": (github_fact(request) or {}).get("head"),
+                                 "cause": cause})
         events.append({"event": "bet_stopped", "bet": bet["bet"], "reason": reason,
                        "note": f"Bet {bet['bet']} stopped: {reason}"})
 
@@ -305,7 +327,9 @@ def advance_bets(state, at):
                 request.update(status="approved", approved_at=at.isoformat())
                 changed = True
             elif status == "pr":
-                if (request.get("review") or {}).get("verdict") == "fail":  # nothing revises it: the owner decides
+                fact = github_fact(request)
+                if pr_number(request) not in unknown and fact and fact.get("read_at") == at.isoformat() \
+                        and fact.get("verdict") == "fail":  # nothing revises it: the owner decides
                     stop(bet, f"step {step}: review of #{pr_number(request)} failed", request, "review_failed")
                     changed = True
             elif status == "closed":
@@ -726,19 +750,29 @@ def store_plan(builder, state, bet, run_id, result, texts, at):
         bet["status"] = "building"
 
 
-def refresh(builder, state, pulls=None):
-    """reconcile with this machine's view of GitHub and of the review gate. Returns whether anything changed."""
+def refresh(builder, state, pulls=None, at=None):
+    """reconcile with this machine's view of GitHub and of the review gate. Returns (changed, unknown)."""
     if pulls is None:
-        tracked = any(r.get("bet") and r.get("status") in ("pr", "closed") for r in state["requests"].values())
-        pulls = builder.pull_requests() if tracked else []
-    return reconcile(state, pulls, builder.pr_state, builder.review_of)
+        tracked = any(r.get("bet") and r.get("status") == "pr" for r in state["requests"].values())
+        try:
+            pulls = builder.pull_requests() if tracked else []
+        except (subprocess.CalledProcessError, OSError, ValueError):
+            pulls = []  # nothing read: every tracked pull request is unknown this pass
+    return reconcile(state, pulls, builder.pr_state, builder.review_of, at or builder.clock())
 
 
-def settle(builder, state, pulls, at):
-    """reconcile, then advance_bets, logging and telling the owner what happened. Returns whether it changed."""
-    changed = refresh(builder, state, pulls)
-    moved, events = advance_bets(state, at)
-    for event in events:
+def settle(builder, state, pulls, at, publish=True):
+    """reconcile, then advance_bets. When publishing, log and tell the owner each fact once (recorded on the bet,
+    saved with the change); a --no-publish run saves nothing and so tells nobody anything. Returns whether the
+    state changed."""
+    changed, unknown = refresh(builder, state, pulls, at)
+    moved, events = advance_bets(state, at, unknown)
+    for event in events if publish else []:
+        bet = state["bets"][event["bet"]]
+        key = f"{event['event']}@{bet.get('stopped_at') or bet.get('done_at')}"
+        if key in bet.get("notified", []):
+            continue
+        bet["notified"] = bet.get("notified", []) + [key]
         builder.notify(event.pop("note"))
         builder.log(event.pop("event"), **event)
     return changed or moved
@@ -755,7 +789,7 @@ def run(builder, publish=True):
         state = builder.state()
         pulls = builder.pull_requests() if state["requests"] or state["bets"] else []
         at = builder.clock()
-        if settle(builder, state, pulls, at) and publish:
+        if settle(builder, state, pulls, at, publish) and publish:
             builder.save(state)
         caps = builder.caps()
         unplanned = sorted((b for b in state["bets"].values() if b.get("status") == "approved"),
@@ -782,6 +816,8 @@ def run(builder, publish=True):
             stored = state["requests"][request["feature"]]
             stored["attempts"] = stored.get("attempts", []) + [{"at": at.isoformat(), "run": run_id, **result}]
             stored["status"] = result["outcome"]
+            for earlier in ("github", "same_as"):  # facts about an earlier pull request go in the same write
+                stored.pop(earlier, None)
             builder.save(state)
         return builder.log("attempted", feature=request["feature"], run=run_id, published=publish, **result)
 
@@ -897,9 +933,12 @@ def approve_plan(builder, bet_id):
         if bet.get("status") not in ("needs_approval", "stopped") or not bet.get("steps"):
             return builder.log("refused", bet=bet_id, reasons=[f"the bet is {bet.get('status')}, not waiting for "
                                                                "approval of its plan"])
-        refresh(builder, state)
-        failing = [state["requests"][f] for f in bet["steps"] if (state["requests"].get(f) or {}).get("status") == "pr"
-                   and (state["requests"][f].get("review") or {}).get("verdict") == "fail"]
+        at = builder.clock()
+        _, unknown = refresh(builder, state, at=at)
+        failing = [r for r in (state["requests"].get(f) or {} for f in bet["steps"])
+                   if r.get("status") == "pr" and pr_number(r) not in unknown
+                   and (github_fact(r) or {}).get("read_at") == at.isoformat()
+                   and (github_fact(r) or {}).get("verdict") == "fail"]
         if failing:
             builder.save(state)
             return builder.log("refused", bet=bet_id, reasons=[
@@ -908,6 +947,7 @@ def approve_plan(builder, bet_id):
             request = state["requests"].get(feature) or {}
             if request and not strength(request.get("status")):
                 request.update(status="planned", approved_at=None)
+                request.pop("github", None)
         bet.pop("stop_reason", None)
         bet.pop("stopped_step", None)
         bet.update(status="building", plan_approved_at=builder.clock().isoformat())
@@ -916,11 +956,12 @@ def approve_plan(builder, bet_id):
 
 
 def withdraw(builder, feature):
-    """Take a request, or a bet and its queued steps, off the queue."""
+    """Take a request, or a bet and its queued steps, off the queue, after reconcile."""
     with builder.locked() as locked:
         if not locked:
             return builder.log("busy")
         state = builder.state()
+        refresh(builder, state)
         if feature in state["bets"]:
             bet = state["bets"][feature]
             bet["status"] = "withdrawn"

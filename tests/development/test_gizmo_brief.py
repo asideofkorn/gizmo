@@ -110,7 +110,7 @@ class BriefTest(unittest.TestCase):
                                             "problem_handed_back": 2})
         items = {i["id"]: i for i in report["items"]}
         self.assertEqual(items["bet-bet0000001"]["reason"], "stopped at step 2: not built; 1 of 3 steps merged")
-        self.assertEqual(items["bet-bet0000002"]["reason"], "1 of 3 planned specifications failed the checks")
+        self.assertEqual(items["bet-bet0000002"]["reason"], "1 of 3 planned specifications were dropped: 1 failed the privacy check")
         self.assertEqual((items["pr-11"]["where"], items["pr-15"]["where"], items["pr-12"]["where"]),
                          ("phone", "computer", "phone"))
         self.assertEqual(items["pr-12"]["reason"], "no agent-ready label, so not reviewed")
@@ -148,13 +148,39 @@ class BriefTest(unittest.TestCase):
         self.assertEqual((problem["where"], problem["reason"]), ("computer", "the fixer reported: correct refusal"))
         self.assertEqual(problem["recommendation"]["text"], "the decision judge holds this for you")
 
+    def predict(self, **row):
+        with open(self.root / "judge" / "predictions.jsonl", "a") as handle:
+            handle.write(json.dumps({"verdict": "decide", "run": "jd-9", **row}) + "\n")
+
+    def items(self, pulls=None):
+        return {i["id"]: i for i in FakeBrief(self.root, self.pulls if pulls is None else pulls).gather()}
+
     def test_a_judge_prediction_is_the_recommendation_and_says_it_is_a_prediction(self):
-        item = next(i for i in self.brief()["items"] if i["id"] == "pr-11")
+        self.predict(question=f"problem-{SIG_B}-fx-2", answer="wontfix")
+        item = self.items()[f"problem-{SIG_B}-fx-2"]
         self.assertEqual((item["recommendation"]["answer"], item["recommendation"]["source"]),
-                         ("merge", "judge prediction"))
-        markdown = gb.as_markdown(self.brief())
-        self.assertIn("Recommendation: merge (the decision judge's prediction, not a decision).", markdown)
-        self.assertIsNone(next(i for i in self.brief()["items"] if i["id"] == "pr-12")["recommendation"])
+                         ("wontfix", "judge prediction"))
+        markdown = gb.as_markdown(self.brief(pulls=[]))
+        self.assertIn("Recommendation: wontfix (the decision judge's prediction, not a decision).", markdown)
+
+    def test_a_pr_prediction_counts_only_for_the_head_and_kind_it_was_made_for(self):
+        self.assertIsNone(self.items()["pr-11"]["recommendation"])  # the judge's row names no head: not shown
+        self.predict(question="pr-11", answer="merge", head="head-11", kind="pr_held")
+        self.assertEqual(self.items()["pr-11"]["recommendation"]["answer"], "merge")
+        self.predict(question="pr-11", answer="merge", head="head-11", kind="pr_unlabelled")  # an earlier kind
+        self.assertEqual(self.items()["pr-11"]["recommendation"]["answer"], "merge")  # the matching one still counts
+        self.push(11, diff="same")
+        self.review()
+        self.assertIsNone(self.items()["pr-11"]["recommendation"])  # made on an earlier head
+
+    def test_a_failed_feature_pr_never_carries_an_earlier_merge_prediction(self):
+        self.predict(question="pr-11", answer="merge", head="head-11", kind="pr_held")
+        self.pulls[0]["headRefName"] = gb.gizmo_feature.BRANCH_PREFIX + "0123456789-x"
+        self.push(11)
+        self.review(tgr.FAIL)
+        item = self.items()["pr-11"]
+        self.assertEqual((item["kind"], item["recommendation"]), ("pr_failed", None))
+        self.assertNotIn("Recommendation: merge", gb.as_markdown(self.brief()))
 
     def test_carries_no_record_content(self):
         report = self.brief(pulls=[])
