@@ -399,6 +399,12 @@ WRITERS = 12
 @unittest.skipUnless(os.environ.get('GIZMO_TEST_PG_DSN'), 'Dedicated PostgreSQL test database required')
 class PerRecordConcurrencyTests(unittest.TestCase):
     def setUp(self):
+        from unittest import mock
+        import postgres_store
+        # Store-level tests below write with a fictional operation checked per record.
+        patcher = mock.patch.dict(postgres_store.PER_RECORD_OPERATIONS, {('core', 'fixture_write'): 'test only'})
+        patcher.start()
+        self.addCleanup(patcher.stop)
         from core import Core
         from postgres_store import PostgresStore
         temp = TemporaryDirectory()
@@ -528,10 +534,11 @@ class PerRecordConcurrencyTests(unittest.TestCase):
                 else:
                     notes[key] = value
             return {'notes': sorted(changes)}
-        return self.core.store.transact(operation_id, {'collection': collection, 'notes': changes}, revision, apply)
+        return self.core.store.transact(operation_id, {'tool': 'fixture_write', 'collection': collection, 'notes': changes},
+                                        revision, apply)
 
     def file(self, operation_id, revision, path, text):
-        return self.core.store.transact(operation_id, {'path': path, 'text': text}, revision,
+        return self.core.store.transact(operation_id, {'tool': 'fixture_write', 'path': path, 'text': text}, revision,
                                         lambda state, rev: state.write_bytes(path, text.encode()) or {'path': path})
 
     def test_stale_write_to_a_file_changed_since_conflicts(self):
@@ -602,7 +609,7 @@ class PerRecordConcurrencyTests(unittest.TestCase):
             return {}
         with mock.patch.object(postgres_store, 'WRITE_ATTEMPTS', 3), mock.patch.object(postgres_store.time, 'sleep'):
             with self.assertRaises(Conflict) as raised:
-                self.core.store.transact('op-loser', {}, self.rev(), apply)
+                self.core.store.transact('op-loser', {'tool': 'fixture_write'}, self.rev(), apply)
         self.assertIs(type(raised.exception), Conflict)  # The logged error category stays "Conflict".
         self.assertIn('Concurrent workspace publication', str(raised.exception))
         self.assertEqual(len(calls), 3)
@@ -627,6 +634,27 @@ class PerRecordConcurrencyTests(unittest.TestCase):
         self.assertIs(type(raised.exception), Conflict)
         self.assertEqual(len(calls), 1)
         self.assertNotIn('mine', guarded.read()[1]['standing_rules'])
+
+    def test_a_stale_identity_merge_is_refused_when_the_surviving_handle_changed(self):
+        from test_evolution import owner_word
+        note = self.source[0]
+        survivor = self.core.capture_entity('op-ent-1', 'Fixture Shelf Owner', [note], self.rev())['result']['entity_id']
+        merged = self.core.capture_entity('op-ent-2', 'Fixture Shelf Owner', [note], self.rev())['result']['entity_id']
+        words = owner_word(self.core)
+        yes = {**words, 'approval_sources': [s['source_id'] for s in words['approval_sources']]}
+        answer = [{'entity_id': survivor, 'other_id': merged, 'answer': 'same'}]
+        stale = self.rev()
+        self.core.correct_entity('op-relabel', survivor, 'fixture correction', self.rev(), label='Fixture Shelf Shop')
+        # The merge changes only the merged-away handle and a new decision, not the surviving handle:
+        # per record it would pass, so confirm_identity keeps the whole-scope check.
+        with self.assertRaisesRegex(Conflict, r'^Workspace revision changed\.$'):
+            self.core.confirm_identity('op-merge', answer, stale, basis='fixture answer', **yes)
+        # Strict even when nothing it changes moved: an edit of an untouched handle from a stale revision.
+        with self.assertRaisesRegex(Conflict, r'^Workspace revision changed\.$'):
+            self.core.correct_entity('op-stale-edit', merged, 'fixture correction', stale, label='Fixture Owner')
+        merged_now = self.core.confirm_identity('op-merge-current', answer, self.rev(), basis='fixture answer', **yes)
+        self.assertEqual(merged_now['result']['answers'][0]['status'], 'merged')
+        self.assert_gapless()
 
     def assert_gapless(self):
         """Every publication has the next workspace sequence number, one event each, and each
@@ -663,6 +691,165 @@ class RaceErrorTests(unittest.TestCase):
             snapshot._assert_cache_current()
         self.assertIs(type(raised.exception), Conflict)
         self.assertEqual(type(raised.exception).__name__, 'Conflict')
+
+
+# Every operation that passes an expected_revision, by scope and payload name. Additive captures,
+# Evolution worker writes and Work writes pass none. See the table in the pull request for #91.
+PER_RECORD = {('core', 'update_task'), ('core', 'set_task_status'), ('evolution', 'capture')}
+STRICT = {('core', name) for name in (
+    'withdraw_input', 'withdraw_record', 'confirm_identity', 'record_identity_judgements', 'correct_entity',
+    'correct_record', 'propose_operation', 'execute_operation', 'backfill_file_origins')} | {
+    ('evolution', name) for name in (
+        'bootstrap', 'update', 'correct', 'create_rule', 'remove_rule', 'answer_proposal', 'relabel', 'retire',
+        'undo_change', 'nominate', 'enqueue', 'seal_batch', 'close_batch', 'requeue', 'review', 'rollback',
+        'request_repair', 'rollback_repair', 'enqueue_identity')}
+
+
+def bare_store(scope='core', base='pg:base'):
+    """A PostgresStore with no database: loading returns an empty state at revision base."""
+    from postgres_store import PostgresStore
+    store = PostgresStore.__new__(PostgresStore)
+    store.scope, store.role, store.source_guards, store.workspace = scope, 'operator', None, 'synthetic-workspace'
+    store._load_uncached = lambda: (base, base, {}, {})
+    return store
+
+
+class Applied(Exception):
+    """Raised by a test apply function: the write got past the revision check."""
+
+
+class TransactRuleTests(unittest.TestCase):
+    """The store's revision rules without a database."""
+    def write(self, scope, name, revision):
+        key = 'tool' if scope == 'core' else 'method'
+        def apply(state, rev):
+            raise Applied()
+        return bare_store(scope).transact('op-fixture', {key: name}, revision, apply)
+
+    def test_only_the_listed_operations_are_checked_per_record(self):
+        import postgres_store
+        self.assertEqual(set(postgres_store.PER_RECORD_OPERATIONS), PER_RECORD)
+        self.assertFalse(PER_RECORD & STRICT)
+
+    def test_every_strict_operation_refuses_a_stale_revision_before_it_runs(self):
+        for scope, name in sorted(STRICT | {('core', 'unlisted_operation'), ('evolution', 'unlisted_operation')}):
+            with self.subTest(scope=scope, operation=name):
+                with self.assertRaisesRegex(Conflict, r'^Workspace revision changed\.$'):
+                    self.write(scope, name, 'pg:stale')
+                with self.assertRaises(Applied):  # The current revision is accepted.
+                    self.write(scope, name, 'pg:base')
+
+    def test_per_record_operations_run_from_a_stale_revision(self):
+        for scope, name in sorted(PER_RECORD):
+            with self.subTest(scope=scope, operation=name), self.assertRaises(Applied):
+                self.write(scope, name, 'pg:stale')
+
+    def test_a_payload_without_an_operation_name_is_strict(self):
+        with self.assertRaisesRegex(Conflict, 'Workspace revision changed'):
+            bare_store().transact('op-fixture', ['not', 'a', 'dict'], 'pg:stale', lambda state, rev: {})
+
+    # The retry loop, with _transact_once stubbed.
+    def retrying(self, outcome, guarded=False):
+        """Run transact where attempt n does outcome(n, progress); return (result or error, attempts, sleeps)."""
+        from unittest import mock
+        import postgres_store
+        store = bare_store()
+        store.source_guards = {'core': 'pg:pinned'} if guarded else None
+        attempts, sleeps = [], []
+        def once(operation_id, payload, expected_revision, apply, fingerprint, guard, progress):
+            attempts.append(progress)
+            return outcome(len(attempts), progress)
+        store._transact_once = once
+        with mock.patch.object(postgres_store.time, 'sleep', sleeps.append), \
+                mock.patch.object(postgres_store.random, 'uniform', lambda low, high: high):
+            try:
+                result = store.transact('op-fixture', {'tool': 'update_task'}, 'pg:base', None)
+            except Conflict as error:
+                result = error
+        return result, len(attempts), sleeps
+
+    @staticmethod
+    def race(after_apply=True):
+        import postgres_store
+        def outcome(n, progress):
+            progress['applied'] = after_apply
+            raise postgres_store._raced(f'Concurrent workspace publication {n}')
+        return outcome
+
+    def test_a_lost_race_is_retried_until_the_write_commits(self):
+        def outcome(n, progress):
+            if n < 3:
+                return self.race()(n, progress)
+            return {'revision': 'pg:new'}
+        result, attempts, sleeps = self.retrying(outcome)
+        self.assertEqual((result, attempts, len(sleeps)), ({'revision': 'pg:new'}, 3, 2))
+
+    def test_other_conflicts_are_not_retried(self):
+        def outcome(n, progress):
+            raise Conflict('Workspace revision changed.')
+        result, attempts, sleeps = self.retrying(outcome)
+        self.assertEqual((str(result), attempts, sleeps), ('Workspace revision changed.', 1, []))
+
+    def test_retries_stop_at_the_limit_with_a_plain_conflict_and_bounded_sleep(self):
+        import postgres_store
+        result, attempts, sleeps = self.retrying(self.race())
+        self.assertEqual(attempts, postgres_store.WRITE_ATTEMPTS)
+        self.assertIs(type(result), Conflict)
+        self.assertFalse(hasattr(result, 'retry_on_fresh_state'))
+        # Upper bound of the total sleep: what POSTGRES.md documents (about 4.6 s).
+        self.assertEqual(len(sleeps), postgres_store.WRITE_ATTEMPTS - 1)
+        self.assertLessEqual(sum(sleeps), 4.6)
+        self.assertLessEqual(max(sleeps), 0.25)
+
+    def test_a_guarded_write_is_not_run_again_after_its_apply_ran(self):
+        result, attempts, _ = self.retrying(self.race(after_apply=True), guarded=True)
+        self.assertEqual((type(result), attempts), (Conflict, 1))
+        # A race found while loading, before apply ran, is retried for a guarded write too.
+        result, attempts, _ = self.retrying(self.race(after_apply=False), guarded=True)
+        self.assertEqual(attempts, 24)
+
+    # _check_untouched against a fake connection holding a version history.
+    def check(self, changes=(), removed=(), files=(), expected='pg:expected', versions=(), file_versions=(), purges=()):
+        from types import SimpleNamespace
+        revisions = {'pg:expected': 10}
+        class FakeConnection:
+            def execute(self, sql, params):
+                if 'FROM gizmo_pg_revisions' in sql:
+                    row = (revisions[params[2]],) if params[2] in revisions else None
+                elif "kind='purge'" in sql:
+                    row = (1,) if any(seq > params[1] for seq in purges) else None
+                elif 'gizmo_pg_record_versions' in sql:
+                    keys = set(zip(params[0], params[1]))
+                    row = (1,) if any(key in keys and seq > params[4] for key, seq in versions) else None
+                elif 'gizmo_pg_files' in sql:
+                    row = (1,) if any(path in params[1] and seq > params[2] for path, seq in file_versions) else None
+                else:
+                    raise AssertionError(sql)
+                return SimpleNamespace(fetchone=lambda: row)
+        return bare_store()._check_untouched(FakeConnection(), expected, {key: {} for key in changes},
+                                             set(removed), {path: b'' for path in files})
+
+    def test_check_accepts_a_write_whose_records_did_not_move(self):
+        task, other = ('personal_tasks', 'task-1'), ('personal_tasks', 'task-2')
+        self.assertIsNone(self.check(changes=[task], versions=[(other, 11), (task, 10)]))
+
+    def test_check_refuses_a_changed_or_deleted_record_moved_since(self):
+        task = ('personal_tasks', 'task-1')
+        for kind in ('changes', 'removed'):
+            with self.subTest(kind=kind), self.assertRaisesRegex(Conflict, 'a record this write changes'):
+                self.check(**{kind: [task]}, versions=[(task, 11)])
+
+    def test_check_refuses_a_file_moved_since(self):
+        with self.assertRaisesRegex(Conflict, 'a file this write changes'):
+            self.check(files=['inputs/fixture.md'], file_versions=[('inputs/fixture.md', 12)])
+        self.assertIsNone(self.check(files=['inputs/fixture.md'], file_versions=[('inputs/other.md', 12)]))
+
+    def test_check_refuses_an_unknown_revision_and_one_older_than_a_purge(self):
+        with self.assertRaisesRegex(Conflict, r'^Workspace revision changed\.$'):
+            self.check(expected='pg:unknown')
+        with self.assertRaisesRegex(Conflict, r'^Workspace revision changed\.$'):
+            self.check(purges=[11])
+        self.assertIsNone(self.check(purges=[9]))
 
 
 if __name__=='__main__':unittest.main()

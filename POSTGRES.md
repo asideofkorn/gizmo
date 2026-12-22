@@ -74,12 +74,23 @@ apply. Revisions are opaque and separate for Core, Evolution and Work.
 
 Each scope (Core, Evolution, Work) still has one revision, and every publication
 advances it in commit order under the workspace row lock, so reads, backups and
-the event sequence see one gapless history. Conflicts are checked per record:
+the event sequence see one gapless history. A stale revision is handled like this:
 
-- A write conflicts only when a record or source file it changes was published
-  after the `expected_revision` it names. A stale revision is accepted when
-  nothing the write changes moved since. A write that changes a record someone
-  else changed since its revision is refused with "Workspace revision changed",
+- By default a write still refuses an `expected_revision` that is not the
+  current one. A few operations are checked per record instead, each listed with
+  its reason in `PER_RECORD_OPERATIONS` (`postgres_store.py`): task edits and
+  status changes (`update_task`, `set_task_status`) and claim captures
+  (`capture_claim`). Their outcome depends only on the records they change and on
+  checks their apply runs against current state. Every other write, such as an
+  identity merge, a correction, a withdrawal, an approval, a rule, a contract
+  review or `execute_operation`, keeps the whole-scope check, because it can rest
+  on a record it reads without changing: a merge changes only the merged-away
+  handle, so a stale view of the surviving handle must still be refused.
+- An operation checked per record conflicts only when a record or source file it
+  changes was published after the `expected_revision` it names. A stale revision
+  is accepted when nothing the write changes moved since. A write that changes a
+  record someone else changed since its revision is refused with "Workspace
+  revision changed",
   and so is a write that recreates a record deleted since. An unknown revision,
   or one older than a purge, is refused too. Each top-level field outside the
   collections counts as one record, so two writes that change the same field
@@ -87,7 +98,10 @@ the event sequence see one gapless history. Conflicts are checked per record:
 - When another publication in the scope commits between a write's load and its
   commit, the server validates and applies the write again on the new state, so
   its domain checks always read what is current, and commits only if nothing
-  committed in between. It tries up to 24 times, sleeping a random time between
+  committed in between. A write checked against the whole scope whose revision
+  is no longer current after the race is refused at that point, as before; the
+  retry helps writes that name no revision (captures, worker and Work writes) and
+  the operations checked per record. It tries up to 24 times, sleeping a random time between
   attempts that grows from at most 5 ms to at most 250 ms: about 4.6 s of sleep
   at worst, 2.3 s on average, plus one state load and one run of the write per
   attempt. Any lock the caller holds stays held meanwhile. After the last attempt

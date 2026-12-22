@@ -5,7 +5,8 @@ database, never a live workspace:
 
     GIZMO_TEST_PG_DSN=... .venv/bin/python tests/load_write_concurrency.py [--writers 8] [--writes 10]
 
-Each simulated agent reads the Core revision, then edits its own fictional task with it,
+Each simulated agent reads the Core revision, then edits its own fictional task with it
+(update_task, one of the operations checked per record; see PER_RECORD_OPERATIONS),
 and on a conflict reads again and retries, as clients do. It runs twice on fresh workspaces:
 "before" emulates the earlier rule (the named revision must be the current one, and a
 publication racing the write is not re-validated); "after" is the current store.
