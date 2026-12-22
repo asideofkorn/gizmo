@@ -23,24 +23,33 @@ SCOPES = ('core', 'evolution', 'work')
 # How often a write is re-validated against fresh state after a concurrent
 # publication in its scope won the race to commit (see PostgresStore.transact).
 WRITE_ATTEMPTS = 24
-# Operations whose stale expected_revision is checked per record: accepted when no
-# record or file the write changes moved since. Only for operations whose outcome
-# depends on nothing but the records they change and on checks their apply runs
-# against current state. Every other operation keeps the whole-scope check: a stale
-# revision is refused, as a decision made from a stale view of a record the write
-# only reads (an identity merge, an approval, a rule, a contract) must not go through.
+def _task_reads(payload, old):
+    """The records a task edit or status change reads, or None when it reads more than this
+    check can cover. Its outcome is the task row (the stored task), its visibility (a
+    withdrawal tombstone for the task) and the requested change; nothing else is read unless
+    it quotes evidence (the source text) or edits a legacy task derived from a pending
+    observation (the observation), and those stay strict."""
+    task = payload.get('task_id')
+    if not isinstance(task, str) or ('personal_tasks', task) not in old:
+        return None
+    if any(payload.get(field) is not None for field in ('priority_evidence', 'due_evidence')):
+        return None
+    return {('personal_tasks', task), ('withdrawn_records', task)}
+
+
+# Operations whose stale expected_revision is checked per record, each with the records
+# its outcome reads. A stale revision is accepted only when none of those records, and no
+# record or file the write changes, moved since. An operation belongs here only when a
+# test shows its outcome depends on nothing else (tests/test_postgres_store.py,
+# PerRecordConcurrencyTests and TransactRuleTests). The reads function returns None
+# when a particular write reads more than it can name; that write keeps the whole-scope
+# check. Every other operation keeps the whole-scope check: a stale revision is refused.
 # Keyed by scope and the payload's operation name ('tool' in Core, 'method' in Evolution).
 PER_RECORD_OPERATIONS = {
-    ('core', 'update_task'): 'Changes one task. Its checks (the task exists, cited evidence is a '
-                             'current source) run on current state; the task itself is in the check.',
-    ('core', 'set_task_status'): 'Completes or reopens one task, which is in the check; nothing else is read '
-                                 'to decide it.',
-    ('evolution', 'capture'): 'Adds one claim, validated against the current contract and current Core '
-                              'evidence; the records it supersedes or closes (an earlier draft, a dated claim) '
-                              'are changed and so in the check.',
+    ('core', 'update_task'): _task_reads,
+    ('core', 'set_task_status'): _task_reads,
 }
-# Whatever its operation, a write whose payload carries an approval (a claim capture saved
-# with approval='explicit', 'standing' or 'proposed') keeps the whole-scope check.
+# Whatever its operation, a write whose payload carries an approval keeps the whole-scope check.
 APPROVAL_FIELDS = ('approval', 'approved_by', 'approval_sources', 'standing_rule')
 
 
@@ -772,6 +781,11 @@ class PostgresStore:
         if expected_revision is not None and expected_revision != base and not per_record:
             raise Conflict('Workspace revision changed.')
         old = copy.deepcopy(self._flatten(state))
+        reads = set()
+        if expected_revision is not None and expected_revision != base:
+            reads = PER_RECORD_OPERATIONS[self._operation(payload)](payload, old)
+            if reads is None:  # This write reads more than the per-record check can name.
+                raise Conflict('Workspace revision changed.')
         # No connection, transaction or advisory lock survives agent/domain work.
         progress['applied'] = True
         result = apply(state,base)
@@ -806,7 +820,7 @@ class PostgresStore:
                 if current != base:
                     raise _raced('Concurrent workspace publication; reload and revalidate.')
                 if expected_revision is not None and expected_revision != base and per_record:
-                    self._check_untouched(conn, expected_revision, changes, removed, state._changes)
+                    self._check_untouched(conn, expected_revision, changes, removed | reads, state._changes)
                 for scope,guard in (self.source_guards or {}).items():
                     current_source = conn.execute('SELECT revision FROM gizmo_pg_scopes WHERE workspace=%s AND scope=%s',
                                                   (self.workspace,scope)).fetchone()
@@ -846,21 +860,24 @@ class PostgresStore:
         receipts.update(edits)
         return self._receipt(operation_id,record,receipts)
 
+    def _operation(self, payload):
+        return (self.scope, payload.get('tool' if self.scope == 'core' else 'method'))
+
     def _per_record(self, payload):
         """Whether this write's stale expected_revision is checked per record (PER_RECORD_OPERATIONS)."""
         if not isinstance(payload, dict):
             return False
         if any(key in payload for key in APPROVAL_FIELDS):
             return False  # A write carrying the user's approval keeps the whole-scope check.
-        name = payload.get('tool' if self.scope == 'core' else 'method')
-        return isinstance(name, str) and (self.scope, name) in PER_RECORD_OPERATIONS
+        name = self._operation(payload)[1]
+        return isinstance(name, str) and self._operation(payload) in PER_RECORD_OPERATIONS
 
     def _check_untouched(self, conn, expected, changes, removed, files):
-        """Refuse a write based on expected when a record or file it changes changed after expected.
+        """Refuse a write based on expected when a record or file it changes or reads changed after expected.
 
         Per-record optimistic concurrency: a stale expected revision is accepted when
-        nothing this write changes (records, deletions, files) was published after it
-        and no purge ran since. Runs under the workspace row lock, after the scope
+        nothing this write changes (records, deletions, files) or reads (records, passed
+        with the deletions) was published after it and no purge ran since. Runs under the workspace row lock, after the scope
         revision was found unchanged since this write's load.
         """
         row = conn.execute('SELECT seq FROM gizmo_pg_revisions WHERE workspace=%s AND scope=%s AND revision=%s',
@@ -877,7 +894,7 @@ class PostgresStore:
                                  'ON v.collection=k.collection AND v.record_id=k.record_id '
                                  'WHERE v.workspace=%s AND v.scope=%s AND v.seq>%s LIMIT 1',
                                  ([c for c,_ in keys],[k for _,k in keys],self.workspace,self.scope,since)).fetchone():
-            raise Conflict('Workspace revision changed: a record this write changes was changed after expected_revision.')
+            raise Conflict('Workspace revision changed: a record this write changes or reads was changed after expected_revision.')
         if files and conn.execute('SELECT 1 FROM gizmo_pg_files WHERE workspace=%s AND path=ANY(%s) AND seq>%s LIMIT 1',
                                   (self.workspace,sorted(files),since)).fetchone():
             raise Conflict('Workspace revision changed: a file this write changes was changed after expected_revision.')

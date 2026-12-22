@@ -46,14 +46,21 @@ class PostgresStoreTests(unittest.TestCase):
         self.assertEqual(replay,receipt)
         with self.assertRaises(Conflict):
             restarted.transact('source',{'text':'different'},None,lambda *args:None)
-        # A write based on a revision from before the source changes the source: refused.
+        # A stale write with no listed operation name is refused before it runs.
+        with self.assertRaisesRegex(Conflict,r'^Workspace revision changed\.$'):
+            restarted.transact('stale',{},before,lambda *args:self.fail('A strict stale write ran'))
+        # One checked per record that changes the record published after its revision: refused at commit.
         def stale(state,rev):
             state['inputs']['input-fiction']['content_sha256']='stale view'
             return {'stale':True}
-        with self.assertRaisesRegex(Conflict,'Workspace revision changed'):
-            restarted.transact('stale',{},before,stale)
+        from unittest import mock
+        import postgres_store
+        with mock.patch.dict(postgres_store.PER_RECORD_OPERATIONS,{('core','fixture_write'):lambda payload,old:set()}):
+            with self.assertRaisesRegex(Conflict,'a record this write changes or reads was changed after expected_revision'):
+                restarted.transact('stale-record',{'tool':'fixture_write'},before,stale)
         self.assertEqual(restarted.guard_token(),1)
         self.assertIsNone(restarted.receipt('stale'))
+        self.assertIsNone(restarted.receipt('stale-record'))
 
     def test_constraint_failure_does_not_publish_state_receipt_or_event(self):
         revision=self.store.read()[0]
@@ -402,7 +409,7 @@ class PerRecordConcurrencyTests(unittest.TestCase):
         from unittest import mock
         import postgres_store
         # Store-level tests below write with a fictional operation checked per record.
-        patcher = mock.patch.dict(postgres_store.PER_RECORD_OPERATIONS, {('core', 'fixture_write'): 'test only'})
+        patcher = mock.patch.dict(postgres_store.PER_RECORD_OPERATIONS, {('core', 'fixture_write'): lambda payload, old: set()})
         patcher.start()
         self.addCleanup(patcher.stop)
         from core import Core
@@ -506,20 +513,65 @@ class PerRecordConcurrencyTests(unittest.TestCase):
         with self.assertRaisesRegex(Conflict, 'different request'):
             self.core.update_task('op-once', task, 'fixture rename', stale, title='Tidy twice')
 
-    def test_claim_captures_in_other_domains_from_one_evolution_revision_are_saved(self):
+    def test_a_stale_claim_capture_is_refused(self):
+        # A later-dated capture closes an earlier open-ended claim only in the view, without changing
+        # its record, so a per-record check could not see that claim: capture keeps the whole-scope check.
         from evolution import Evolution
         evolution = Evolution(self.root, writable=True)
         source = {'source_id': self.source[0], 'revision': self.source[1], 'locator': 'line 1'}
         stale = evolution.discover_evolution(include_details=False)['revision']
-        first = evolution.capture_claim('op-claim-1', 'shelves', 'shelf-1', 'state', 'tidy', [source], stale)
-        # A different domain: in the same domain a capture that nominates a contract draft supersedes
-        # the first capture's draft, a record changed after stale, so it still conflicts.
-        second = evolution.capture_claim('op-claim-2', 'cupboards', 'cupboard-2', 'state', 'dusty', [source], stale)
-        self.assertNotEqual(first['result']['claim_id'], second['result']['claim_id'])
-        # Same domain: this capture's contract-gap nomination supersedes the draft the first capture
-        # nominated after stale, so it conflicts until Evolution treats captures as additive.
-        with self.assertRaisesRegex(Conflict, 'record this write changes'):
-            evolution.capture_claim('op-claim-3', 'shelves', 'shelf-3', 'state', 'dusty', [source], stale)
+        evolution.capture_claim('op-claim-1', 'shelves', 'shelf-1', 'state', 'tidy', [source], stale)
+        with self.assertRaisesRegex(Conflict, r'^Workspace revision changed\.$'):
+            evolution.capture_claim('op-claim-2', 'cupboards', 'cupboard-2', 'state', 'dusty', [source], stale)
+        current = evolution.discover_evolution(include_details=False)['revision']
+        evolution.capture_claim('op-claim-3', 'cupboards', 'cupboard-2', 'state', 'dusty', [source], current)
+        self.assert_gapless()
+
+    # The task operations read only their task and its withdrawal tombstone (see _task_reads).
+    def test_a_stale_task_write_is_refused_once_the_task_was_withdrawn(self):
+        first, second = self.tasks(2)
+        stale = self.rev()
+        self.core.withdraw_record('op-withdraw-task', first, 'fixture withdrawal', self.rev())
+        # Withdrawal removes the stored task, so a stale write no longer finds the record its check
+        # needs (see _task_reads) and is refused as a whole-scope conflict before it runs.
+        with self.assertRaisesRegex(Conflict, r'^Workspace revision changed\.$'):
+            self.core.update_task('op-edit-gone', first, 'fixture rename', stale, title='Gone')
+        with self.assertRaisesRegex(Conflict, r'^Workspace revision changed\.$'):
+            self.core.set_task_status('op-done-gone', first, 'completed', stale)
+        self.core.set_task_status('op-done-other', second, 'completed', stale)  # Another task: accepted.
+        self.assertNotIn(first, self.core.store.read()[1].get('personal_tasks', {}))
+        self.assert_gapless()
+
+    def test_a_stale_task_write_is_refused_once_a_tombstone_names_the_task(self):
+        task, = self.tasks(1)
+        stale = self.rev()
+        # A tombstone published for the task after stale, with the task left stored (withdraw_record
+        # removes it too). Loading hides tombstoned records, so the write finds no stored task and is
+        # refused as a whole-scope conflict; the tombstone in _task_reads is a second guard.
+        def tombstone(state, rev):
+            state.setdefault('withdrawn_records', {})[task] = {'source_id': task, 'status': 'withdrawn'}
+            return {}
+        self.core.store.transact('op-tombstone', {}, self.rev(), tombstone)
+        with self.assertRaisesRegex(Conflict, r'^Workspace revision changed\.$'):
+            self.core.set_task_status('op-done-tombstoned', task, 'completed', stale)
+
+    def test_a_stale_status_change_is_refused_when_its_task_changed(self):
+        first, second = self.tasks(2)
+        stale = self.rev()
+        self.core.update_task('op-rename', first, 'fixture rename', self.rev(), title='Tidy the top shelf')
+        with self.assertRaisesRegex(Conflict, 'a record this write changes or reads'):
+            self.core.set_task_status('op-done-stale', first, 'completed', stale)
+        self.core.set_task_status('op-done-second', second, 'completed', stale)
+        self.assertEqual(self.core.store.read()[1]['personal_tasks'][second]['status'], 'completed')
+        self.assert_gapless()
+
+    def test_a_stale_task_edit_quoting_evidence_is_refused(self):
+        task, = self.tasks(1)
+        stale = self.rev()
+        self.core.capture_task('op-unrelated', *self.source, 'Dust shelf 0', self.rev(), locator='line 1 again')
+        with self.assertRaisesRegex(Conflict, r'^Workspace revision changed\.$'):
+            self.core.update_task('op-priority', task, 'fixture priority', stale, priority='high',
+                                  priority_evidence='Fictional chore 0')
         self.assert_gapless()
 
     # Store-level refusals, on fictional collections and files.
@@ -555,12 +607,12 @@ class PerRecordConcurrencyTests(unittest.TestCase):
         self.notes('op-notes', self.rev(), n1={'text': 'one'}, n2={'text': 'two'})
         stale = self.rev()
         self.notes('op-delete', stale, n1=None)
-        with self.assertRaisesRegex(Conflict, 'a record this write changes was changed after expected_revision'):
+        with self.assertRaisesRegex(Conflict, 'a record this write changes or reads was changed after expected_revision'):
             self.notes('op-revive', stale, n1={'text': 'revived'})
         self.notes('op-other', stale, n2={'text': 'two, edited'})  # The untouched note is accepted.
         self.assertNotIn('n1', self.core.store.read()[1]['standing_rules'])
         # Deleting a record that changed since the named revision conflicts as well.
-        with self.assertRaisesRegex(Conflict, 'a record this write changes was changed after expected_revision'):
+        with self.assertRaisesRegex(Conflict, 'a record this write changes or reads was changed after expected_revision'):
             self.notes('op-stale-delete', stale, n2=None)
         self.assertEqual(self.core.store.read()[1]['standing_rules']['n2'], {'text': 'two, edited'})
         self.assert_gapless()
@@ -569,7 +621,7 @@ class PerRecordConcurrencyTests(unittest.TestCase):
         self.notes('op-field', self.rev(), collection='fixture_field', n1={'text': 'one'}, n2={'text': 'two'})
         stale = self.rev()
         self.notes('op-field-1', stale, collection='fixture_field', n1={'text': 'one, edited'})
-        with self.assertRaisesRegex(Conflict, 'a record this write changes was changed after expected_revision'):
+        with self.assertRaisesRegex(Conflict, 'a record this write changes or reads was changed after expected_revision'):
             self.notes('op-field-2', stale, collection='fixture_field', n2={'text': 'two, edited'})
 
     def test_revision_older_than_a_purge_is_refused(self):
@@ -695,22 +747,22 @@ class RaceErrorTests(unittest.TestCase):
 
 # Every operation that passes an expected_revision, by scope and payload name. Additive captures,
 # Evolution worker writes and Work writes pass none. See the table in the pull request for #91.
-PER_RECORD = {('core', 'update_task'), ('core', 'set_task_status'), ('evolution', 'capture')}
+PER_RECORD = {('core', 'update_task'), ('core', 'set_task_status')}
 STRICT = {('core', name) for name in (
     'withdraw_input', 'withdraw_record', 'confirm_identity', 'record_identity_judgements', 'correct_entity',
     'correct_record', 'propose_operation', 'execute_operation', 'backfill_file_origins')} | {
     ('evolution', name) for name in (
         'bootstrap', 'update', 'correct', 'create_rule', 'remove_rule', 'answer_proposal', 'relabel', 'retire',
         'undo_change', 'nominate', 'enqueue', 'seal_batch', 'close_batch', 'requeue', 'review', 'rollback',
-        'request_repair', 'rollback_repair', 'enqueue_identity')}
+        'request_repair', 'rollback_repair', 'enqueue_identity', 'capture')}
 
 
-def bare_store(scope='core', base='pg:base'):
-    """A PostgresStore with no database: loading returns an empty state at revision base."""
+def bare_store(scope='core', base='pg:base', state=None):
+    """A PostgresStore with no database: loading returns state (empty by default) at revision base."""
     from postgres_store import PostgresStore
     store = PostgresStore.__new__(PostgresStore)
     store.scope, store.role, store.source_guards, store.workspace = scope, 'operator', None, 'synthetic-workspace'
-    store._load_uncached = lambda: (base, base, {}, {})
+    store._load_uncached = lambda: (base, base, dict(state or {}), {})
     return store
 
 
@@ -739,17 +791,43 @@ class TransactRuleTests(unittest.TestCase):
                 with self.assertRaises(Applied):  # The current revision is accepted.
                     self.write(scope, name, 'pg:base')
 
-    def test_per_record_operations_run_from_a_stale_revision(self):
-        for scope, name in sorted(PER_RECORD):
-            with self.subTest(scope=scope, operation=name), self.assertRaises(Applied):
-                self.write(scope, name, 'pg:stale')
+    TASKS = {'personal_tasks': {'task-1': {'title': 'Tidy shelf'}}}
 
-    def test_a_per_record_operation_carrying_an_approval_is_strict(self):
+    def task_write(self, name, revision, state=TASKS, **payload):
+        def apply(state, rev):
+            raise Applied()
+        return bare_store(state=state).transact('op-fixture', {'tool': name, 'task_id': 'task-1', **payload},
+                                                revision, apply)
+
+    def test_task_operations_run_from_a_stale_revision_on_a_stored_task(self):
+        for scope, name in sorted(PER_RECORD):
+            with self.subTest(operation=name), self.assertRaises(Applied):
+                self.task_write(name, 'pg:stale')
+
+    def test_task_operations_read_their_task_and_its_tombstone(self):
+        import postgres_store
+        old = postgres_store.PostgresStore._flatten(self.TASKS)
+        for scope, name in sorted(PER_RECORD):
+            with self.subTest(operation=name):
+                self.assertEqual(postgres_store.PER_RECORD_OPERATIONS[(scope, name)]({'task_id': 'task-1'}, old),
+                                 {('personal_tasks', 'task-1'), ('withdrawn_records', 'task-1')})
+
+    def test_task_writes_that_read_more_are_strict(self):
+        cases = {'a task not stored (a legacy task derived from an observation)': dict(state={}),
+                 'quoting priority evidence': dict(priority_evidence='fixture words'),
+                 'quoting due-date evidence': dict(due_evidence='fixture words'),
+                 'carrying an approval': dict(approved_by='ent-fixture')}
+        for scope, name in sorted(PER_RECORD):
+            for case, extra in cases.items():
+                with self.subTest(operation=name, case=case), \
+                        self.assertRaisesRegex(Conflict, r'^Workspace revision changed\.$'):
+                    self.task_write(name, 'pg:stale', **extra)
+
+    def test_a_write_carrying_an_approval_is_strict(self):
         for field, value in (('approval', 'explicit'), ('approval', 'proposed'), ('approved_by', 'ent-fixture'),
                              ('approval_sources', []), ('standing_rule', {})):
             with self.subTest(field=field), self.assertRaisesRegex(Conflict, r'^Workspace revision changed\.$'):
-                bare_store('evolution').transact('op-fixture', {'method': 'capture', field: value}, 'pg:stale',
-                                                 lambda state, rev: {})
+                self.task_write('update_task', 'pg:stale', **{field: value})
 
     def test_a_payload_without_an_operation_name_is_strict(self):
         with self.assertRaisesRegex(Conflict, 'Workspace revision changed'):

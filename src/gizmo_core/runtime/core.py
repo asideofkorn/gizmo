@@ -579,7 +579,8 @@ class Core:
         Changes to existing records (corrections, withdrawals, task status, identity) pass
         expected_revision on: a revision that is not current is refused, except that the PostgreSQL
         store checks the operations in its PER_RECORD_OPERATIONS (task edits and status changes)
-        per record, refusing them only when a record or file they change moved after it."""
+        per record, refusing them only when a record they read or a record or file they change
+        moved after it."""
         if not self.writable:
             raise PermissionError("This workspace connection is read-only.")
         _required(op, "operation_id")

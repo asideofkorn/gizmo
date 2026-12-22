@@ -77,22 +77,26 @@ advances it in commit order under the workspace row lock, so reads, backups and
 the event sequence see one gapless history. A stale revision is handled like this:
 
 - By default a write still refuses an `expected_revision` that is not the
-  current one. A few operations are checked per record instead, each listed with
-  its reason in `PER_RECORD_OPERATIONS` (`postgres_store.py`): task edits and
-  status changes (`update_task`, `set_task_status`) and claim captures
-  (`capture_claim`) saved without an approval; a write carrying an approval is
-  always checked against the whole scope. Their outcome depends only on the records they change and on
-  checks their apply runs against current state. Every other write, such as an
-  identity merge, a correction, a withdrawal, an approval, a rule, a contract
-  review or `execute_operation`, keeps the whole-scope check, because it can rest
+  current one. A few operations are checked per record instead, listed in
+  `PER_RECORD_OPERATIONS` (`postgres_store.py`): task edits and
+  status changes (`update_task`, `set_task_status`) on a stored task. Each entry
+  names the records its outcome reads (for these, the task and its withdrawal
+  tombstone), and the check covers them along with what the write changes. A
+  task write that reads more (one quoting priority or due-date evidence, which
+  reads the source text, or one on a legacy task derived from a pending
+  observation) and any write carrying an approval are checked against the whole
+  scope. Their outcome depends only on those records and on checks their apply
+  runs against current state. Every other write, such as an identity merge, a
+  correction, a withdrawal, an approval, a rule, a claim capture (a later-dated
+  capture closes an earlier claim only in the view, without changing its
+  record), a contract review or `execute_operation`, keeps the whole-scope check, because it can rest
   on a record it reads without changing: a merge changes only the merged-away
   handle, so a stale view of the surviving handle must still be refused.
-- An operation checked per record conflicts only when a record or source file it
-  changes was published after the `expected_revision` it names. A stale revision
-  is accepted when nothing the write changes moved since. A write that changes a
-  record someone else changed since its revision is refused with "Workspace
-  revision changed",
-  and so is a write that recreates a record deleted since. An unknown revision,
+- An operation checked per record conflicts only when a record it reads, or a
+  record or source file it changes, was published after the `expected_revision`
+  it names. A stale revision is accepted when none of those moved since. A write
+  that changes a record someone else changed since its revision is refused with
+  "Workspace revision changed", and so is a write that recreates a record deleted since. An unknown revision,
   or one older than a purge, is refused too. Each top-level field outside the
   collections counts as one record, so two writes that change the same field
   conflict. Captures that only add a record ignore the revision, as before.
