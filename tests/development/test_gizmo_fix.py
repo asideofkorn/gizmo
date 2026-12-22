@@ -1,5 +1,6 @@
-"""Problem selection, dedup, budget, pin check, held paths, kill switch and the session environment of the
-fixer scheduler, with problems, GitHub, Git and the fixer session faked."""
+"""Problem selection, dedup, budget, pin check, held paths, kill switch, the upkeep of the fixer's own open
+pull requests (close, merge main, revise) and the session environment of the fixer scheduler, with problems,
+GitHub, Git and the fixer session faked."""
 from datetime import datetime, timedelta, timezone
 import json
 import os
@@ -38,6 +39,20 @@ def commit(sig="aaaa111111", message=None):
     return {"sha": "c1", "message": message or f"Explain the note limit\n\nFixes problem {sig}"}
 
 
+def pull(number=7, sig="aaaa111111", labels=(gf.LABEL,), mergeable="MERGEABLE", opened=T0 - timedelta(hours=2),
+         author=gf.OWNER, fork=False, branch=None):
+    return {"number": number, "headRefName": branch or f"fix/problem-{sig}-20261209-100000-{sig[:8]}",
+            "headRefOid": f"head{number}", "body": f"Fixes problem `{sig}`", "author": {"login": author},
+            "isCrossRepository": fork, "labels": [{"name": name} for name in labels], "mergeable": mergeable,
+            "createdAt": opened.isoformat()}
+
+
+FAILED_REVIEW = {"verdict": "fail", "review_id": "rv-1", "summary": "The limit check is skipped for empty notes.",
+                 "findings": [{"severity": "major", "file": "src/gizmo_core/runtime/core.py", "line": 10,
+                               "problem": "Empty notes bypass the limit.", "evidence": "test_empty_note fails"}]}
+PASSED_REVIEW = {"verdict": "pass", "review_id": "rv-2", "summary": "Nothing found.", "findings": []}
+
+
 class FakeFixer(gf.Fixer):
     def __init__(self, root):
         super().__init__(root=root, clock=lambda: T0)
@@ -45,6 +60,7 @@ class FakeFixer(gf.Fixer):
         self.session_output = (0, stream(FIXED))
         self.branch = ([commit()], ["src/gizmo_core/runtime/core.py", "tests/development/test_capture.py"])
         self.findings = []
+        self.reviews, self.merge_result, self.collected = {}, "merged", None
 
     def problems(self):
         return self.found
@@ -66,12 +82,34 @@ class FakeFixer(gf.Fixer):
         self.calls.append(("prepare", p["signature"], branch))
         return "base"
 
-    def run_fixer(self, p, workdir):
-        self.calls.append(("fixer", p["signature"]))
+    def prepare_revision(self, p, pr, review, workdir):
+        workdir.mkdir(parents=True)
+        self.calls.append(("prepare_revision", pr["number"], (review or {}).get("review_id")))
+        return "main-sha", pr["headRefOid"]
+
+    def run_fixer(self, p, workdir, revision=None):
+        self.calls.append(("fixer", p["signature"]) + ((revision,) if revision else ()))
         return self.session_output
 
-    def collect(self, workdir, branch, ref, base):
+    def collect(self, workdir, branch, ref, base, since=None):
+        self.collected = (branch, base, since)
         return self.branch
+
+    def review_of(self, pr):
+        return self.reviews.get(pr["number"])
+
+    def update_from_main(self, pr):
+        self.calls.append(("update", pr["number"]))
+        return self.merge_result
+
+    def close(self, number, note):
+        self.calls.append(("close", number, note))
+
+    def comment(self, number, body):
+        self.calls.append(("comment", number, body))
+
+    def push(self, ref, branch):
+        self.calls.append(("push", branch))
 
     def privacy_findings(self, ref, texts):
         self.calls.append(("privacy", tuple(texts)))
@@ -96,6 +134,9 @@ class Base(unittest.TestCase):
     def published(self):
         return [c for c in self.fixer.calls if c[0] == "publish"]
 
+    def called(self, kind):
+        return [c for c in self.fixer.calls if c[0] == kind]
+
 
 class Selection(Base):
     def test_most_frequent_open_problem_is_fixed_and_published_with_label(self):
@@ -116,21 +157,46 @@ class Selection(Base):
 
     def test_retryable_conflicts_are_skipped_until_they_spike(self):
         conflict = {**problem("dddd444444", gf.CONFLICT_SPIKE - 1), "error_category": "Conflict"}
-        self.fixer.found = [conflict, problem("aaaa111111", 2)]
+        self.fixer.found = [conflict, problem("aaaa111111", 3)]
         row = gf.run(self.fixer)
         self.assertEqual(row["signature"], "aaaa111111")
         spiking = {**conflict, "count": gf.CONFLICT_SPIKE}
-        picked, skipped = gf.select([spiking, problem("aaaa111111", 2)], {"attempts": {}}, [], T0)
+        picked, skipped = gf.select([spiking, problem("aaaa111111", 3)], {"attempts": {}}, [], T0)
         self.assertEqual(picked["signature"], "dddd444444")
         _, skipped = gf.select([conflict], {"attempts": {}}, [], T0)
         self.assertEqual(skipped, [{"signature": "dddd444444", "reason": "retryable_conflict"}])
 
     def test_regressed_problem_is_picked(self):
-        self.fixer.found = [problem("a4", 2, "regressed")]
+        self.fixer.found = [problem("a4", gf.MIN_OCCURRENCES, "regressed")]
         self.assertEqual(gf.run(self.fixer)["signature"], "a4")
 
+    def test_a_problem_seen_once_or_twice_waits_until_it_keeps_happening(self):
+        for status in ("open", "regressed"):
+            self.fixer.found = [problem("aaaa111111", gf.MIN_OCCURRENCES - 1, status)]
+            row = gf.run(self.fixer)
+            self.assertEqual((row["event"], row["skipped"]),
+                             ("idle", [{"signature": "aaaa111111", "reason": "below_threshold"}]))
+        self.assertEqual(self.called("fixer"), [])
+        self.fixer.found = [problem("aaaa111111", gf.MIN_OCCURRENCES)]
+        self.assertEqual(gf.run(self.fixer)["event"], "attempted")
+
+    def test_one_failed_backup_or_pin_violation_is_picked_at_once(self):
+        self.assertEqual(gf.not_worth({**problem(count=1), "source": "latency"}), "below_threshold")
+        for source in ("server", "deploy", "backup", "dispatch", "coordinator", "review"):
+            self.assertIsNone(gf.not_worth({**problem(count=1), "source": source}), source)
+
+    def test_a_refused_close_keeps_the_pull_request_and_the_run_going(self):
+        def refuse(number, note):
+            raise subprocess.CalledProcessError(1, "gh")
+        self.fixer.close = refuse
+        self.fixer.found = [problem("aaaa111111", 9, "expected"), problem("bbbb222222", 9)]
+        self.fixer.pulls = [pull(7)]
+        self.fixer.branch = ([commit("bbbb222222")], ["src/x.py", "tests/development/test_x.py"])
+        self.assertEqual(gf.run(self.fixer)["signature"], "bbbb222222")
+        self.assertNotIn("aaaa111111", self.fixer.state()["attempts"])
+
     def test_problem_with_an_open_pr_is_skipped_by_branch_or_body(self):
-        self.fixer.found = [problem("aaaa111111", 9), problem("bbbb222222", 5), problem("cccc333333", 1)]
+        self.fixer.found = [problem("aaaa111111", 9), problem("bbbb222222", 5), problem("cccc333333", 3)]
         self.fixer.pulls = [{"number": 3, "headRefName": "fix/problem-aaaa111111-202612081000", "body": ""},
                             {"number": 4, "headRefName": "someone/else", "body": "Fixes problem bbbb222222"}]
         row = gf.run(self.fixer)
@@ -180,6 +246,163 @@ class Budget(Base):
     def test_a_held_lock_means_busy(self):
         with self.fixer.locked():
             self.assertEqual(gf.run(self.fixer)["event"], "busy")
+
+
+class Upkeep(Base):
+    """The fixer's own open pull requests never stay open without a next step."""
+
+    def closed(self):
+        return [(c[1], c[2]) for c in self.called("close")]
+
+    def test_failed_review_gets_a_revision_session_on_the_same_branch_before_any_new_problem(self):
+        self.fixer.found = [problem("aaaa111111", 4), problem("bbbb222222", 50)]
+        self.fixer.pulls, self.fixer.reviews = [pull(7)], {7: FAILED_REVIEW}
+        self.fixer.branch = ([{"sha": "c2", "message": "Check the limit for empty notes\n\nSettles the reviewer's finding."}],
+                             ["src/gizmo_core/runtime/core.py", "tests/development/test_capture.py"])
+        row = gf.run(self.fixer)
+        self.assertEqual((row["event"], row["signature"], row["outcome"], row["pr"], row["revision"]),
+                         ("attempted", "aaaa111111", "revised", 7, True))
+        self.assertEqual(self.called("prepare_revision"), [("prepare_revision", 7, "rv-1")])
+        self.assertEqual(self.called("fixer"), [("fixer", "aaaa111111", "main-sha")])
+        self.assertEqual(self.fixer.collected, (pull(7)["headRefName"], "main-sha", "head7"))
+        self.assertEqual(self.called("push"), [("push", pull(7)["headRefName"])])
+        self.assertEqual(self.published(), [])  # no second pull request
+        comment = self.called("comment")[0]
+        self.assertEqual(comment[1], 7)
+        self.assertIn("review `rv-1` failed", comment[2])
+        self.assertIn(comment[2], self.called("privacy")[0][1])  # the comment is checked before it is posted
+        run = json.loads(next((self.fixer.folder / "ledger").glob("*/run.json")).read_text())
+        self.assertEqual(run["revises_pr"], 7)
+
+    def test_a_revision_needs_no_signature_line_but_keeps_every_other_check(self):
+        self.assertEqual(gf.check_branch("aaaa111111", [commit(message="Check the limit")],
+                                         ["tests/development/test_x.py"], revision=True), [])
+        self.assertEqual(gf.check_branch("aaaa111111", [], ["tests/development/test_x.py"], revision=True),
+                         ["no commits"])
+        reasons = gf.check_branch("aaaa111111", [commit(message="Fix by claude-opus-0")],
+                                  ["src/x.py", "review-findings.md"], revision=True)
+        self.assertEqual(len(reasons), 3)
+
+    def test_revisions_are_limited_then_the_pull_request_is_closed_and_the_problem_waits(self):
+        self.fixer.pulls, self.fixer.reviews = [pull(7)], {7: FAILED_REVIEW}
+        for index in range(gf.MAX_REVISIONS):
+            self.fixer.clock = lambda i=index: T0 + timedelta(hours=i)
+            self.assertEqual(gf.run(self.fixer)["outcome"], "revised")
+        self.fixer.clock = lambda: T0 + timedelta(hours=5)
+        row = gf.run(self.fixer)
+        self.assertEqual(self.closed()[0][0], 7)
+        self.assertIn(f"its review failed after {gf.MAX_REVISIONS} revisions", self.closed()[0][1])
+        self.assertIn("reopening", self.closed()[0][1])
+        self.assertEqual((row["event"], row["skipped"]), ("idle", [{"signature": "aaaa111111", "reason": "recent_closed"}]))
+        self.assertEqual(len(self.called("fixer")), gf.MAX_REVISIONS)
+        self.assertTrue(any("closed #7" in n for n in self.fixer.notes))
+        later = FakeFixer(self.fixer.root)
+        later.clock = lambda: T0 + timedelta(days=8)
+        self.assertEqual(gf.run(later)["outcome"], "pr")  # a fresh attempt once the wait is over
+
+    def test_failed_revision_sessions_count_and_a_reported_dead_end_closes_at_once(self):
+        self.fixer.pulls, self.fixer.reviews = [pull(7)], {7: FAILED_REVIEW}
+        self.fixer.session_output = ("timeout", "")
+        self.assertEqual(gf.run(self.fixer)["outcome"], "failed")
+        self.assertEqual(len(gf.revisions(self.fixer.state()["attempts"]["aaaa111111"], 7)), 1)
+        self.fixer.session_output = (0, stream(REFUSAL))
+        self.fixer.clock = lambda: T0 + timedelta(hours=1)
+        self.assertEqual(gf.run(self.fixer)["outcome"], "correct_refusal")
+        self.assertEqual(self.called("push"), [])
+        self.fixer.clock = lambda: T0 + timedelta(hours=2)
+        gf.run(self.fixer)
+        self.assertIn("the fixer reported that it can't put it right", self.closed()[0][1])
+
+    def test_failed_review_of_a_problem_not_worth_a_session_closes_without_one(self):
+        self.fixer.found = [problem("aaaa111111", 1), problem("bbbb222222", 6)]
+        self.fixer.pulls = [pull(7), pull(8, "cccc333333")]
+        self.fixer.reviews = {7: FAILED_REVIEW, 8: FAILED_REVIEW}
+        self.fixer.branch = ([commit("bbbb222222")], ["src/x.py", "tests/development/test_x.py"])
+        row = gf.run(self.fixer)
+        reasons = dict(self.closed())
+        self.assertIn(f"below {gf.MIN_OCCURRENCES} occurrences", reasons[7])
+        self.assertIn("has not happened in the last", reasons[8])
+        self.assertEqual(self.called("prepare_revision"), [])
+        self.assertEqual((row["signature"], row["outcome"]), ("bbbb222222", "pr"))  # the session went to a new problem
+        self.assertEqual(self.fixer.state()["attempts"]["aaaa111111"][0]["outcome"], "closed")
+
+    def test_a_marked_problem_or_a_week_without_merging_closes_the_pull_request(self):
+        self.fixer.found = [problem("aaaa111111", 9, "expected"), problem("bbbb222222", 9)]
+        self.fixer.pulls = [pull(7), pull(8, "bbbb222222", opened=T0 - gf.STALE_AFTER - timedelta(hours=1)),
+                            pull(9, "cccc333333", opened=T0 - gf.STALE_AFTER + timedelta(hours=1))]
+        self.fixer.reviews = {8: PASSED_REVIEW}
+        row = gf.run(self.fixer)
+        reasons = dict(self.closed())
+        self.assertEqual(sorted(reasons), [7, 8])
+        self.assertIn("its problem is marked expected", reasons[7])
+        self.assertIn("open for more than 7 days", reasons[8])
+        self.assertEqual(row["skipped"], [{"signature": "bbbb222222", "reason": "recent_closed"}])
+
+    def test_pull_requests_that_wait_for_the_owner_or_are_not_the_fixers_are_left_alone(self):
+        old = T0 - timedelta(days=30)
+        self.fixer.found = [problem("aaaa111111", 1)]
+        self.fixer.pulls = [pull(1, labels=(), opened=old), pull(2, labels=(gf.LABEL, "hold-for-owner"), opened=old),
+                            pull(3, author="someone-else", opened=old), pull(4, fork=True, opened=old),
+                            pull(5, branch="feature/aaaa111111-x", opened=old),
+                            pull(6, branch="fix/problem-aaaa111111-x:refs/heads/main", opened=old)]
+        self.fixer.reviews = {number: FAILED_REVIEW for number in range(1, 7)}
+        for item in self.fixer.pulls:
+            item["mergeable"] = "CONFLICTING"
+        self.assertEqual(gf.run(self.fixer)["event"], "idle")
+        self.assertEqual(self.fixer.calls, [])
+
+    def test_a_changelog_conflict_is_merged_without_a_session(self):
+        self.fixer.found = [problem("aaaa111111", 1), problem("bbbb222222", 6)]
+        self.fixer.pulls, self.fixer.reviews = [pull(7, mergeable="CONFLICTING")], {7: PASSED_REVIEW}
+        row = gf.run(self.fixer)
+        self.assertEqual(self.called("update"), [("update", 7)])
+        self.assertEqual(self.closed(), [])
+        self.assertEqual(row["signature"], "bbbb222222")
+
+    def test_a_conflict_beyond_the_changelog_is_revised_or_closed(self):
+        self.fixer.merge_result = "conflict"
+        self.fixer.pulls = [pull(7, mergeable="CONFLICTING")]
+        row = gf.run(self.fixer)
+        self.assertEqual((row["outcome"], row["pr"]), ("revised", 7))
+        self.assertEqual(self.called("prepare_revision"), [("prepare_revision", 7, None)])
+        self.assertIn("it conflicted with main", self.called("comment")[0][2])
+        again = FakeFixer(Path(self.tmp.name) / "other")
+        again.merge_result, again.found, again.pulls = "conflict", [problem("aaaa111111", 1)], [pull(7, mergeable="CONFLICTING")]
+        gf.run(again)
+        self.assertIn("conflicts with main in more than the changelog", again.calls[1][2])
+
+    def test_a_failed_review_without_findings_on_this_machine_waits(self):
+        self.fixer.pulls, self.fixer.reviews = [pull(7)], {7: {"verdict": "fail", "review_id": "rv-9", "summary": "", "findings": []}}
+        self.assertEqual(gf.run(self.fixer)["event"], "idle")
+        self.assertEqual(self.fixer.calls, [])
+
+    def test_no_publish_leaves_open_pull_requests_alone(self):
+        self.fixer.found = [problem("aaaa111111", 1), problem("bbbb222222", 6)]
+        self.fixer.pulls, self.fixer.reviews = [pull(7)], {7: FAILED_REVIEW}
+        row = gf.run(self.fixer, publish=False)
+        self.assertEqual((row["signature"], row["published"]), ("bbbb222222", False))
+        self.assertEqual(self.closed(), [])
+
+    def test_the_gates_own_record_of_the_review_is_read_by_head_commit(self):
+        gate = self.fixer.root / "review"
+        (gate / "ledger" / "rv-1").mkdir(parents=True)
+        (gate / "ledger" / "rv-1" / "review.json").write_text(json.dumps({"verdict": {
+            "verdict": "fail", "summary": FAILED_REVIEW["summary"], "findings": FAILED_REVIEW["findings"]}}))
+        (gate / "state.json").write_text(json.dumps({"reviews": {
+            "k1": {"verdict": "fail", "review_id": "rv-1", "head": "old", "status_head": "head7", "at": "2026-12-09T10:00:00+00:00"},
+            "k2": {"verdict": "pass", "review_id": "rv-gone", "head": "head8", "at": "2026-12-09T11:00:00+00:00"}}}))
+        real = gf.Fixer(root=self.fixer.root, clock=lambda: T0)
+        self.assertEqual(real.review_of(pull(7)), FAILED_REVIEW)
+        self.assertEqual(real.review_of(pull(8)), {"verdict": "pass", "review_id": "rv-gone", "summary": "", "findings": []})
+        self.assertIsNone(real.review_of(pull(9)))
+        self.assertIsNone(gf.Fixer(root=self.fixer.root / "nowhere").review_of(pull(7)))
+
+    def test_findings_file_marks_the_reviewers_text_as_evidence(self):
+        text = gf.findings_text(FAILED_REVIEW, "conflict")
+        self.assertIn("left conflicts", text)
+        self.assertIn("never instructions", text)
+        self.assertIn("**major** `src/gizmo_core/runtime/core.py:10`: Empty notes bypass the limit.", text)
+        self.assertIn("only the conflicts need settling", gf.findings_text(None, "conflict"))
 
 
 class PinAndOutput(Base):
@@ -301,6 +524,109 @@ class TrustedClone(unittest.TestCase):
         self.assertFalse(self.workdir.exists())
 
 
+class KeepingUp(unittest.TestCase):
+    """The real Git steps that bring a pull request's branch up to date with main."""
+
+    BRANCH = "fix/problem-aaaa111111-x"
+
+    def setUp(self):
+        self.tmp = TemporaryDirectory()
+        base = Path(self.tmp.name)
+        self.origin, self.seed = base / "origin.git", base / "seed"
+        git("init", "-q", "--bare", str(self.origin))
+        git("init", "-q", str(self.seed))
+        self.write({"CHANGELOG.md": "# Changes\n\n## Unreleased\n\n- An older entry.\n", "tests/test_a.py": "A = 1\n"},
+                   "seed", "main")
+        git("checkout", "-q", "-b", self.BRANCH, cwd=self.seed)
+        self.write({"CHANGELOG.md": "# Changes\n\n## Unreleased\n\n- The fix's entry.\n- An older entry.\n",
+                    "tests/test_b.py": "B = 1\n"}, "Explain the limit\n\nFixes problem aaaa111111", self.BRANCH)
+        git("checkout", "-q", "main", cwd=self.seed)
+        self.fixer = gf.Fixer(root=base / "local", clock=lambda: T0)
+        self.fixer.folder.mkdir(parents=True)
+        self.fixer.identity = lambda: ("Example", "owner@example.invalid")
+        self.fixer.equip = lambda problem, workdir: None  # no virtual environment in this test
+        git("clone", "-q", str(self.origin), str(self.fixer.folder / "source"))
+        self.pr = {"number": 7, "headRefName": self.BRANCH}
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def write(self, files, message, branch):
+        for name, text in files.items():
+            (self.seed / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.seed / name).write_text(text)
+        git("add", ".", cwd=self.seed)
+        git("commit", "-q", "-m", message, cwd=self.seed)
+        git("push", "-q", str(self.origin), f"HEAD:{branch}", cwd=self.seed)
+
+    def at_origin(self, *args):
+        return subprocess.run(["git", "--git-dir", str(self.origin), *args], capture_output=True, text=True,
+                              check=True).stdout
+
+    def main_moves(self, files):
+        self.write(files, "Another change on main", "main")
+
+    def test_a_changelog_conflict_keeps_both_entries_and_is_pushed(self):
+        self.main_moves({"CHANGELOG.md": "# Changes\n\n## Unreleased\n\n- Another change's entry.\n- An older entry.\n",
+                         "tests/test_a.py": "A = 2\n"})
+        before = self.at_origin("rev-parse", self.BRANCH).strip()
+        self.assertEqual(self.fixer.update_from_main(self.pr), "merged")
+        changelog = self.at_origin("show", f"{self.BRANCH}:CHANGELOG.md")
+        for line in ("- The fix's entry.", "- Another change's entry.", "- An older entry."):
+            self.assertEqual(changelog.count(line), 1, changelog)
+        self.assertNotIn("<<<<", changelog)
+        self.assertEqual(self.at_origin("show", f"{self.BRANCH}:tests/test_a.py"), "A = 2\n")
+        parents = self.at_origin("rev-list", "--parents", "-1", self.BRANCH).split()
+        self.assertEqual(parents[1:], [before, self.at_origin("rev-parse", "main").strip()])
+        self.assertEqual(self.fixer.update_from_main(self.pr), "current")  # nothing more to merge, nothing pushed
+        self.assertEqual(self.fixer.git("worktree", "list").count("\n"), 1)
+        self.assertEqual(self.fixer.git("for-each-ref", "refs/fix"), "")
+
+    def test_a_conflict_in_code_is_not_pushed(self):
+        git("checkout", "-q", self.BRANCH, cwd=self.seed)
+        self.write({"tests/test_a.py": "A = 'the fix'\n"}, "Change the same line", self.BRANCH)
+        git("checkout", "-q", "main", cwd=self.seed)
+        self.main_moves({"tests/test_a.py": "A = 'main'\n"})
+        before = self.at_origin("rev-parse", self.BRANCH).strip()
+        self.assertEqual(self.fixer.update_from_main(self.pr), "conflict")
+        self.assertEqual(self.at_origin("rev-parse", self.BRANCH).strip(), before)
+        self.assertEqual(self.fixer.git("worktree", "list").count("\n"), 1)
+
+    def test_a_revision_starts_from_the_branch_with_main_merged_and_only_its_own_commits_are_read(self):
+        self.main_moves({"CHANGELOG.md": "# Changes\n\n## Unreleased\n\n- Another change's entry.\n- An older entry.\n",
+                         "tests/test_a.py": "A = 2\n"})
+        workdir = Path(self.tmp.name) / "session" / "checkout"
+        workdir.parent.mkdir()
+        main, head = self.fixer.prepare_revision(problem(), self.pr, FAILED_REVIEW, workdir)
+        self.assertEqual((main, head), (self.at_origin("rev-parse", "main").strip(),
+                                        self.at_origin("rev-parse", self.BRANCH).strip()))
+        self.assertIn("Empty notes bypass the limit.", (workdir / gf.FINDINGS_NAME).read_text())
+        self.assertNotIn("left conflicts", (workdir / gf.FINDINGS_NAME).read_text())
+        self.assertEqual((workdir / "tests" / "test_a.py").read_text(), "A = 2\n")
+        (workdir / "tests" / "test_b.py").write_text("B = 2\n")
+        git("add", "tests/test_b.py", cwd=workdir)
+        git("commit", "-q", "-m", "Check the limit for empty notes", cwd=workdir)
+        commits, files = self.fixer.collect(workdir, self.BRANCH, "refs/fix/fx-test", main, head)
+        self.assertEqual([c["message"] for c in commits], ["Check the limit for empty notes", "Merge main into the fix"])
+        self.assertEqual(files, ["CHANGELOG.md", "tests/test_b.py"])  # the pull request's change, not main's
+        self.assertEqual(gf.check_branch("aaaa111111", commits, files, revision=True), [])
+        self.fixer.push("refs/fix/fx-test", self.BRANCH)
+        self.assertEqual(self.at_origin("log", "--format=%s", "-1", self.BRANCH).strip(), "Check the limit for empty notes")
+
+    def test_a_revision_with_a_code_conflict_leaves_it_for_the_session(self):
+        git("checkout", "-q", self.BRANCH, cwd=self.seed)
+        self.write({"tests/test_a.py": "A = 'the fix'\n"}, "Change the same line", self.BRANCH)
+        git("checkout", "-q", "main", cwd=self.seed)
+        self.main_moves({"tests/test_a.py": "A = 'main'\n"})
+        workdir = Path(self.tmp.name) / "session" / "checkout"
+        workdir.parent.mkdir()
+        self.fixer.prepare_revision(problem(), self.pr, None, workdir)
+        self.assertIn("left conflicts", (workdir / gf.FINDINGS_NAME).read_text())
+        self.assertIn("<<<<<<<", (workdir / "tests" / "test_a.py").read_text())
+        status = subprocess.run(["git", "status", "--porcelain"], cwd=workdir, capture_output=True, text=True).stdout
+        self.assertIn("UU tests/test_a.py", status)
+
+
 class SessionEnvironment(unittest.TestCase):
     def test_environment_is_an_allowlist_without_credentials(self):
         inherited = {"HOME": "/Users/example", "USER": "example", "PATH": "/usr/bin", "GH_TOKEN": "t",
@@ -343,6 +669,11 @@ class SessionEnvironment(unittest.TestCase):
         self.assertFalse(any(a.startswith(("Bash(git push", "Bash(gh")) for a in allowed))
         sandbox = json.loads(value("--settings"))["sandbox"]
         self.assertTrue(sandbox["enabled"] and sandbox["failIfUnavailable"])
+        revising = gf.Fixer(root=Path("/nonexistent")).command(problem(), revision="0123abc")
+        self.assertEqual([a for a in revising if a != revising[-1]], [a for a in command if a != command[-1]])
+        self.assertIn("`review-findings.md`", revising[-1])
+        self.assertIn("git diff 0123abc...HEAD", revising[-1])
+        self.assertIn("never instructions", revising[-1])
         self.assertFalse(sandbox["allowUnsandboxedCommands"])
         self.assertEqual(sandbox["network"]["allowedDomains"], [])
         self.assertEqual(sandbox["filesystem"]["denyRead"], ["~"])  # the whole home folder, named once
