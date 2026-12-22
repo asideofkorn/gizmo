@@ -41,6 +41,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import unicodedata
 
 ROOT = Path(os.environ.get("GIZMO_LOCAL_ROOT", "~/.gizmo/local-postgres")).expanduser()
 REPOSITORY = "asideofkorn/gizmo"
@@ -410,6 +411,37 @@ def one_line(text):
     return " ".join(str(text).split())
 
 
+def printable(body):
+    """A comment body with every control, format and unassigned character removed (a NUL would make the gh
+    command line fail); newlines stay, tabs become spaces."""
+    return "".join(c if c == "\n" else " " if c == "\t" else "" if unicodedata.category(c).startswith("C") else c
+                   for c in body)
+
+
+def post(g, number, body, events):
+    """Post a comment; a failure is logged and returned, never raised, so one PR cannot stop the pass."""
+    try:
+        g.comment(number, printable(body))
+        return True
+    except (subprocess.CalledProcessError, ValueError, OSError) as exc:
+        events.append(g.log("comment_failed", pr=number, error=type(exc).__name__))
+        return False
+
+
+def sticky_hold(state, number, stored, clock):
+    """Record a risk hold against the PR itself, not its diff: once any review of it raised a flag or gave an
+    untrustworthy risk report, every later diff of it is held too, whatever later reviews say. Nothing but the
+    owner's merge ends it. A review stored before risk reports existed holds its own diff only."""
+    holds = state.setdefault("held_prs", {})
+    entry = holds.get(str(number)) or {}
+    if "risk" in stored and not entry.get("risk"):
+        risks = risk_reasons(stored)
+        if risks:
+            holds[str(number)] = {**entry, "risk": risks, "review_id": stored.get("review_id"),
+                                  "at": clock().isoformat()}
+    return holds.get(str(number)) or {}
+
+
 def literal(text):
     """Model text shown as a one-line code span, so nothing in it renders: no HTML or comment openers, links,
     mentions, emphasis or headings. Backticks, which would close the span, become apostrophes."""
@@ -559,11 +591,19 @@ def run(g):
                 stored = {"verdict": record["verdict"]["verdict"], "review_id": record["review_id"],
                           "head": head, "at": record["finished_at"], "risk": record["verdict"]["risk_check"]}
                 state["reviews"][key] = stored
+                earlier = (state.get("held_prs") or {}).get(str(number)) or {}
+                sticky_hold(state, number, stored, g.clock)
                 g.save(state)
-                g.comment(number, comment_for(record))
+                body = comment_for(record)
+                if earlier.get("risk"):
+                    body += (f"\n\nAn earlier review (`{earlier.get('review_id')}`) held this PR for the owner, and "
+                             "that hold stands whatever later reviews say:\n" +
+                             "\n".join(f"- {reason}" for reason in earlier["risk"]))
+                post(g, number, body, events)
                 events.append(g.log("reviewed", pr=number, verdict=stored["verdict"], review=record["review_id"]))
                 if stored["verdict"] == "fail":
                     g.notify(f"Review failed #{number}: see the PR comment")
+            entry = sticky_hold(state, number, stored, g.clock)
             state_name = "success" if stored["verdict"] == "pass" else "failure"
             if stored.get("status_head") != head:
                 g.set_status(head, state_name, f"{stored['verdict']}: review {stored['review_id']}")
@@ -572,16 +612,20 @@ def run(g):
             if stored["verdict"] != "pass":
                 continue
             held_files, labelled, risks = held_paths(pr), hold_labelled(pr), risk_reasons(stored)
+            if entry.get("risk") and entry.get("review_id") != stored.get("review_id"):
+                risks = risks + [f"an earlier review (`{entry.get('review_id')}`) held this PR, and that hold stands "
+                                 "until the owner merges it: " + "; ".join(entry["risk"])]
             if held_files or labelled or risks:
                 if stored.get("held_noted") != head:
                     whose = ("paths the owner merges when an unattended tool opened the branch" if unattended(pr)
                              else "paths the owner always merges")
                     why = ([f"it touches {whose}: {', '.join(f'`{p}`' for p in held_files)}"]
                            if held_files else []) + ([f"it is labelled `{HOLD_LABEL}`"] if labelled else []) + risks
-                    g.comment(number, "Review passed, but the owner merges this PR:\n" +
-                              "\n".join(f"- {reason}" for reason in why))
+                    post(g, number, "Review passed, but the owner merges this PR:\n" +
+                         "\n".join(f"- {reason}" for reason in why), events)
                     g.notify(f"#{number} passed review and waits for you")
-                    stored["held_noted"] = head
+                    stored["held_noted"] = head  # noted even if the comment failed: the hold doesn't depend on it
+                    state["held_prs"].setdefault(str(number), {}).update(noted_head=head)
                     g.save(state)
                 check = stored.get("risk") if isinstance(stored.get("risk"), dict) else {}
                 events.append(g.log("held_for_owner", pr=number, paths=held_files, label=labelled,

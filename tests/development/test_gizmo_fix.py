@@ -599,6 +599,15 @@ class PinAndOutput(Base):
             "k1": {"verdict": "pass", "review_id": "rv-3", "head": "old7", "status_head": "head7",
                    "at": "2026-12-09T10:00:00+00:00", "held_noted": "old7"}}}))
         self.assertNotIn("held", gf.Fixer(root=self.fixer.root, clock=lambda: T0).review_of(pull(7)))
+        (gate / "state.json").write_text(json.dumps({"held_prs": {"7": {"risk": ["a flag"]}}, "reviews": {
+            "k1": {"verdict": "pass", "review_id": "rv-3", "head": "old7", "at": "2026-12-09T10:00:00+00:00",
+                   "held_noted": "old7"}}}))
+        real = gf.Fixer(root=self.fixer.root, clock=lambda: T0)
+        moved = real.review_of(pull(7))  # the head moved and the gate has not reviewed it yet: still held
+        self.assertTrue(moved["held"])
+        stale = pull(7, opened=T0 - gf.STALE_AFTER - timedelta(days=3))
+        self.assertEqual(gf.next_step(stale, problem(), moved, [], T0)[0], None)
+        self.assertIsNone(real.review_of(pull(8)))
         self.assertEqual(gf.next_step(pull(7), problem(status="expected"), held, [], T0),
                          ("close", "its problem is marked expected"))
 

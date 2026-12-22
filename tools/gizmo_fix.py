@@ -537,14 +537,17 @@ class Fixer:
         gate's files on this machine, never from the pull request's comments, which anyone can write."""
         gate = self.root / "review"
         try:
-            stored = json.loads((gate / "state.json").read_text()).get("reviews") or {}
+            gate_state = json.loads((gate / "state.json").read_text())
+            stored = gate_state.get("reviews") or {}
         except (OSError, ValueError):
             return None
+        # A hold is recorded against the pull request, so a moved head does not end it.
+        held = str(pr.get("number")) in (gate_state.get("held_prs") or {})
         head = pr.get("headRefOid")
         found = sorted((r for r in stored.values() if head and head in (r.get("head"), r.get("status_head"))),
                        key=lambda r: str(r.get("at")))
         if not found:
-            return None
+            return {"verdict": None, "review_id": None, "summary": "", "findings": [], "held": True} if held else None
         try:
             verdict = json.loads((gate / "ledger" / str(found[-1].get("review_id")) / "review.json").read_text())
             verdict = verdict.get("verdict") or {}
@@ -552,7 +555,7 @@ class Fixer:
             verdict = {}
         return {"verdict": found[-1].get("verdict"), "review_id": found[-1].get("review_id"),
                 "summary": verdict.get("summary") or "", "findings": verdict.get("findings") or [],
-                **({"held": True} if found[-1].get("held_noted") == head else {})}
+                **({"held": True} if held or found[-1].get("held_noted") == head else {})}
 
     def identity(self):
         def get(key):

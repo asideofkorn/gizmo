@@ -20,7 +20,8 @@ inputs and model traces never enter it, not even in tests, examples or commit me
   reviews it adversarially and merges it once the review and CI pass, unless it touches a path the
   owner always merges (`HELD` in `tools/gizmo_review.py`) or the reviewer raises a risk flag
   (`RISK_FLAGS`, such as widening permissions or migrating data). A failed review is posted on
-  the PR: fix the findings and push; a new diff gets a new review. Never add the label to someone else's PR.
+  the PR: fix the findings and push; a new diff gets a new review. A risk hold stays with the PR
+  whatever later reviews say, until the owner merges it. Never add the label to someone else's PR.
 - Keep working files (screenshots, scratch exports, logs) outside the repository.
 - Preserve unrelated work in a shared checkout.
 
