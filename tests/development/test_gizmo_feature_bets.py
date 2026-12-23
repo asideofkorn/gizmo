@@ -23,6 +23,8 @@ SPECS = [{"title": f"Add the {name} tool", "specification": f"Add a `{name}` too
          for name in ("ping", "pong", "status")]
 DIGESTS = [hashlib.sha256(gft.spec_text(s).encode()).hexdigest() for s in SPECS]
 FEATURES = [gft.step_id(BET_ID, step, digest) for step, digest in enumerate(DIGESTS, 1)]
+UNREADABLE_NOTE = ("Feature lane: GitHub can't be read (check `gh auth status`); nothing is planned or built "
+                   "until it can")
 NAMES = {gft.spec_text(s): name for s, name in zip(SPECS, ("ping", "pong", "status"))}
 
 
@@ -535,6 +537,7 @@ class Steps(Base):
     def facts(self):
         """The state without the times of reads, which change on every run and are not progress."""
         state = self.b.state()
+        state.pop("github_unreadable", None)  # when GitHub became unreadable is not progress either
         for request in state["requests"].values():
             for fact in (request.get("github_prs") or {}).values():
                 fact.pop("read_at", None)
@@ -709,8 +712,10 @@ class Rebuilt(Steps):
                 saved = self.facts()
                 self.next_day()
                 gft.run(self.b)
-                self.assertEqual((self.bet()["status"], self.b.notes), ("building", notes))
-                if read in ("list_misses_it", "lookup_fails", "list_fails"):
+                unread = read in ("list_misses_it", "lookup_fails", "list_fails")
+                self.assertEqual((self.bet()["status"], self.b.notes),
+                                 ("building", notes + ([UNREADABLE_NOTE] if unread else [])))  # once, about GitHub
+                if unread:
                     self.assertEqual(self.facts(), saved)  # nothing changed on what couldn't be read
                 as_of = gft.github_fact(self.b.state()["requests"][FEATURES[0]])["read_at"]  # the last successful read
                 brief = FakeBrief(self.b, github=read != "no_github")
@@ -871,7 +876,7 @@ class Rebuilt(Steps):
         notes = list(self.b.notes)
         self.next_day()
         gft.run(self.b)
-        self.assertEqual((self.bet()["status"], self.b.notes), ("building", notes))
+        self.assertEqual((self.bet()["status"], self.b.notes), ("building", notes + [UNREADABLE_NOTE]))
         self.b.lookup_fails = False  # GitHub says it is still closed: now the bet stops
         self.next_day()
         gft.run(self.b)
@@ -1049,6 +1054,64 @@ class Reconcile(Steps):
         self.assertNotIn("planner", [c[0] for c in self.b.calls])
         self.assertFalse((self.b.folder / "plan-ledger").exists())
         self.assertEqual(gft.run(self.b)["event"], "planned")  # the day's planner session is still there
+
+
+class Unreachable(Base):
+    """GitHub out of reach for a while: told once per stretch, nothing used up, and what --no-publish sends."""
+
+    def test_unreadable_github_is_told_once_per_stretch_and_the_stretch_ends_on_a_read(self):
+        self.approve()
+        gft.run(self.b)  # planned
+        self.b.list_fails = True
+        for _ in range(3):
+            self.next_day()
+            self.assertEqual(gft.run(self.b)["event"], "waiting_github")
+        self.assertEqual(self.b.notes.count(UNREADABLE_NOTE), 1)
+        self.assertIn("github_unreadable", self.b.state())
+        self.b.list_fails = False
+        self.next_day()
+        self.assertEqual(gft.run(self.b)["outcome"], "pr")
+        self.assertNotIn("github_unreadable", self.b.state())  # the stretch ended
+        self.b.list_fails = True  # a new stretch is told again
+        self.next_day()
+        gft.run(self.b)
+        self.assertEqual(self.b.notes.count(UNREADABLE_NOTE), 2)
+        for note in self.b.notes:
+            self.assertNotIn("Fictional", note)  # no record content
+
+    def test_a_planner_that_cant_reach_github_leaves_the_bet_approved_and_uses_nothing(self):
+        self.approve()
+        prepare = self.b.prepare_planner
+
+        def unreachable(bet, workdir):
+            raise subprocess.CalledProcessError(128, ["git", "fetch"])
+
+        self.b.prepare_planner = unreachable
+        for _ in range(2):
+            row = gft.run(self.b)  # the same day: the cap of 1 is never used up
+            self.assertEqual((row["event"], row["reason"]), ("waiting_github", "CalledProcessError"))
+        self.assertEqual((self.bet()["status"], self.b.planner_sessions_today()), ("approved", 0))
+        self.assertNotIn(("planner", BET_ID), self.b.calls)  # no model session ran
+        self.assertEqual(self.b.notes.count(UNREADABLE_NOTE), 1)
+        self.b.prepare_planner = prepare
+        row = gft.run(self.b)  # still the same day
+        self.assertEqual((row["event"], row["steps"]), ("planned", 3))
+        self.assertNotIn("github_unreadable", self.b.state())
+
+    def test_no_publish_sends_the_builders_own_notes_and_nothing_else(self):
+        # Single requests have always been told of a failed, not built or rejected session under --no-publish.
+        self.approve()
+        gft.run(self.b)
+        self.next_day()
+        self.b.session_output = (0, stream(outcome("not_built", "needs an owner decision")))
+        gft.run(self.b, publish=False)
+        self.assertTrue(any("was not built" in n for n in self.b.notes), self.b.notes)
+        notes = list(self.b.notes)
+        self.b.list_fails = True
+        self.next_day()
+        gft.run(self.b, publish=False)
+        self.assertEqual(self.b.notes, notes)  # no note that GitHub can't be read, and no bet event
+        self.assertNotIn("github_unreadable", self.b.state())
 
 
 class Limits(Base):

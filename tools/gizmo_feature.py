@@ -61,7 +61,11 @@ returns. Every read of GitHub goes through read_github, which turns a failure in
 about a pull request records its number, head and time, is kept by pull request and counts only when read in
 the same pass; when GitHub can't be read, nothing is decided, built, saved or sent on its account, and nothing
 is built at all while any step's pull request or the list of open pull requests is unknown.
-The owner is told each fact once, never from `run --no-publish`, which also runs no planner session. At most PLANNER_DAILY_CAP planner
+The owner is told each bet fact (a bet stopped or done) once, and never from `run --no-publish`, which also runs
+no planner session and sends no note that GitHub can't be read. `run --no-publish` still sends the builder's
+own notes on a failed, not built or rejected session, as it always has for single requests. When GitHub stays
+unreadable, a publishing run tells the owner once per stretch, not once per run (note_github); a planner run
+whose clone or fetch fails before any model session leaves the bet approved and uses up nothing. At most PLANNER_DAILY_CAP planner
 sessions per local day, counted from feature/plan-ledger/. The owner may change either daily cap in
 feature/settings.json (`builder_daily_cap`, `planner_daily_cap`), never above MAX_CAPS.
 """
@@ -502,12 +506,16 @@ class Builder(gizmo_fix.Fixer):
         return caps
 
     def planner_sessions_today(self):
+        """Planner sessions started today. A run whose preparation failed before any model session is not one."""
         today = self.clock().astimezone().date()
         count = 0
         for record in (self.folder / "plan-ledger").glob("*/run.json"):
             try:
-                started = gizmo_fix._parse(json.loads(record.read_text()).get("started_at"))
+                row = json.loads(record.read_text())
+                started = gizmo_fix._parse(row.get("started_at"))
             except (OSError, ValueError):
+                continue
+            if row.get("session") is False:
                 continue
             if started and started.astimezone().date() == today:
                 count += 1
@@ -735,10 +743,19 @@ def plan(builder, bet, at):
     (folder / "run.json").write_text(json.dumps(record, indent=2) + "\n")
     workdir = builder.workdir(run_id)
     try:
-        builder.prepare_planner(bet, workdir)
-        code, stream = builder.run_planner(bet, workdir)
-    except (subprocess.CalledProcessError, OSError) as exc:
-        code, stream = f"prepare_failed: {type(exc).__name__}", ""
+        try:
+            builder.prepare_planner(bet, workdir)
+        except (subprocess.CalledProcessError, OSError) as exc:
+            # No model session ran (the clone or fetch failed, usually GitHub out of reach): the bet stays approved
+            # and this record does not count toward the planner's daily cap.
+            result = {"outcome": "prepare_failed", "reason": type(exc).__name__}
+            record.update(result=result, session=False, finished_at=builder.clock().isoformat())
+            (folder / "run.json").write_text(json.dumps(record, indent=2) + "\n")
+            return run_id, result, []
+        try:
+            code, stream = builder.run_planner(bet, workdir)
+        except (subprocess.CalledProcessError, OSError) as exc:
+            code, stream = f"run_failed: {type(exc).__name__}", ""
     finally:
         builder.cleanup(workdir, None)
     (folder / "stream.jsonl").write_text(stream)
@@ -827,7 +844,7 @@ def refresh(builder, state, pulls=FETCH, at=None):
 
 def settle(builder, state, pulls, at, publish=True):
     """reconcile, then advance_bets. When publishing, log and tell the owner each fact once (recorded on the bet,
-    saved with the change); a --no-publish run saves nothing and so tells nobody anything. Returns whether the
+    saved with the change); a --no-publish run saves nothing and so sends no bet event. Returns whether the
     state changed, and the pull requests GitHub couldn't be read for."""
     changed, unknown = refresh(builder, state, pulls, at)
     moved, events = advance_bets(state, at, unknown)
@@ -842,9 +859,28 @@ def settle(builder, state, pulls, at, publish=True):
     return changed or moved, unknown
 
 
+def note_github(builder, state, unreadable, at):
+    """Tell the owner once per stretch of unreadable GitHub, not once per run: the first run that can't read it
+    records when the stretch began and notifies; the first run that reads it again ends the stretch. Carries no
+    record content. Returns whether the state changed."""
+    mark = state.get("github_unreadable")
+    if unreadable and not mark:
+        state["github_unreadable"] = {"since": at.isoformat()}
+        builder.notify("Feature lane: GitHub can't be read (check `gh auth status`); nothing is planned or built "
+                       "until it can")
+        builder.log("github_unreadable", since=at.isoformat())
+        return True
+    if mark and not unreadable:
+        state.pop("github_unreadable")
+        builder.log("github_readable", since=mark.get("since"))
+        return True
+    return False
+
+
 def run(builder, publish=True):
     """One pass: move bets along, then at most one session: a planner for the oldest approved bet while the
-    planner's cap allows, otherwise a builder for the oldest queued request or step."""
+    planner's cap allows, otherwise a builder for the oldest queued request or step. A publishing run tells the
+    owner once when GitHub becomes unreadable (note_github)."""
     if builder.disabled():
         return builder.log("disabled")
     with builder.locked() as locked:
@@ -856,34 +892,47 @@ def run(builder, publish=True):
         changed, unknown = settle(builder, state, pulls, at, publish)
         if changed and publish:
             builder.save(state)
-        caps = builder.caps()
-        unplanned = sorted((b for b in state["bets"].values() if b.get("status") == "approved"),
-                           key=lambda b: (b["approved_at"], b["bet"]))
-        if unplanned and not publish:
-            builder.log("planner_skipped", bet=unplanned[0]["bet"], reason="--no-publish runs no planner session")
-        elif unplanned:
-            used = builder.planner_sessions_today()
-            if used < caps["planner_daily_cap"]:
-                bet = unplanned[0]
-                run_id, result, texts = plan(builder, bet, at)
-                store_plan(builder, state, bet, run_id, result, texts, at)
+        reads = {"unreadable": pulls is None or bool(unknown)}
+        try:
+            return lane(builder, state, pulls, unknown, at, publish, reads)
+        finally:
+            if publish and note_github(builder, state, reads["unreadable"], at):
                 builder.save(state)
-                return builder.log("planned", bet=bet["bet"], run=run_id, **result)
-            builder.log("waiting_planner_cap", bet=unplanned[0]["bet"], used=used)
-        request, why = select(state, pulls, unknown)
-        if request is None:
-            return builder.log(why)
-        used = builder.sessions_today()
-        if used >= caps["builder_daily_cap"]:
-            return builder.log("waiting_daily_cap", feature=request["feature"], used=used)
-        run_id, result = attempt(builder, request, at, publish=publish)
-        if publish:
-            stored = state["requests"][request["feature"]]
-            stored["attempts"] = stored.get("attempts", []) + [{"at": at.isoformat(), "run": run_id, **result}]
-            stored["status"] = result["outcome"]
-            stored.pop("same_as", None)  # the step is its own work again; facts stay kept by pull request
+
+
+def lane(builder, state, pulls, unknown, at, publish, reads):
+    """run's one session, under its lock. Sets reads["unreadable"] when the planner couldn't reach GitHub."""
+    caps = builder.caps()
+    unplanned = sorted((b for b in state["bets"].values() if b.get("status") == "approved"),
+                       key=lambda b: (b["approved_at"], b["bet"]))
+    if unplanned and not publish:
+        builder.log("planner_skipped", bet=unplanned[0]["bet"], reason="--no-publish runs no planner session")
+    elif unplanned:
+        used = builder.planner_sessions_today()
+        if used < caps["planner_daily_cap"]:
+            bet = unplanned[0]
+            run_id, result, texts = plan(builder, bet, at)
+            if result["outcome"] == "prepare_failed":  # the bet stays approved; nothing is used up
+                reads["unreadable"] = True
+                return builder.log("waiting_github", bet=bet["bet"], run=run_id, reason=result["reason"])
+            store_plan(builder, state, bet, run_id, result, texts, at)
             builder.save(state)
-        return builder.log("attempted", feature=request["feature"], run=run_id, published=publish, **result)
+            return builder.log("planned", bet=bet["bet"], run=run_id, **result)
+        builder.log("waiting_planner_cap", bet=unplanned[0]["bet"], used=used)
+    request, why = select(state, pulls, unknown)
+    if request is None:
+        return builder.log(why)
+    used = builder.sessions_today()
+    if used >= caps["builder_daily_cap"]:
+        return builder.log("waiting_daily_cap", feature=request["feature"], used=used)
+    run_id, result = attempt(builder, request, at, publish=publish)
+    if publish:
+        stored = state["requests"][request["feature"]]
+        stored["attempts"] = stored.get("attempts", []) + [{"at": at.isoformat(), "run": run_id, **result}]
+        stored["status"] = result["outcome"]
+        stored.pop("same_as", None)  # the step is its own work again; facts stay kept by pull request
+        builder.save(state)
+    return builder.log("attempted", feature=request["feature"], run=run_id, published=publish, **result)
 
 
 def approve(builder, source_id, auto_merge=False):
