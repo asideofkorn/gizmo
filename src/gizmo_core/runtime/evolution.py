@@ -14,6 +14,7 @@ import time
 import threading
 from typing import Any, Literal
 
+import provenance
 from store import Store, Conflict
 import entity_domain
 import input_capture
@@ -963,7 +964,7 @@ class Evolution:
         claim = {'claim_id':claim_id,'domain':domain,'subject':subject,'predicate':predicate,'versions':[
             {'version':1,'value':copy.deepcopy(value),'sources':copy.deepcopy(sources), 'effective_from':effective_from,
              'effective_to':effective_to,'origin':origin,'contributor':self.worker_id or 'local-client',
-             'capture_method':'directed' if self.worker_id else 'contribution','recorded_at':now(),
+             'capture_method':'directed' if self.worker_id else 'contribution','recorded_at':now(),'writer':provenance.current(),
              **(approval or evolution_approval.stamp(evolution_approval.NONE)),
              'original_authors':sorted({e['author'] for e in evidence if e.get('author')})}]}
         state['claims'][claim_id] = claim

@@ -8,6 +8,8 @@ at standing approval also changes with a later event under the same rule.
 import copy
 import json
 
+import provenance
+
 from evolution import day, digest, projected, text
 import evolution_approval as approval_levels
 import evolution_batch
@@ -20,7 +22,7 @@ MAX_SOURCES = 16
 CLOSED = ('promoted', 'rejected', 'superseded', 'abandoned')
 # Fields a new version never inherits: they describe the version that set them.
 OWN = ('claim_id', 'domain', 'review', 'repair_id', 'rollback_of', 'rollback_reason', 'basis', 'reason',
-       'approval', 'approved_by', 'approval_sources', 'standing_rule', 'protected', 'change_id', 'undo_of')
+       'approval', 'approved_by', 'approval_sources', 'standing_rule', 'protected', 'change_id', 'undo_of', 'writer')
 ISSUES = {'value_type': 'the kind of value', 'object_fields': 'the fields or their types'}
 
 
@@ -155,7 +157,8 @@ def apply(engine, state, claim_id, sources, reason, changes, value, as_of, recor
                **({'base_approval_sources': copy.deepcopy(first)} if first else {}),
                'original_authors': sorted(authors | set(claim['original_authors'])),
                'contributor': engine.worker_id or 'local-client',
-               'capture_method': CORRECTION if correction else UPDATE, 'recorded_at': recorded_at, **stamp}
+               'capture_method': CORRECTION if correction else UPDATE, 'recorded_at': recorded_at, **stamp,
+               'writer': provenance.current()}
     row['versions'].append(version)
     claim_proposals.settle_update(state, claim_id, version, fields)
     nomination = (engine._nominate(state, claim['domain'], 'A correction requires a model review.') if correction
