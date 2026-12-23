@@ -6,6 +6,7 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from core import Core
+from evolution import Evolution
 import fixtures
 import read_session
 import request_metrics
@@ -15,6 +16,7 @@ GIT_BUDGET = 22  # Every Git subprocess one get_context starts, including the re
 RECEIPT_CALLS = 2  # Finding a returned input's publication: one history walk and one state read.
 PUBLICATION_CALLS = 3  # Finding all returned inputs' publications: a common ancestor, one walk, one state read.
 MISSING_TASK ="task-" + "0" * 64
+SHED = {"predicates": {"hook": {"value_type": "string", "cardinality": "one", "temporal": False}}}
 
 
 class GetContextWorkTests(unittest.TestCase):
@@ -105,6 +107,34 @@ class GetContextWorkTests(unittest.TestCase):
             for row in inputs:
                 self.assertEqual(row["revision"], published[row["source_id"]])
                 self.assertEqual(row["expansion"]["revision"], published[row["source_id"]])
+
+    def test_claim_source_checks_do_not_grow_with_the_domain(self):
+        core = self.workspace("The shed hinge squeaks.")
+        evolution = Evolution(core.store.root, writable=True, can_execute=True)
+        evolution.bootstrap_domain("boot", "garden", SHED, "Reviewed fictional contract",
+                                   evolution.discover_evolution()["revision"])
+
+        def grow(count):
+            # Each claim cites its own input, published at its own revision.
+            for n in range(len(evolution.query_domain("garden", limit=100)["matches"]), count):
+                saved = core.capture_input(operation_id=f"shed-{n}", title=f"Shed note {n}", input_type="observation",
+                                           content=f"Trowel {n} hangs in the shed.", author="Fixture author",
+                                           captured="2026-11-30", coverage="full", tags=["fixture"],
+                                           expected_revision=core.store.read()[0])
+                source = {"source_id": saved["result"]["source_id"], "revision": saved["revision"], "locator": "line 1"}
+                evolution.capture_claim(f"claim-{n}", "garden", f"Trowel {n}", "hook", f"Hook {n}", [source],
+                                        evolution.discover_evolution()["revision"])
+
+        # Every claim's sources are checked on each search, so the cost must not grow with the claims.
+        costs = []
+        for count in (2, 10):
+            grow(count)
+            found, _, counts = self.measure(core, query="trowel")
+            self.assertEqual(sum(row.get("kind") == "evolution_claim" for row in found["matches"]), count)
+            self.assertTrue(all(source["availability"] == "available" for row in found["matches"]
+                                if row.get("kind") == "evolution_claim" for source in row["evidence"]))
+            costs.append(counts["git_calls"])
+        self.assertEqual(costs[0], costs[1])
 
 
 if __name__ == "__main__":
