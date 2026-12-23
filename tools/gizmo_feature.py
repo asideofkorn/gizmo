@@ -64,8 +64,11 @@ is built at all while any step's pull request or the list of open pull requests 
 The owner is told each bet fact (a bet stopped or done) once, and never from `run --no-publish`, which also runs
 no planner session and sends no note that GitHub can't be read. `run --no-publish` still sends the builder's
 own notes on a failed, not built or rejected session, as it always has for single requests. When GitHub stays
-unreadable, a publishing run tells the owner once per stretch, not once per run (note_github); a planner run
-whose clone or fetch fails before any model session leaves the bet approved and uses up nothing. At most PLANNER_DAILY_CAP planner
+unreadable, a publishing run tells the owner once per stretch, not once per run (note_github). GitHub counts as
+unreadable only when a call to it failed: the pull request list or a lookup (read_github), or the planner's
+clone or fetch from GitHub (GitHubUnreachable, told apart by the step that failed). Then the bet stays approved,
+nothing is recorded or used up, and the run waits. Any other failure while preparing a planner session (the
+pinned text missing or changed, the disk, the local clone) fails the plan, as it always has. At most PLANNER_DAILY_CAP planner
 sessions per local day, counted from feature/plan-ledger/. The owner may change either daily cap in
 feature/settings.json (`builder_daily_cap`, `planner_daily_cap`), never above MAX_CAPS.
 """
@@ -479,6 +482,11 @@ def select(state, pulls, unknown=()):
     return queued[0], None
 
 
+class GitHubUnreachable(Exception):
+    """The network step of preparing a planner session, the clone or fetch from GitHub, failed. Never raised for
+    a local fault: pinned text missing or changed, the disk, or the local clone's own state."""
+
+
 class Builder(gizmo_fix.Fixer):
     """The fixer's sandboxed session and trusted clone, with a request in place of a problem."""
 
@@ -506,16 +514,12 @@ class Builder(gizmo_fix.Fixer):
         return caps
 
     def planner_sessions_today(self):
-        """Planner sessions started today. A run whose preparation failed before any model session is not one."""
         today = self.clock().astimezone().date()
         count = 0
         for record in (self.folder / "plan-ledger").glob("*/run.json"):
             try:
-                row = json.loads(record.read_text())
-                started = gizmo_fix._parse(row.get("started_at"))
+                started = gizmo_fix._parse(json.loads(record.read_text()).get("started_at"))
             except (OSError, ValueError):
-                continue
-            if row.get("session") is False:
                 continue
             if started and started.astimezone().date() == today:
                 count += 1
@@ -593,6 +597,26 @@ class Builder(gizmo_fix.Fixer):
             return "timeout", out
 
     # ---- the planner session -----------------------------------------------------------------------------
+    def fetch_source(self):
+        """The fixer's refresh_source, with its network step told apart by which step failed, not by the kind of
+        error. Local steps first: Git itself runs, and an existing clone is a sound Git clone (an occupied folder
+        that isn't one is a local fault). Then the network step, `git clone` from GitHub into an empty place or
+        `git fetch` into that sound clone; only its failure raises GitHubUnreachable."""
+        source = self.folder / "source"
+        subprocess.run(["git", "--version"], capture_output=True, check=True)
+        if (source / ".git").is_dir():
+            self.git("rev-parse", "--verify", "-q", "HEAD")
+            step, network = "fetch", ["git", "-C", str(source), "-c", "core.hooksPath=/dev/null", "fetch", "-q",
+                                      "--prune", "origin", "main"]
+        elif source.exists() and any(source.iterdir()):
+            raise OSError(f"{source} is not a Git clone")
+        else:
+            step, network = "clone", ["git", "clone", "-q", f"https://github.com/{REPOSITORY}.git", str(source)]
+        try:
+            subprocess.run(network, capture_output=True, text=True, check=True)
+        except (subprocess.CalledProcessError, OSError) as exc:
+            raise GitHubUnreachable(f"git {step} failed: {type(exc).__name__}") from exc
+
     def planner_command(self):
         prompt = PLANNER_PROMPT.format(turns=PLANNER["max_turns"], minutes=PLANNER["timeout_seconds"] // 60,
                                        steps=MAX_STEPS, gates=", ".join(f"`{g}`" for g in GATES))
@@ -606,9 +630,10 @@ class Builder(gizmo_fix.Fixer):
                 "-p", prompt]
 
     def prepare_planner(self, bet, workdir):
-        """A standalone checkout of main with the bet beside it; no virtual environment, nothing to run."""
+        """A standalone checkout of main with the bet beside it; no virtual environment, nothing to run. Raises
+        GitHubUnreachable only when the one network step, the clone or fetch from GitHub, failed."""
         text = self.bet_text(bet)
-        self.refresh_source()
+        self.fetch_source()
         base = self.git("rev-parse", "origin/main").strip()
         subprocess.run(["git", "clone", "-q", "--no-hardlinks", "--no-checkout", str(self.folder / "source"),
                         str(workdir)], check=True)
@@ -722,12 +747,17 @@ def attempt(builder, request, at, publish=True):
     return run_id, result
 
 
-def ledger_folder(builder, name, prefix, key, at):
+def ledger_id(builder, name, prefix, key, at):
     base_id = run_id = f"{prefix}-{at.strftime('%Y%m%d-%H%M%S')}-{key[:8]}"
     number = 1
     while (builder.folder / name / run_id).exists():
         number += 1
         run_id = f"{base_id}-{number}"
+    return run_id
+
+
+def ledger_folder(builder, name, prefix, key, at, run_id=None):
+    run_id = run_id or ledger_id(builder, name, prefix, key, at)
     folder = builder.folder / name / run_id
     folder.mkdir(parents=True, mode=0o700)
     return run_id, folder
@@ -736,26 +766,30 @@ def ledger_folder(builder, name, prefix, key, at):
 def plan(builder, bet, at):
     """One planner session for one bet. Returns the run ID, the result and the specifications kept, each with
     its position in the planner's list, which is also how `dropped` numbers them."""
-    run_id, folder = ledger_folder(builder, "plan-ledger", "pl", bet["bet"], at)
-    record = {"run_id": run_id, "bet": bet["bet"], "started_at": at.isoformat(), "model": PLANNER["model"],
-              "effort": PLANNER["effort"], "max_turns": PLANNER["max_turns"],
-              "timeout_seconds": PLANNER["timeout_seconds"]}
-    (folder / "run.json").write_text(json.dumps(record, indent=2) + "\n")
+    run_id = ledger_id(builder, "plan-ledger", "pl", bet["bet"], at)
     workdir = builder.workdir(run_id)
     try:
         try:
             builder.prepare_planner(bet, workdir)
-        except (subprocess.CalledProcessError, OSError) as exc:
-            # No model session ran (the clone or fetch failed, usually GitHub out of reach): the bet stays approved
-            # and this record does not count toward the planner's daily cap.
-            result = {"outcome": "prepare_failed", "reason": type(exc).__name__}
-            record.update(result=result, session=False, finished_at=builder.clock().isoformat())
-            (folder / "run.json").write_text(json.dumps(record, indent=2) + "\n")
-            return run_id, result, []
-        try:
-            code, stream = builder.run_planner(bet, workdir)
-        except (subprocess.CalledProcessError, OSError) as exc:
-            code, stream = f"run_failed: {type(exc).__name__}", ""
+            failure = None
+        except GitHubUnreachable as exc:
+            # GitHub itself was out of reach: no session started, so no ledger record and nothing used up; the bet
+            # stays approved and the run waits like any other unreadable-GitHub case.
+            return None, {"outcome": "github_unreachable", "reason": str(exc)}, []
+        except (subprocess.CalledProcessError, OSError) as exc:  # a local fault: the plan fails, as it always has
+            failure = f"prepare_failed: {type(exc).__name__}"
+        run_id, folder = ledger_folder(builder, "plan-ledger", "pl", bet["bet"], at, run_id)
+        record = {"run_id": run_id, "bet": bet["bet"], "started_at": at.isoformat(), "model": PLANNER["model"],
+                  "effort": PLANNER["effort"], "max_turns": PLANNER["max_turns"],
+                  "timeout_seconds": PLANNER["timeout_seconds"]}
+        (folder / "run.json").write_text(json.dumps(record, indent=2) + "\n")
+        if failure:
+            code, stream = failure, ""
+        else:
+            try:
+                code, stream = builder.run_planner(bet, workdir)
+            except (subprocess.CalledProcessError, OSError) as exc:
+                code, stream = f"run_failed: {type(exc).__name__}", ""
     finally:
         builder.cleanup(workdir, None)
     (folder / "stream.jsonl").write_text(stream)
@@ -896,12 +930,16 @@ def run(builder, publish=True):
         try:
             return lane(builder, state, pulls, unknown, at, publish, reads)
         finally:
-            if publish and note_github(builder, state, reads["unreadable"], at):
-                builder.save(state)
+            # Only the outage marker, on a fresh read of what is saved: whatever lane changed in memory is saved by
+            # lane itself on the paths that completed, and never here, even when lane raised.
+            saved = builder.state() if publish else None
+            if publish and note_github(builder, saved, reads["unreadable"], at):
+                builder.save(saved)
 
 
 def lane(builder, state, pulls, unknown, at, publish, reads):
-    """run's one session, under its lock. Sets reads["unreadable"] when the planner couldn't reach GitHub."""
+    """run's one session, under its lock. Sets reads["unreadable"] when the planner's clone or fetch from GitHub
+    failed."""
     caps = builder.caps()
     unplanned = sorted((b for b in state["bets"].values() if b.get("status") == "approved"),
                        key=lambda b: (b["approved_at"], b["bet"]))
@@ -912,9 +950,9 @@ def lane(builder, state, pulls, unknown, at, publish, reads):
         if used < caps["planner_daily_cap"]:
             bet = unplanned[0]
             run_id, result, texts = plan(builder, bet, at)
-            if result["outcome"] == "prepare_failed":  # the bet stays approved; nothing is used up
+            if result["outcome"] == "github_unreachable":  # the bet stays approved; nothing is used up
                 reads["unreadable"] = True
-                return builder.log("waiting_github", bet=bet["bet"], run=run_id, reason=result["reason"])
+                return builder.log("waiting_github", bet=bet["bet"], reason=result["reason"])
             store_plan(builder, state, bet, run_id, result, texts, at)
             builder.save(state)
             return builder.log("planned", bet=bet["bet"], run=run_id, **result)

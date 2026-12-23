@@ -39,10 +39,13 @@ reasoning or the text of failed calls.
 
 The brief is the list; the feature lane's notifications are what reaches the owner between briefs.
 - A bet that stops or finishes is told once, recorded on the bet, never again on later runs.
-- When GitHub can't be read (offline, an expired `gh` sign-in, a clone or fetch that fails before a planner
-  session), the owner is told once per stretch, not once per run, and the stretch ends at the first run that
-  reads GitHub again. Nothing is planned or built meanwhile; a bet waiting for its planner stays approved and
-  uses up none of the day's planner sessions.
+- When GitHub can't be read, the owner is told once per stretch, not once per run, and the stretch ends at the
+  first run that reads GitHub again. Only a failed call to GitHub counts: the list of pull requests, a lookup
+  of one, or the planner's own clone or fetch from GitHub (offline, an expired `gh` sign-in). Nothing is
+  planned or built meanwhile; a bet waiting for its planner stays approved, and no planner record is written
+  or counted. Any other failure while preparing a planner session (the pinned bet text missing or changed, a
+  full disk, a broken local clone) fails the plan with a note naming the bet, as it always has, and the lane
+  goes on to other requests.
 - `gizmo_feature.py run --no-publish` sends none of those: no bet event, no note that GitHub can't be read,
   and it runs no planner session. It still sends the builder's own notes on a session that failed, was not
   built, or was not published because a check rejected it, exactly as it always has for single requests.
