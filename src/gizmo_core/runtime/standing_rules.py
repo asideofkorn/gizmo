@@ -219,7 +219,8 @@ def applied(engine, state, reference, action, claim, after, fields, sources):
     if reviewed is not None:
         import evolution_additions
         reviewed_as = projected({**claim, 'value': after}, reviewed['contract'])[0]
-        unreviewed = evolution_additions.standing_refusal(reviewed, reviewed_as['predicate'], reviewed_as['value'])
+        unreviewed = evolution_additions.standing_refusal(reviewed, reviewed_as['predicate'], reviewed_as['value'],
+                                                          evolution_additions.retired(state, claim['domain']))
         if unreviewed:
             raise PermissionError(f'{unreviewed}{ask}')
     if action not in scope['actions']:

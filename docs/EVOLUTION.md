@@ -83,7 +83,12 @@ route: capture claims in the new shape, `nominate_domain` drafts a candidate, an
      exactly when that version would be, and the PostgreSQL purge scrubs it with that candidate.
    - **Roll back** takes the field out of the contract and retires its name in that predicate for good. The
      decision is a tombstone in `retired_contract_fields`, keyed by domain, predicate and field. It holds no
-     source, so withdrawing or purging what the addition cited never removes or hides it. No claim changes: a
+     source, so withdrawing or purging what the addition cited never removes or hides it. It holds under every
+     name a rename ever connected the predicate to, in either direction (from every version's migrations and from
+     `contract_renames`, which promotion writes and which cites no source, so a purge can't erase it), and it
+     beats a version that declares the name: claims holding it read as `rolled_back_field` and no standing rule
+     writes it, whichever version is in force. If a name is reused for an unrelated predicate, the field stays
+     retired there too; that is the safe side. No claim changes: a
      claim that holds the field keeps its value, versions and approval level and stays readable, listed under
      `provisional` with reason `rolled_back_field`. The contract lists the name under `rolled_back_fields`.
      `rolled_back_additions` shows `approved_by` and `approval_sources` from a separate `contract_approvals`
@@ -100,9 +105,9 @@ route: capture claims in the new shape, `nominate_domain` drafts a candidate, an
   one. Reviewing: an attended local `--write` connection with the owner's saved words; the operator profile is
   not needed. Unattended, worker and hosted connections can't review.
 - **Withheld contracts.** While the contract in force is withheld because sources behind it were withdrawn (or
-  the PostgreSQL purge has scrubbed it), nothing here runs: adding, confirming and rolling back are all
-  refused. Evaluation already refuses to evaluate a draft while the evidence it pinned is withdrawn, so
-  nothing is promoted over a withheld contract either.
+  the PostgreSQL purge has scrubbed it), adding, confirming and rolling back are all refused. Evaluation already
+  refuses to evaluate a draft while the evidence it pinned is withdrawn, so nothing is promoted over a withheld
+  contract either. The way out is the operator's `rollback_domain`, which additions never block (below).
 - **Withdrawn and purged sources.** A provisional field depends on the source it cites, as a claim does. Withdrawing
   that source takes it out of force on both stores (`_active` checks Core's withdrawn sources; evolution state
   isn't filtered on read on either store), and claims that hold it read as provisional with their values kept.
@@ -138,26 +143,42 @@ route: capture claims in the new shape, `nominate_domain` drafts a candidate, an
     versioned contract, so each operation that changes the version in force has a rule (listed together in
     `evolution_additions.VERSION_CHANGES`):
     - `bootstrap_domain` only runs for a domain with no contract and no claims, so nothing exists yet.
-    - Promotion (`review_domain_change`) is refused as above. A retired name on a predicate the draft migrates is
-      retired under the new name too.
-    - `rollback_domain` is refused while any provisional field waits for the owner, and to a version that declares
-      a name the owner rolled back. Settle the fields first.
-    - `review_contract_additions` confirms only a provisional field in force on a contract not withheld.
-    - The PostgreSQL purge only scrubs a version to a withheld stub.
+    - Promotion (`review_domain_change`) is refused as above; the operator drafts without the names it lists, or
+      has the owner settle them first. Its renames are recorded in `contract_renames`.
+    - `rollback_domain` is never refused because of additions. Provisional fields waiting for the owner are
+      superseded (listed under `superseded_additions`): claims keep their values, and an agent may add the field
+      again. Rollbacks stay in force under every connected name, even where the restored version declares the
+      field.
+    - `review_contract_additions` confirms only a provisional field in force on a contract not withheld, and both
+      decisions refuse while the contract is withheld.
+    - Withdrawing a source takes a provisional field out of force and blocks nothing. The PostgreSQL purge deletes
+      the addition records citing what it purges and scrubs versions to a withheld stub; it never touches a
+      tombstone or a recorded rename.
 
-  A claim awaiting review doesn't match, but it still outranks an agent's claim for the same subject and predicate,
-  so the agent's value can't read as the match meanwhile.
+  **What always stays possible.** From every reachable state the operator can make a readable version the one in
+  force with `rollback_domain`, which leaves no provisional field waiting: the bootstrapped version has no
+  candidate, so it is never withheld. (A domain whose first version came from a draft, with every version's
+  sources withdrawn, has no readable version to go back to; that predates additions.) The owner can settle any
+  provisional field in force while the contract is readable.
+
+  **Claims without the field keep their standing.** A claim awaiting review doesn't match. It still outranks a
+  claim of lower rank for the same subject and predicate, so an agent's value can't read as the match meanwhile,
+  but it never ties: a rival of equal or higher rank keeps matching. An addition, a withdrawal of what it cites and
+  a rollback also leave a draft waiting for the operator valid: its fingerprint covers the reviewed contract, not
+  the provisional fields, and promotion checks the additions again.
 
   What this narrows: an owner-approved claim that holds a provisional field waits for the field's review before
-  it matches; `rollback_domain` waits until the owner has settled every provisional field; standing rules never write a field outside the reviewed contract (before, a standing capture could
-  save an undeclared field and list the claim as provisional); a rolled-back name never comes back, by add or by
-  draft; and a predicate with a provisional field can't be renamed by a draft until the owner settles it.
+  it matches; `rollback_domain` supersedes fields still waiting for the owner; standing rules never write a field
+  outside the reviewed contract (before, a standing capture could save an undeclared field and list the claim as
+  provisional); a rolled-back name never comes back, by add, by draft or by moving the version in force; and a
+  predicate with a provisional field can't be renamed by a draft until the owner settles it.
 - **Which contract each reader sees.** With the provisional fields: `capture_claim`, `update_claim`,
   `retire_claims` when it splits a claim, the dates check and `query_domain` (so claims can use them, under the
   invariant above), and `discover_evolution` (marked). The reviewed contract only: what workers draft from,
   evaluation's `contract_diff`, promotion, and standing rules.
 - **Storage.** No format change. Each addition is a record in `contract_additions`, and each rollback a
-  tombstone in `retired_contract_fields`, both kept apart from the contract versions. An older runtime ignores
+  tombstone in `retired_contract_fields`; promotion records its predicate renames in `contract_renames`. All are
+  kept apart from the contract versions. An older runtime ignores
   them and lists claims that hold a provisional field as provisional. A nested object field sets the same
   evolution format marker (5) that a version 4 draft sets.
 

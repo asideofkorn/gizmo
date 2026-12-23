@@ -698,8 +698,9 @@ class Evolution:
             else:
                 matches.append(item)
         groups = {}
-        # A claim the owner approved that waits for a field's review doesn't match, but it still outranks an agent's
-        # claim for the same subject: it competes here, so the agent's value can't read as the match meanwhile.
+        # A claim the owner approved that waits for a field's review doesn't match, but it still outranks a claim of
+        # lower rank for the same subject, so an agent's value can't read as the match meanwhile. It never ties: a
+        # rival of equal or higher rank keeps its standing, as it had before the field was added.
         for item in matches + awaiting:
             groups.setdefault((item['subject'], item['predicate']), []).append(item)
         conflicted = set()
@@ -716,6 +717,9 @@ class Evolution:
                 for right in items[index + 1:]:
                     if evolution_succession.overlap(left, right) and left['value'] != right['value']:
                         ranks = evolution_approval.rank(left), evolution_approval.rank(right)
+                        if (left in awaiting or right in awaiting) and (
+                                ranks[0] == ranks[1] or (left in awaiting) == (ranks[1] > ranks[0])):
+                            continue  # an awaiting claim conflicts a rival only by outranking it
                         if ranks[0] > ranks[1]:
                             conflicted.add(right['claim_id'])
                         elif ranks[1] > ranks[0]:
@@ -752,7 +756,9 @@ class Evolution:
 
     def _fingerprint(self, state, domain):
         claims = self._claims(state, domain)
-        return digest({'claims': claims, 'active': self._active(state, domain),
+        # The reviewed version, not the overlay: an addition, a withdrawal of what it cites or the owner's rollback
+        # leaves a draft waiting for the operator valid. Promotion re-runs declared_by against the additions then.
+        return digest({'claims': claims, 'active': self._reviewed(state, domain),
                        'sources': [self._evidence(c) for c in claims],
                        'entities':[self._entity_status(c) for c in claims]})
 
@@ -2106,7 +2112,7 @@ class Evolution:
                 'candidate_id':candidate_id,'reason':reason,'reviewed_at':now(),'authority':'operator_review','validation':validation}
             entry['active_version']=version;entry['history'].append({'action':'promote','version':version,'candidate_id':candidate_id})
             import evolution_additions
-            evolution_additions.carry_rollbacks(state, domain, candidate['contract'].get('migrations'))
+            evolution_additions.record_renames(state, domain, candidate['contract'].get('migrations'), version)
             candidate.update(status='promoted',promoted_version=version,review_reason=reason)
             result = {'candidate_id':candidate_id,'domain':domain,'version':version,'status':'promoted','validation':validation}
             if batch:
@@ -2122,8 +2128,9 @@ class Evolution:
             entry=state.get('domains',{}).get(domain)
             if not entry or str(version) not in entry['versions']:raise ValueError('Unknown reviewed contract version.')
             import evolution_additions
-            refusal = evolution_additions.rollback_refusal(state, domain, entry['versions'][str(version)])
-            if refusal: raise ValueError(refusal)
+            # Never refused because of additions: it is the exit from a withheld contract. Fields waiting for the
+            # owner are superseded rather than carried onto a version they were never added to.
+            superseded = evolution_additions.supersede_waiting(state, domain, version)
             old=entry['active_version'];entry['active_version']=version
             entry['history'].append({'action':'rollback','from_version':old,'version':version,'reason':reason,'recorded_at':now()})
             matches,provisional,gaps=self._view(state,domain)
@@ -2131,7 +2138,7 @@ class Evolution:
                 self._nominate(state, domain, 'Reviewed contract rollback changed the batch baseline.')
             return {'domain':domain,'version':version,'status':'rolled_back','claim_count':len(self._claims(state,domain)),
                     'visible_claims':len(matches),'provisional_claims':len(provisional),'source_gaps':len(gaps),
-                    'canonical_claims_preserved':True}
+                    'canonical_claims_preserved':True,**({'superseded_additions':superseded} if superseded else {})}
         return self._write(operation_id,{'method':'rollback','domain':domain,'version':version,'reason':reason},expected_revision,apply,review=True)
 
     def get_evolution_worker_skill(self, expected_sha256: str | None = None) -> dict[str, Any]:

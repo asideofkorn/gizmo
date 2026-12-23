@@ -4,6 +4,7 @@ import unittest
 from unittest.mock import patch
 
 import test_evolution
+import evolution_additions
 from test_evolution import owner_word
 from core import Core
 from evolution import Evolution
@@ -465,15 +466,25 @@ class ContractAdditionTests(unittest.TestCase):
         reviewed = entry['versions'][str(entry['active_version'])]['contract']
         provisional = {(r['predicate'], r['field']) for r in state.get('contract_additions', {}).values()
                        if r['status'] == 'provisional'}
-        unsettled = provisional | {(r['predicate'], r['field']) for r in state.get('retired_contract_fields', {}).values()}
+        # A rollback holds under every name a rename ever connected its predicate to, either way, in any version.
+        renames = {(old, spec.get('predicate', old)) for version in entry['versions'].values()
+                   for old, spec in (version['contract'].get('migrations') or {}).items()}
+        renames |= {(r['from'], r['to']) for r in state.get('contract_renames', {}).values()}
+        retired = set()
+        for row in state.get('retired_contract_fields', {}).values():
+            names, grown = {row['predicate']}, True
+            while grown:
+                grown = {b for a, b in renames | {(b, a) for a, b in renames} if a in names} - names
+                names |= grown
+            retired |= {(name, row['field']) for name in names}
+        unsettled = provisional | retired
         migrations = reviewed.get('migrations', {})
-        for predicate, field in unsettled:
+        for predicate, field in provisional:
+            # Only the owner's confirm makes a provisional field reviewed (it is then no longer provisional).
             target = migrations.get(predicate, {}).get('predicate')
-            if (predicate, field) in provisional:
-                self.assertIsNone(target, f'{where}: a reviewed version migrates {predicate!r}, which has a provisional field')
-            for name in {predicate, target} - {None}:
-                self.assertNotIn(field, (reviewed['predicates'].get(name) or {}).get('fields', {}),
-                                 f'{where}: a reviewed version declares the unsettled {field!r} on {name!r}')
+            self.assertIsNone(target, f'{where}: a reviewed version migrates {predicate!r}, which has a provisional field')
+            self.assertNotIn(field, (reviewed['predicates'].get(predicate) or {}).get('fields', {}),
+                             f'{where}: a reviewed version declares the provisional {field!r} on {predicate!r}')
         for claim in self.agent.query_domain('library', limit=100)['matches']:
             if claim['approval'] not in ('standing', 'explicit'):
                 continue
@@ -482,8 +493,19 @@ class ContractAdditionTests(unittest.TestCase):
             value, saved = claim['value'], claim.get('original_predicate', claim['predicate'])
             if isinstance(value, dict):
                 self.assertLessEqual(set(value), set(spec.get('fields', {})), f'{where}: {claim["claim_id"]} holds unreviewed fields')
-                self.assertFalse({(saved, field) for field in value} & unsettled,
+                self.assertFalse({(name, field) for field in value for name in (saved, claim['predicate'])} & unsettled,
                                  f'{where}: {claim["claim_id"]} matches with authority over an unsettled field')
+
+    def assert_exit(self, where):
+        """Liveness: from here the operator can always reach a readable contract with no field waiting for the owner,
+        by making the bootstrapped version (which has no candidate, so it is never withheld) the one in force."""
+        self.e.rollback_domain(self.op(), 'library', 1, 'Fictional operator exit', self.rev())  # even if already in force
+        state = self.stored()
+        self.assertEqual([r['addition_id'] for r in state.get('contract_additions', {}).values()
+                          if r['status'] == 'provisional'], [], f'{where}: a field still waits after the exit')
+        self.assertFalse(self.agent.query_domain('library', include_contract=True)['contract'].get('details_withheld'),
+                         f'{where}: the contract is still withheld after the exit')
+        self.assert_invariant(where, 'the exit')
 
     def run_in_order(self, order):
         rule = self.standing()
@@ -564,6 +586,7 @@ class ContractAdditionTests(unittest.TestCase):
             except (ValueError, PermissionError):
                 pass  # a refusal is an outcome too; the invariant must hold either way
             self.assert_invariant(order, step)
+        self.assert_exit(order)
 
     def test_workers_are_told_what_the_owner_rolled_back(self):
         addition = self.add({'desk_note': NOTE})['added'][0]['addition_id']
@@ -754,14 +777,15 @@ class ContractAdditionTests(unittest.TestCase):
                 refused('only the contract the owner has reviewed', lambda: under_rule('update', {'stage': 'ready'}))
         elif operation == 'rollback_domain':
             # An operator restores the first, bootstrapped version (no candidate, so never withheld).
-            back = lambda: self.e.rollback_domain(self.op(), 'library', 1, 'Fictional operator rollback', self.rev())
+            # Never refused because of additions: it is the way out of a withheld contract. A field waiting for the
+            # owner is superseded, not carried onto a version it was never added to.
+            result = self.e.rollback_domain(self.op(), 'library', 1, 'Fictional operator rollback', self.rev())['result']
+            self.assertEqual(self.stored()['domains']['library']['active_version'], 1, where)
+            self.assertEqual(result.get('superseded_additions', []), [cell['addition']] if pending else [], where)
             if pending:
-                refused('provisional fields waiting for the owner', back)
-            else:
-                back()
-                self.assertEqual(self.stored()['domains']['library']['active_version'], 1, where)
-                if retired and not stale:
-                    self.assertEqual(self.read().get('reason'), 'rolled_back_field', where)
+                self.assertEqual(self.stored()['contract_additions'][cell['addition']]['status'], 'superseded', where)
+            if retired and not stale:
+                self.assertEqual(self.read().get('reason'), 'rolled_back_field', where)
         elif operation == 'rename' and not visible:
             before = self.stored()['domains']['library']['active_version']
             refused('source evidence is unavailable', lambda: drafted(rename=True))
@@ -776,7 +800,7 @@ class ContractAdditionTests(unittest.TestCase):
                 promote()
                 self.assertEqual(self.read()['predicate'], 'lending', where)
                 if retired:  # the retired name follows the rename
-                    self.assertIn('library:lending.desk_note', self.stored()['retired_contract_fields'], where)
+                    self.assertIn(('lending', 'desk_note'), evolution_additions.retired(self.stored(), 'library'), where)
                     self.assertEqual(self.read().get('reason'), 'rolled_back_field', where)
                     refused('rolled back by the owner', lambda: self.add(
                         {'desk_note': NOTE}, ['stage', 'title'], predicate='lending', engine=scheduled,
@@ -830,6 +854,7 @@ class ContractAdditionTests(unittest.TestCase):
                 rows = state.get('contract_additions', {})
                 self.assertEqual(cell['addition'] in rows, not (postgres and source != 'live'), where)
         self.assert_invariant(where)
+        self.assert_exit(where)
 
     def test_a_retired_name_follows_a_rename(self):
         addition = self.add({'desk_note': NOTE})['added'][0]['addition_id']
@@ -847,22 +872,79 @@ class ContractAdditionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'rolled back by the owner'):
             self.add({'desk_note': NOTE}, predicate='lending', engine=Evolution(self.root, writable=True, unattended=True))
 
-    def test_rollback_domain_refuses_while_fields_wait_and_to_a_retired_name(self):
+    def test_a_retired_name_follows_a_rename_backwards_through_rollback_domain(self):
+        self.agent.capture_claim(self.op(), 'library', 'Tidal Atlas', 'branch', 'North', [self.source], self.rev())
+        string = {'value_type': 'string', 'cardinality': 'one', 'temporal': False}
+        candidate, _ = self.draft({'predicates': {'lending': LOAN['predicates']['loan'], 'copies':
+                                   LOAN['predicates']['copies'], 'branch': string},
+                                   'migrations': {'loan': {'predicate': 'lending'}}})
+        self.e.review_domain_change(self.op(), candidate, True, 'Fictional operator review', self.rev())
+        addition = self.add({'desk_note': NOTE}, predicate='lending')['added'][0]['addition_id']
+        self.review([{'addition_id': addition, 'decision': 'roll_back'}])
+        self.e.rollback_domain(self.op(), 'library', 1, 'Back before the rename', self.rev())
+        self.assertEqual(self.contract()['rolled_back_fields'], {'loan': ['desk_note']})
+        with self.assertRaisesRegex(ValueError, 'rolled back by the owner'):
+            self.add({'desk_note': NOTE}, engine=Evolution(self.root, writable=True, unattended=True))
+        # The rename is kept apart from the version, so it holds even if the version's migrations are gone.
+        state = self.stored()
+        del state['domains']['library']['versions']['2']['contract']['migrations']
+        self.assertIn(('loan', 'desk_note'), evolution_additions.retired(state, 'library'))
+
+    def test_rollback_domain_supersedes_waiting_fields_and_a_rollback_beats_a_declaration(self):
         word = owner_word(self.core, 'Fixture agent: Keep the desk note? Fictional owner: Yes.')
         first = self.add({'desk_note': NOTE})['added'][0]['addition_id']
         self.review([{'addition_id': first, 'decision': 'confirm'}], **word)  # version 2 declares desk_note
         again = owner_word(self.core, 'Fixture agent: Note "hold"? Fictional owner: Yes.', word['approved_by'])
         self.update({'desk_note': 'hold'}, approval='explicit', **again)
         self.e.rollback_domain(self.op(), 'library', 1, 'Fictional operator rollback', self.rev())
-        readd = self.add({'desk_note': NOTE}, engine=Evolution(self.root, writable=True, unattended=True),
+        scheduled = Evolution(self.root, writable=True, unattended=True)
+        readd = self.add({'desk_note': NOTE}, engine=scheduled,
                          sources=[self.note('Library desk: desk notes again.')])['added'][0]['addition_id']
-        with self.assertRaisesRegex(ValueError, 'provisional fields waiting for the owner.*desk_note on loan'):
-            self.e.rollback_domain(self.op(), 'library', 2, 'Back to the confirmed version', self.rev())
-        self.review([{'addition_id': readd, 'decision': 'roll_back'}])
-        with self.assertRaisesRegex(ValueError, 'Version 2 declares names the owner rolled back.*desk_note on loan'):
-            self.e.rollback_domain(self.op(), 'library', 2, 'Back to the confirmed version', self.rev())
-        self.assertEqual(self.contract()['version'], 1)
+        moved = self.e.rollback_domain(self.op(), 'library', 2, 'Back to the confirmed version', self.rev())['result']
+        self.assertEqual(moved['superseded_additions'], [readd])
+        self.assertTrue(self.matched())  # version 2 declares it, as the owner confirmed
+        self.e.rollback_domain(self.op(), 'library', 1, 'Fictional operator rollback', self.rev())
+        third = self.add({'desk_note': NOTE}, engine=scheduled,
+                         sources=[self.note('Library desk: desk notes once more.')])['added'][0]['addition_id']
+        self.review([{'addition_id': third, 'decision': 'roll_back'}])
+        self.e.rollback_domain(self.op(), 'library', 2, 'Back to the confirmed version', self.rev())
+        # Version 2 declares desk_note, but the owner's later rollback wins: no authority, no standing write, no re-add.
+        self.assertEqual((self.matched(), self.read()['reason']), (False, 'rolled_back_field'))
+        self.assertEqual(self.contract()['rolled_back_fields'], {'loan': ['desk_note']})
+        rule = self.standing()
+        source = self.note('Your copy is ready.')
+        with self.assertRaisesRegex(PermissionError, 'does not declare'):
+            scheduled.capture_claim(self.op(), 'library', 'Quiet Harbor', 'loan',
+                                    {'title': 'Quiet Harbor', 'stage': 'ready', 'desk_note': 'later'}, [source], self.rev(),
+                                    approval='standing', standing_rule={'rule_id': rule, 'evidence': {'notice': source}})
         self.assert_invariant('rollback_domain')
+
+    def test_a_withheld_contract_with_a_waiting_field_has_a_way_out(self):
+        cell = self.build_cell('provisional', 'live', visible=False)
+        for decision in ('confirm', 'roll_back'):
+            with self.assertRaisesRegex(ValueError, 'withheld'):
+                self.review([{'addition_id': cell['addition'], 'decision': decision}])
+        self.assert_exit('withheld with a waiting field')
+
+    def test_an_add_after_evaluation_leaves_the_draft_promotable(self):
+        self.agent.capture_claim(self.op(), 'library', 'Tidal Atlas', 'branch', 'North', [self.source], self.rev())
+        branch = {'value_type': 'string', 'cardinality': 'one', 'temporal': False}
+        candidate, validation = self.draft({'predicates': {**LOAN['predicates'], 'branch': branch}})
+        self.assertTrue(validation['passed'])
+        self.add({'desk_note': NOTE}, engine=Evolution(self.root, writable=True, unattended=True))
+        self.assertEqual(self.e.review_domain_change(self.op(), candidate, True, 'Fictional operator review',
+                                                     self.rev())['result']['status'], 'promoted')
+        self.assertIn('desk_note', self.contract()['provisional_fields']['loan'])
+
+    def test_an_add_leaves_an_equal_owner_claim_without_the_field_matched(self):
+        word = owner_word(self.core, 'Fixture agent: Ready, and a desk note? Fictional owner: Yes.')
+        self.update({'stage': 'ready'}, approval='explicit', **word)
+        other = self.agent.capture_claim(self.op(), 'library', 'Tidal Atlas', 'loan',
+                                         {**VALUE, 'stage': 'lent', 'desk_note': 'hold'}, [self.source], self.rev(),
+                                         approval='explicit', **word)['result']['claim_id']
+        self.assertEqual((self.matched(), self.read(other)['reason']), (True, 'object_fields'))
+        self.add({'desk_note': NOTE}, engine=Evolution(self.root, writable=True, unattended=True))
+        self.assertEqual((self.matched(), self.read(other)['reason']), (True, 'awaiting_contract_review'))
 
     def test_a_claim_awaiting_review_still_outranks_an_agent_claim(self):
         word = owner_word(self.core, 'Fixture agent: Is it ready, with the desk note? Fictional owner: Yes.')
@@ -966,6 +1048,30 @@ for (_addition, _source) in STATES:
         for _operation in OPERATIONS:
             setattr(ContractAdditionTests, f'test_table_{_addition}_{_source}_{"visible" if _visible else "withheld"}_{_operation}',
                     _cell(_addition, _source, _visible, _operation))
+
+
+
+# PostgreSQL runs a slice, to keep its CI job inside its time limit: every cell where its behaviour differs from the
+# Git store's (a purged source, whose records the PostgreSQL purge deletes; the purge column, which scrubs withheld
+# versions to stubs; and the exits from a scrubbed contract), one representative row with every operation, and two
+# orders. The Git store runs every cell and every order.
+POSTGRES_ORDERS = ('JFWCDRUMKAN', 'NFKADUWCJMR')
+
+
+def on_postgres(name):
+    if name.startswith('test_the_invariant_holds_in_order_'):
+        return name.rsplit('_', 1)[1] in POSTGRES_ORDERS
+    if not name.startswith('test_table_'):
+        return True
+    for (addition, source) in STATES:
+        for visible in ('visible', 'withheld'):
+            for operation in OPERATIONS:
+                if name == f'test_table_{addition}_{source}_{visible}_{operation}':
+                    return (operation == 'purge'
+                            or (source == 'purged' and (visible == 'visible' or operation in ('confirm', 'capture',
+                                                                                               'rollback_domain')))
+                            or (addition, source, visible) == ('provisional', 'live', 'visible'))
+    raise ValueError(name)
 
 
 if __name__ == '__main__':

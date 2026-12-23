@@ -20,8 +20,13 @@ tombstone in retired_contract_fields, keyed by domain, predicate and field, hold
 anything never removes or hides it. A rollback changes no claim: claims holding the field keep their value and read
 as provisional with reason rolled_back_field.
 
-While the contract in force is withheld because sources behind it were withdrawn, nothing here runs: adding,
-confirming and rolling back all refuse.
+While the contract in force is withheld because sources behind it were withdrawn, adding, confirming and rolling
+back all refuse. The way out is the operator's rollback_domain, which never refuses because of additions: provisional
+fields waiting for the owner are superseded by it (their claims keep their values; an agent may add the field again).
+
+A retired name follows the predicate through renames in both directions (renames(), kept apart from the versions so a
+purge can't erase them), and it beats a version that declares it: claims holding it read as rolled_back_field and no
+standing rule writes it, whichever version is in force.
 
 The invariant, and where it is enforced, is in docs/EVOLUTION.md ("The invariant"): a claim with the owner's
 authority never matches while it holds a field the reviewed contract doesn't declare.
@@ -55,10 +60,51 @@ def rows(state, domain=None, status=None):
             if (domain is None or row['domain'] == domain) and (status is None or row['status'] == status)]
 
 
+def renames(state, domain):
+    """Every (from, to) predicate rename the domain's contract versions have made: from each version's migrations and
+    from contract_renames, which promotion writes and which cites no source, so a purge that scrubs a version doesn't
+    erase it."""
+    pairs = {(old, spec.get('predicate', old))
+             for version in state.get('domains', {}).get(domain, {}).get('versions', {}).values()
+             for old, spec in ((version.get('contract') or {}).get('migrations') or {}).items()}
+    pairs |= {(row['from'], row['to']) for row in state.get('contract_renames', {}).values() if row['domain'] == domain}
+    return {(old, new) for old, new in pairs if old != new}
+
+
+def record_renames(state, domain, migrations, version):
+    """At promotion: keep the draft's renames apart from the version (see renames)."""
+    for old, spec in sorted((migrations or {}).items()):
+        new = spec.get('predicate', old)
+        if new != old:
+            state.setdefault('contract_renames', {})[f'{domain}:{old}>{new}'] = {
+                'domain': domain, 'from': old, 'to': new, 'version': version, 'recorded_at': now()}
+
+
+def _same_predicate(pairs, predicate):
+    """Every name a rename chain connects predicate to, in either direction, predicate included."""
+    found, todo = {predicate}, [predicate]
+    while todo:
+        current = todo.pop()
+        for old, new in pairs:
+            for here, there in ((old, new), (new, old)):
+                if here == current and there not in found:
+                    found.add(there); todo.append(there)
+    return found
+
+
 def retired(state, domain):
-    """The owner's rollbacks for a domain: {(predicate, field): tombstone}."""
-    return {(row['predicate'], row['field']): row for row in state.get('retired_contract_fields', {}).values()
-            if row['domain'] == domain}
+    """The owner's rollbacks for a domain: {(predicate, field): tombstone}, under every name a rename chain connects
+    the tombstone's predicate to, in either direction. Over-retiring is the safe side: if a name is reused for an
+    unrelated predicate, the field stays retired there too."""
+    own = sorted((row for row in state.get('retired_contract_fields', {}).values() if row['domain'] == domain),
+                 key=lambda row: (row['predicate'], row['field']))
+    if not own:
+        return {}
+    pairs, found = renames(state, domain), {}
+    for row in own:
+        for predicate in sorted(_same_predicate(pairs, row['predicate'])):
+            found.setdefault((predicate, row['field']), row)
+    return found
 
 
 def _tombstone_key(domain, predicate, field):
@@ -80,7 +126,7 @@ def overlaid(state, domain, version, withdrawn=frozenset()):
     Returns the stored version itself when nothing applies, else a copy listing provisional fields under
     provisional_fields and the owner's rollbacks under rolled_back_fields and rolled_back_additions. A provisional
     field whose cited source is withdrawn is out of force and left out; a rollback is listed whatever happened to
-    what it cited."""
+    what it cited, and also where the version declares the name (the rollback wins; see rolled_back)."""
     if version is None:
         return version
     predicates = version['contract']['predicates']
@@ -88,8 +134,7 @@ def overlaid(state, domain, version, withdrawn=frozenset()):
             if not any(source['source_id'] in withdrawn for source in row['sources'])
             and (predicates.get(row['predicate']) or {}).get('value_type') == 'object'
             and row['field'] not in predicates[row['predicate']].get('fields', {})]
-    gone = {key: row for key, row in retired(state, domain).items()
-            if key[0] in predicates and key[1] not in predicates[key[0]].get('fields', {})}
+    gone = {key: row for key, row in retired(state, domain).items() if key[0] in predicates}
     if not live and not gone:
         return version
     result = copy.deepcopy(version)
@@ -140,44 +185,34 @@ def declared_by(state, domain, reviewed, contract):
     return found
 
 
-# Every operation that changes a domain's contract version in force, and its rule for additions. Additions and
-# rollbacks are keyed by (predicate, field) beside the versioned contract, so each of these must keep them true:
+# Every operation that changes a domain's contract version in force, its rule for additions, and the exit it keeps.
+# Additions and rollbacks are keyed by (predicate, field) beside the versioned contract; a rollback applies under every
+# name renames() connects its predicate to. What must always stay possible, from every reachable state: the operator
+# can make a readable version the one in force with rollback_domain (the bootstrapped version has no candidate, so it
+# is never withheld), and that leaves no provisional field waiting.
 #   bootstrap_domain           only for a domain with no contract and no claims, so no addition or rollback exists yet.
-#   review_domain_change       (promotion) refused by declared_by; carry_rollbacks follows the draft's migrations, so a
-#                              renamed predicate keeps its retired names.
-#   rollback_domain            refused by rollback_refusal while any provisional addition exists, or when the target
-#                              version declares a retired name.
+#   review_domain_change       (promotion) refused by declared_by, which the operator avoids by drafting without the
+#                              names it lists, or by settling them first; record_renames keeps the draft's renames.
+#   rollback_domain            never refused because of additions: supersede_waiting() supersedes provisional fields
+#                              (claims keep their values; an agent may add the field again). Rollbacks stay in force
+#                              under every connected name, even where the restored version declares the field.
 #   review_contract_additions  confirm: only a provisional field in force, on a contract not withheld; the new version
-#                              keeps the candidate link. Roll back: writes the tombstone.
-# The PostgreSQL purge only scrubs versions to a withheld stub, which withheld() treats as withheld.
+#                              keeps the candidate link. Roll back: writes the tombstone. Both refuse while the contract
+#                              is withheld, where the exit is rollback_domain.
+# withdraw takes a provisional field out of force and blocks nothing. The PostgreSQL purge deletes the addition records
+# citing what it purges and scrubs versions to a withheld stub (withheld() treats it as withheld); it never touches a
+# tombstone or a recorded rename, which cite no source.
 VERSION_CHANGES = ('bootstrap_domain', 'review_domain_change', 'rollback_domain', 'review_contract_additions')
 
 
-def carry_rollbacks(state, domain, migrations):
-    """After a promotion: a retired name on a predicate the draft migrates is retired under the new name too."""
-    for (predicate, field), row in list(retired(state, domain).items()):
-        target = (migrations or {}).get(predicate, {}).get('predicate')
-        if target and (target, field) not in retired(state, domain):
-            state['retired_contract_fields'][_tombstone_key(domain, target, field)] = {
-                **row, 'predicate': target, 'carried_from': predicate}
-
-
-def rollback_refusal(state, domain, target):
-    """Why rollback_domain can't make target the version in force, or None."""
-    pending = rows(state, domain, PROVISIONAL)
-    if pending:
-        return (f'The {domain} domain has provisional fields waiting for the owner ('
-                + ', '.join(sorted(f'{r["field"]} on {r["predicate"]}' for r in pending)) + '). Moving the reviewed '
-                'contract underneath them could make one reviewed without the owner\'s review, or strand a claim the '
-                'owner approved. Have the owner confirm or roll them back with review_contract_additions first.')
-    predicates, migrations = target['contract']['predicates'], target['contract'].get('migrations', {})
-    back = sorted(f'{field} on {predicate}' for predicate, field in retired(state, domain)
-                  if any(field in (predicates.get(where) or {}).get('fields', {})
-                         for where in (predicate, migrations.get(predicate, {}).get('predicate')) if where))
-    if back:
-        return (f'Version {target["version"]} declares names the owner rolled back ({", ".join(back)}), and a '
-                'rollback retires a name for good. Promote a version without them instead.')
-    return None
+def supersede_waiting(state, domain, version):
+    """For rollback_domain: the provisional fields waiting for the owner are superseded, so none rides over a version
+    it was never added to. Returns their IDs."""
+    found = []
+    for row in rows(state, domain, PROVISIONAL):
+        row.update(status=SUPERSEDED, superseded_by=f'rollback_domain:{version}', superseded_at=now())
+        found.append(row['addition_id'])
+    return found
 
 
 DECLARED_NOTE = ('The draft declares a provisional or rolled-back field, or migrates claims out of a predicate with a '
@@ -190,16 +225,18 @@ WORKER_NOTE = ("provisional_fields are in force and wait for the owner's review;
                'such a draft.')
 
 
-def standing_refusal(reviewed, predicate, after):
+def standing_refusal(reviewed, predicate, after, gone=()):
     """Why a standing rule can't cover a claim, or None: it would hold something the reviewed contract doesn't declare.
 
     The owner approved the rule for the contract they had reviewed. A field outside it, whether never added,
-    provisional, rolled back or out of force, is not theirs until they review it, however wide the rule."""
+    provisional, rolled back or out of force, is not theirs until they review it, however wide the rule. gone is
+    retired(): a rolled-back name is refused even where the reviewed version declares it."""
     spec = ((reviewed or {}).get('contract') or {}).get('predicates', {}).get(predicate)
     if spec is None:
         what = f'the predicate {predicate!r}'
     else:
-        extra = sorted(set(after) - set(spec.get('fields', {}))) if isinstance(after, dict) else []
+        extra = sorted((set(after) - set(spec.get('fields', {}))) | {field for field in after if (predicate, field) in gone}
+                       ) if isinstance(after, dict) else []
         if not extra:
             return None
         what = f'{", ".join(extra)} on {predicate!r}'
@@ -231,10 +268,11 @@ def marked(version, claim):
 
 
 def rolled_back(version, claim, issue):
-    """The reason to show for a claim that doesn't fit because a field it holds was rolled back, or None."""
+    """The reason to show for a claim that holds a rolled-back field, or None. It applies whether the version leaves
+    the field out (the claim doesn't fit) or declares it (the owner's rollback wins over the declaration)."""
     value = claim.get('value')
     fields = (version or {}).get('rolled_back_fields', {}).get(claim['predicate'], [])
-    if issue == 'object_fields' and isinstance(value, dict) and set(fields) & set(value):
+    if issue in (None, 'object_fields') and isinstance(value, dict) and set(fields) & set(value):
         return 'rolled_back_field'
     return None
 

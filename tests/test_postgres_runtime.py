@@ -152,6 +152,12 @@ class PostgresContractAdditionTests(PostgreSQLFixture, test_contract_additions.C
         self.assertEqual([row[0] for row in rows], ['extension', 'extension'])
 
 
+# The Git store runs the whole state table and every order; PostgreSQL runs the slice on_postgres picks.
+for _name in dir(test_contract_additions.ContractAdditionTests):
+    if _name.startswith('test_') and not test_contract_additions.on_postgres(_name):
+        setattr(PostgresContractAdditionTests, _name, None)
+
+
 class PostgresClaimHistoryTests(PostgreSQLFixture, test_claim_history.ClaimHistoryTests):
     def test_history_lists_an_erased_version_without_its_content(self):
         claim = self.loan(); source = self.note('Private fixture note.')
