@@ -4,6 +4,7 @@ from datetime import timedelta
 import hashlib
 import json
 from pathlib import Path
+import subprocess
 from tempfile import TemporaryDirectory
 import unittest
 from unittest import mock
@@ -43,8 +44,12 @@ class BetBuilder(FakeBuilder):
         self.current = None
         self.gate = Gate(self)
         self.hidden, self.lookup_fails = set(), False  # GitHub's list misses these; `gh pr view` fails
+        self.list_fails = False  # `gh pr list` fails
+        self.shut = {}  # closed pull requests, as they were when closed, so the owner can reopen them
 
     def pull_requests(self):
+        if self.list_fails:
+            raise subprocess.CalledProcessError(1, ["gh", "pr", "list"])
         return [p for p in self.pulls if p["number"] not in self.hidden]
 
     def text_findings(self, texts):
@@ -59,7 +64,9 @@ class BetBuilder(FakeBuilder):
         return self.planner_output
 
     def pr_state(self, number):
-        return None if self.lookup_fails else self.states.get(number, "OPEN")
+        if self.lookup_fails:
+            raise subprocess.CalledProcessError(1, ["gh", "pr", "view", str(number)])
+        return self.states.get(number, "OPEN")
 
     def prepare(self, request, workdir, branch):
         self.current = request["feature"]
@@ -107,8 +114,18 @@ class BetBuilder(FakeBuilder):
         self.states[number] = "MERGED"
 
     def close(self, number):
+        self.shut[number] = self.pr(number)
         self.pulls[:] = [p for p in self.pulls if p["number"] != number]
         self.states[number] = "CLOSED"
+
+    def reopen(self, number):
+        self.pulls.append(self.shut.pop(number))
+        self.states[number] = "OPEN"
+
+    def unreadable(self, number):
+        """GitHub can't be read for this pull request: the list misses it and `gh pr view` fails."""
+        self.hidden.add(number)
+        self.lookup_fails = True
 
 
 class Gate(tgr.FakeGate):
@@ -233,9 +250,9 @@ class Building(Base):
         gft.run(self.b)
         self.next_day()
         first = self.build_next(FEATURES[0])
-        self.b.pulls = []  # not listed, but not merged either (GitHub says OPEN)
+        self.b.pulls = []  # not listed, but not merged either (GitHub says OPEN): its head can't be read
         self.next_day()
-        self.assertEqual(gft.run(self.b)["event"], "idle")
+        self.assertEqual(gft.run(self.b)["event"], "waiting_github")
         self.assertEqual(self.b.state()["requests"][FEATURES[1]]["status"], "planned")
         self.b.states[first] = "MERGED"
         self.assertEqual(gft.run(self.b)["feature"], FEATURES[1])
@@ -348,6 +365,43 @@ STOPPED = {  # the review gate failed #61 and a run stopped the bet; then this h
     "closed": ([], ["ping"], ["ping"], ["pong"], ["ping"], []),
 }
 NOT_BUILT = ([], ["ping"], ["ping"], ["pong"], ["ping"], [])  # step 1 was not built, so it has no pull request
+# Every stored status a step with a pull request can have, crossed with every state GitHub can report next for
+# that pull request: open (left open, or reopened by the owner after a close), merged (including a closed pull
+# request that then merged), closed, or unknown (the list misses it and `gh pr view` fails). Merged on GitHub
+# is final, so a step stored as merged has no next state. `ping` is never built while #61 is open, merged or
+# unknown on GitHub, whatever was stored.
+GITHUB_NEXT = {
+    "pr": {  # building, #61 open and unreviewed
+        "open": NONE,
+        "merged": (["pong"], ["pong"], ["pong"], ["pong"], ["pong"], []),
+        "closed": ([], [], ["ping"], ["pong"], ["ping"], []),
+        "unknown": NONE,
+    },
+    "stopped": {  # #61's review failed and the bet stopped
+        "open": NONE,
+        "merged": ([], ["pong"], ["pong"], ["pong"], ["pong"], []),
+        "closed": ([], ["ping"], ["ping"], ["pong"], ["ping"], []),
+        "unknown": NONE,
+    },
+    "closed": {  # #61 was closed, recorded closed, and the bet stopped
+        "open": NONE,
+        "merged": ([], ["pong"], ["pong"], ["pong"], ["pong"], []),
+        "closed": ([], ["ping"], ["ping"], ["pong"], ["ping"], []),
+        "unknown": NONE,
+    },
+    "resumed": {  # then approve-plan set step 1 to planned, to build again
+        "open": NONE,
+        "merged": (["pong"], ["pong"], ["pong"], ["pong"], ["pong"], []),
+        "closed": (["ping"], ["ping"], ["ping"], ["pong"], ["ping"], []),
+        "unknown": NONE,
+    },
+    "withdrawn": {  # then the bet was withdrawn, and step 1 with it
+        "open": NONE,
+        "merged": ([], [], ["pong"], ["pong"], [], []),
+        "closed": ([], [], ["ping"], ["pong"], [], []),
+        "unknown": NONE,
+    },
+}
 
 
 class Steps(Base):
@@ -473,14 +527,17 @@ class Steps(Base):
                 self.assertTrue(named, items)
 
     def verdicts(self):
-        """The real gate's verdict on each open pull request's current head, read the fixer's way."""
-        return {p["number"]: (self.b.review_of(p) or {}).get("verdict") for p in self.b.pulls}
+        """The real gate's verdict on each open pull request GitHub lists, on its current head, read the fixer's
+        way."""
+        return {p["number"]: (self.b.review_of(p) or {}).get("verdict") for p in self.b.pulls
+                if p["number"] not in self.b.hidden}
 
     def facts(self):
         """The state without the times of reads, which change on every run and are not progress."""
         state = self.b.state()
         for request in state["requests"].values():
-            (request.get("github") or {}).pop("read_at", None)
+            for fact in (request.get("github_prs") or {}).values():
+                fact.pop("read_at", None)
         return json.dumps(state, sort_keys=True)
 
     def check_never_silent(self):
@@ -490,19 +547,23 @@ class Steps(Base):
             self.b.review("pass")
         before, calls = self.facts(), len(self.b.calls)
         items = self.brief_items()
+        unread = {u["pr"] for u in FakeBrief(self.b).brief()["unknown"]}  # the brief says these couldn't be read
         self.next_day()
-        gft.run(self.b)
+        row = gft.run(self.b)
         progressed = self.facts() != before or len(self.b.calls) != calls
         state = json.loads(before)
         bet = state["bets"][BET_ID]
         waiting_on = [gft.pr_number(state["requests"][f]) for f in bet["steps"]
                       if state["requests"][f]["status"] == "pr"]
-        named = f"bet-{BET_ID}" in items or any(f"pr-{n}" in items for n in waiting_on)
+        waiting_on += [n for f in bet["steps"] for n in gft.pr_numbers(state["requests"][f]) if n in unread]
+        named = f"bet-{BET_ID}" in items or any(f"pr-{n}" in items or n in unread for n in waiting_on)
+        named = named or (row["event"] == "waiting_github" and bool(unread))  # the lane waits on what the brief
+        # says it couldn't read, even a pull request of a step a replan left out
         quiet_ok = bet["status"] in ("done", "withdrawn")
         self.assertTrue(progressed or named or quiet_ok, (bet["status"], waiting_on, items))
         for pr in self.b.pulls if not progressed else []:
-            self.assertTrue(f"pr-{pr['number']}" in items or any(i.get("pr") == pr["number"] for i in items.values()),
-                            (pr["number"], items))  # an open feature pull request blocks the lane: never unlisted
+            self.assertTrue(f"pr-{pr['number']}" in items or any(i.get("pr") == pr["number"] for i in items.values())
+                            or pr["number"] in unread, (pr["number"], items))  # an open feature pull request blocks the lane: never unlisted
 
 
 class StateTable(Steps):
@@ -548,6 +609,59 @@ class StateTable(Steps):
                 self.check_brief()
                 self.check_never_silent()
 
+    def closed_step(self):
+        number = self.building()
+        self.b.close(number)
+        self.next_day()
+        gft.run(self.b)
+        self.assertEqual((self.bet()["status"], self.b.state()["requests"][FEATURES[0]]["status"]),
+                         ("stopped", "closed"))
+        return number
+
+    def resumed(self):
+        number = self.closed_step()
+        self.assertEqual(gft.approve_plan(self.b, BET_ID)["event"], "plan_approved")
+        self.assertEqual(self.b.state()["requests"][FEATURES[0]]["status"], "planned")
+        return number
+
+    def withdrawn_step(self):
+        number = self.resumed()
+        gft.withdraw(self.b, BET_ID)
+        self.assertEqual(self.b.state()["requests"][FEATURES[0]]["status"], "withdrawn")
+        return number
+
+    def next_on_github(self, number, what):
+        b = self.b
+        if what == "open" and number in b.shut:
+            b.reopen(number)
+        elif what == "merged":
+            if number in b.shut:
+                b.reopen(number)
+            b.merge(number)
+        elif what == "closed" and number not in b.shut:
+            b.close(number)
+        elif what == "unknown":
+            b.unreadable(number)
+
+    def test_every_stored_status_against_what_github_says_next(self):
+        setups = {"pr": self.building, "stopped": self.stopped, "closed": self.closed_step,
+                  "resumed": self.resumed, "withdrawn": self.withdrawn_step}
+        for stored, nexts in GITHUB_NEXT.items():
+            for what, expected in nexts.items():
+                for name, built in zip(COMMANDS, expected):
+                    with self.subTest(stored=stored, github=what, command=name):
+                        self.setUp()
+                        number = setups[stored]()
+                        before = self.b.built().count("ping")
+                        self.next_on_github(number, what)
+                        self.assertEqual(self.command(name), built)
+                        if what != "closed":
+                            self.assertEqual(self.b.built().count("ping"), before)
+                        if what == "unknown":
+                            self.assertEqual(gft.approve_plan(self.b, BET_ID)["event"], "refused")
+                        self.check_brief()
+                        self.check_never_silent()
+
     def test_a_step_on_main_is_never_attempted_again(self):
         number = self.building()
         self.b.merge(number)
@@ -559,7 +673,7 @@ class StateTable(Steps):
         self.assertEqual(self.b.built().count("pong"), 1)
 
 
-READS = ("readable", "list_misses_it", "lookup_fails", "no_github")
+READS = ("readable", "list_misses_it", "lookup_fails", "list_fails", "no_github")
 
 
 class Rebuilt(Steps):
@@ -575,7 +689,8 @@ class Rebuilt(Steps):
         new = self.build_next(FEATURES[0])
         self.assertNotEqual(new, old)
         request = self.b.state()["requests"][FEATURES[0]]
-        self.assertNotIn("github", request)  # everything about #old went in the same write as #new
+        self.assertIsNone(gft.github_fact(request))  # nothing about #old is read as true of #new
+        self.assertEqual(request["github_prs"][str(old)]["state"], "CLOSED")  # it stays a fact about #old
         return old, new
 
     def test_rebuild_after_close(self):
@@ -585,30 +700,34 @@ class Rebuilt(Steps):
                 old, new = self.rebuilt()
                 self.next_day()
                 gft.run(self.b)  # one successful read of #new, unreviewed
-                as_of = self.b.state()["requests"][FEATURES[0]]["github"]["read_at"]
+                as_of = gft.github_fact(self.b.state()["requests"][FEATURES[0]])["read_at"]
                 notes = list(self.b.notes)
                 if read in ("list_misses_it", "lookup_fails"):
                     self.b.hidden.add(new)
                     self.b.lookup_fails = read == "lookup_fails"
+                self.b.list_fails = read == "list_fails"
                 saved = self.facts()
                 self.next_day()
                 gft.run(self.b)
                 self.assertEqual((self.bet()["status"], self.b.notes), ("building", notes))
-                if read in ("list_misses_it", "lookup_fails"):
+                if read in ("list_misses_it", "lookup_fails", "list_fails"):
                     self.assertEqual(self.facts(), saved)  # nothing changed on what couldn't be read
-                as_of = self.b.state()["requests"][FEATURES[0]]["github"]["read_at"]  # the last successful read
+                as_of = gft.github_fact(self.b.state()["requests"][FEATURES[0]])["read_at"]  # the last successful read
                 brief = FakeBrief(self.b, github=read != "no_github")
                 items = {i["id"]: i for i in brief.gather()}
                 self.assertNotIn(f"bet-{BET_ID}", items)  # nothing says #new failed
                 for item in items.values():
                     self.assertNotIn(f"close #{new}", item["action"])
                 report = brief.brief()
+                self.assertEqual(report["pulls_read"], read != "list_fails")
                 if read == "readable":
                     self.assertEqual(report["unknown"], [])
-                elif read == "list_misses_it" and self.b.pr_state(new) == "OPEN":
-                    self.assertEqual([u["pr"] for u in report["unknown"]], [new])
                 else:
-                    self.assertEqual(report["unknown"], [{"pr": new, "as_of": as_of}])
+                    # list_misses_it and list_fails: `gh pr view` says OPEN, with no head or verdict, and #old CLOSED.
+                    # lookup_fails and no_github: #old can't be read either, so it is unknown too, as of its last read.
+                    seen = self.b.state()["requests"][FEATURES[0]]["github_prs"]
+                    unread = [new] if read.startswith("list") else [old, new]
+                    self.assertEqual(report["unknown"], [{"pr": n, "as_of": seen[str(n)]["read_at"]} for n in unread])
                     self.assertIn(f"GitHub could not be read for #{new}; what this brief says of it is as of {as_of}",
                                   gb.as_markdown(report))
 
@@ -661,18 +780,113 @@ class Rebuilt(Steps):
         self.b.close(number)  # closed on GitHub; our record still says open
         self.assertEqual(gft.withdraw(self.b, FEATURES[0])["event"], "withdrawn")
 
-    def test_a_closed_step_is_not_looked_up_again(self):
+    def test_a_closed_step_is_read_again_until_it_merges(self):
         number = self.building()
         self.b.close(number)
         self.next_day()
         gft.run(self.b)
         self.assertEqual(self.b.state()["requests"][FEATURES[0]]["status"], "closed")
         looked = []
-        self.b.pr_state = lambda n: looked.append(n) or "CLOSED"
-        for _ in range(3):
+        state = self.b.pr_state
+        self.b.pr_state = lambda n: looked.append(n) or state(n)
+        for _ in range(2):
             self.next_day()
             gft.run(self.b)
-        self.assertEqual(looked, [])
+        self.assertEqual(looked, [number, number])  # closed is not final: the owner can reopen it
+        self.b.merge(number)
+        self.next_day()
+        gft.run(self.b)
+        self.assertEqual(self.b.state()["requests"][FEATURES[0]]["status"], "merged")
+        looked.clear()
+        self.next_day()
+        gft.run(self.b)
+        self.assertEqual(looked, [])  # merged on GitHub is the only final state
+
+    def test_a_reopened_pull_request_is_the_step_and_its_merge_moves_the_bet_on(self):
+        # The reviewer's probe: closed, recorded closed, resumed, then the owner reopens and merges the same pull
+        # request. The step must never be built a second time.
+        number = self.building()
+        self.b.close(number)
+        self.next_day()
+        gft.run(self.b)
+        self.assertEqual(self.bet()["status"], "stopped")
+        self.b.reopen(number)
+        self.assertEqual(gft.approve_plan(self.b, BET_ID)["event"], "plan_approved")
+        self.assertEqual(self.b.state()["requests"][FEATURES[0]]["status"], "pr")
+        for _ in range(2):
+            self.next_day()
+            self.assertEqual(gft.run(self.b)["event"], "idle")  # step 1 is #number again: it waits for it
+        self.b.merge(number)
+        self.next_day()
+        self.assertEqual(self.build_next(FEATURES[1]), number + 1)
+        self.assertEqual(self.b.built(), ["ping", "pong"])
+
+    def test_a_resumed_step_whose_closed_pull_request_then_merges_is_not_built_again(self):
+        number = self.building()
+        self.b.close(number)
+        self.next_day()
+        gft.run(self.b)
+        self.assertEqual(gft.approve_plan(self.b, BET_ID)["event"], "plan_approved")  # step 1 is planned again
+        self.b.merge(number)  # before the builder got to it, #number merged on GitHub
+        self.next_day()
+        self.assertEqual(self.build_next(FEATURES[1]), number + 1)
+        self.assertEqual(self.b.built(), ["ping", "pong"])
+
+    def test_a_closed_pull_request_reopened_after_a_rebuild_merges_and_the_rebuild_is_not_needed(self):
+        old, new = self.rebuilt()
+        self.b.reopen(old)
+        self.b.merge(old)
+        self.next_day()
+        gft.run(self.b)
+        request = self.b.state()["requests"][FEATURES[0]]
+        self.assertEqual((request["status"], gft.pr_number(request)), ("merged", old))
+
+    def test_nothing_is_resumed_or_built_on_what_couldnt_be_read(self):
+        number = self.building()
+        self.b.close(number)
+        self.next_day()
+        gft.run(self.b)
+        self.b.unreadable(number)
+        row = gft.approve_plan(self.b, BET_ID)
+        self.assertEqual(row["event"], "refused")
+        self.assertIn(f"GitHub could not be read for #{number}", row["reasons"][0])
+        self.assertEqual(gft.withdraw(self.b, FEATURES[0])["event"], "refused")
+        self.b.lookup_fails = False
+        self.assertEqual(gft.approve_plan(self.b, BET_ID)["event"], "plan_approved")
+        self.b.lookup_fails = True  # unreadable again before the builder runs
+        self.next_day()
+        self.assertEqual(gft.run(self.b)["event"], "waiting_github")
+        self.assertEqual(self.b.built(), ["ping"])
+
+    def test_a_bet_never_stops_on_a_step_whose_earlier_pull_request_couldnt_be_read(self):
+        number = self.building()
+        self.b.close(number)
+        self.next_day()
+        gft.run(self.b)
+        gft.approve_plan(self.b, BET_ID)
+        self.b.session_output = (0, stream(outcome("not_built", "needs an owner decision")))
+        self.next_day()
+        self.assertEqual(gft.run(self.b)["outcome"], "not_built")  # the rebuild was not built
+        self.b.unreadable(number)  # and #number, which the owner may have reopened, can't be read
+        notes = list(self.b.notes)
+        self.next_day()
+        gft.run(self.b)
+        self.assertEqual((self.bet()["status"], self.b.notes), ("building", notes))
+        self.b.lookup_fails = False  # GitHub says it is still closed: now the bet stops
+        self.next_day()
+        gft.run(self.b)
+        self.assertEqual(self.bet()["stop_reason"], "step 1: not built")
+
+    def test_a_list_that_cant_be_read_builds_nothing_and_raises_nothing(self):
+        self.approve()
+        gft.run(self.b)
+        self.b.list_fails = True
+        self.next_day()
+        self.assertEqual(gft.run(self.b)["event"], "waiting_github")
+        self.assertEqual(self.b.built(), [])
+        self.b.list_fails = False
+        self.next_day()
+        self.assertEqual(gft.run(self.b)["outcome"], "pr")
 
 
 class Reconcile(Steps):
@@ -713,7 +927,7 @@ class Reconcile(Steps):
         self.next_day()
         gft.run(self.b)
         self.assertEqual(self.bet()["status"], "building")
-        self.assertEqual(self.b.state()["requests"][FEATURES[0]]["github"]["verdict"], "pass")
+        self.assertEqual(gft.github_fact(self.b.state()["requests"][FEATURES[0]])["verdict"], "pass")
         self.assertEqual(self.brief_items()[f"pr-{number}"]["kind"], "pr_held")
 
     def test_a_failed_step_whose_branch_is_updated_with_the_same_diff_still_stops_the_bet(self):

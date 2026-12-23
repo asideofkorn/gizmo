@@ -3,8 +3,10 @@ shown as recommendations, and default-proceed switched off. GitHub is faked; the
 from datetime import datetime, timezone
 import json
 from pathlib import Path
+import subprocess
 from tempfile import TemporaryDirectory
 import unittest
+from unittest import mock
 
 import gizmo_brief as gb
 import gizmo_review as gr
@@ -219,6 +221,81 @@ class BriefTest(unittest.TestCase):
         before = sorted(p for p in self.root.rglob("*"))
         self.brief()
         self.assertEqual(sorted(p for p in self.root.rglob("*")), before)
+
+
+class GitHubFails(unittest.TestCase):
+    """The real Brief, with only the `gh` subprocess replaced: the list call and the per-pull-request call each
+    fail, alone and together, in each way a call can fail. The brief never raises, decides nothing on what it
+    couldn't read, and gives the time of the last successful read."""
+    LAST_READ = "2026-12-20T09:00:00+00:00"
+    FAILURES = {"exit": subprocess.CalledProcessError(1, ["gh"]), "no_gh": FileNotFoundError("gh"),
+                "malformed": None}
+
+    def setUp(self):
+        self.tmp = TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        step = {"feature": "f1", "bet": "bet0000003", "step": 1, "status": "pr", "content_sha256": "0" * 64,
+                "attempts": [{"at": "2026-12-19T09:00:00Z", "run": "ft-1", "outcome": "pr", "pr": 21}],
+                "github_prs": {"21": {"pr": 21, "state": "OPEN", "head": "head-21", "verdict": "fail",
+                                      "read_at": self.LAST_READ}}}
+        write(self.root / "feature" / "state.json", {"requests": {"f1": step}, "bets": {"bet0000003": {
+            "bet": "bet0000003", "status": "stopped", "steps": ["f1"], "approved_at": "2026-12-18T09:00:00Z",
+            "stopped_at": self.LAST_READ, "stop_reason": "step 1: review of #21 failed",
+            "stopped_step": {"step": 1, "feature": "f1", "pr": 21, "head": "head-21", "cause": "review_failed"}}}})
+
+    def brief(self, failing, how="exit"):
+        calls = []
+
+        def gh(args, **kwargs):
+            call = args[2]  # "list" or "view"
+            calls.append(call)
+            if call in failing:
+                if how == "malformed":
+                    return subprocess.CompletedProcess(args, 0, stdout="<html>sign in</html>", stderr="")
+                raise self.FAILURES[how]
+            out = [pr(30)] if call == "list" else {"state": "CLOSED"}
+            return subprocess.CompletedProcess(args, 0, stdout=json.dumps(out), stderr="")
+
+        with mock.patch("subprocess.run", side_effect=gh):
+            report = gb.Brief(root=self.root, clock=lambda: T0).brief()
+        self.assertIn("list", calls)
+        return report, gb.as_markdown(report)
+
+    def test_the_list_failing(self):
+        for how in self.FAILURES:
+            with self.subTest(how=how):
+                report, markdown = self.brief({"list"}, how)
+                self.assertFalse(report["pulls_read"])
+                self.assertFalse([i for i in report["items"] if i["kind"].startswith("pr_")])
+                self.assertIn("list of open pull requests could not be read now", markdown)
+                self.assertEqual(report["unknown"], [])  # `gh pr view 21` still says it was closed
+                bet = next(i for i in report["items"] if i["kind"] == "bet_stopped")
+                self.assertIn("building step 1 again", bet["action"])
+
+    def test_the_pull_request_call_failing(self):
+        for how in self.FAILURES:
+            with self.subTest(how=how):
+                report, markdown = self.brief({"view"}, how)
+                self.assertTrue(report["pulls_read"])
+                self.assertEqual([i["subject"] for i in report["items"] if i["kind"] == "pr_unlabelled"], [30])
+                self.assertEqual(report["unknown"], [{"pr": 21, "as_of": self.LAST_READ}])
+                self.assertIn(f"GitHub could not be read for #21; what this brief says of it is as of "
+                              f"{self.LAST_READ}", markdown)
+                bet = next(i for i in report["items"] if i["kind"] == "bet_stopped")
+                self.assertIn("#21 could not be read now", bet["reason"])
+                self.assertNotIn("close #21", bet["action"])  # its stored fail was not read now
+
+    def test_both_failing(self):
+        for how in self.FAILURES:
+            with self.subTest(how=how):
+                report, markdown = self.brief({"list", "view"}, how)
+                self.assertFalse(report["pulls_read"])
+                self.assertEqual(report["unknown"], [{"pr": 21, "as_of": self.LAST_READ}])
+                self.assertEqual([i["kind"] for i in report["items"]], ["bet_stopped"])
+                self.assertIn("list of open pull requests could not be read now", markdown)
+                self.assertIn(f"as of {self.LAST_READ}", markdown)
+                json.dumps(report)  # --json works as well
 
 
 if __name__ == "__main__":

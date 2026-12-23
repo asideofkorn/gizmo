@@ -28,7 +28,6 @@ item that could ever qualify (ELIGIBLE_DEFAULT_KINDS).
 import argparse
 import copy
 from datetime import datetime, timezone
-import subprocess
 import json
 from pathlib import Path
 import sys
@@ -121,14 +120,19 @@ def bet_items(feature_state, unknown=None, at=None):
                     "reason": f"stopped at {bet.get('stop_reason') or 'a step'}; {merged} of {len(steps)} steps merged",
                     "action": f"resume: `gizmo_feature.py approve-plan {bet_id}`; or `withdraw {bet_id}`"}
             stopped = bet.get("stopped_step") or {}
-            request, number = requests.get(stopped.get("feature")) or {}, stopped.get("pr")
+            request = requests.get(stopped.get("feature")) or {}
+            number = gizmo_feature.pr_number(request) or stopped.get("pr")
             fact = gizmo_feature.github_fact(request) or {}
-            if request.get("status") == "pr" and number in unknown:
-                as_of = unknown[number] or "never"
-                item.update(pr=number, reason=item["reason"] + f"; #{number} could not be read now (its state is as of "
-                                                               f"{as_of}, the last successful read)",
-                            action=f"look at #{number} on GitHub, then resume with `gizmo_feature.py approve-plan "
+            unread = gizmo_feature.waits_on(request, unknown)
+            if unread:
+                as_of = unknown[unread[0]] or "never"
+                item.update(pr=unread[0], reason=item["reason"] + f"; #{unread[0]} could not be read now (its state is "
+                                                                  f"as of {as_of}, the last successful read)",
+                            action=f"look at #{unread[0]} on GitHub, then resume with `gizmo_feature.py approve-plan "
                                    f"{bet_id}`; or `withdraw {bet_id}`")
+            elif request.get("status") == "merged":
+                item.update(pr=number, action=f"#{number} has merged since: resume with the next step, "
+                                              f"`gizmo_feature.py approve-plan {bet_id}`; or `withdraw {bet_id}`")
             elif request.get("status") == "pr" and fact.get("verdict") == "fail" and at is not None \
                     and fact.get("read_at") == at.isoformat():
                 item.update(where="phone", pr=number, action=(
@@ -255,6 +259,7 @@ class Brief:
         self.clock = clock
         self.github = github
 
+    # Raw reads, which raise when GitHub can't be read; gather reads only through gizmo_feature.read_github.
     def pull_requests(self):
         if not self.github:
             return []
@@ -263,14 +268,11 @@ class Brief:
                                                                "labels,createdAt,headRefOid,headRefName,files"))
 
     def pr_state(self, number):
-        """MERGED, CLOSED or OPEN from GitHub, read only; None without GitHub or when it can't say."""
+        """MERGED, CLOSED or OPEN from GitHub, read only; None without GitHub."""
         if not self.github:
             return None
-        try:
-            return json.loads(gizmo_judge.GitHub()("pr", "view", str(number), "--repo", REPOSITORY, "--json",
-                                                   "state"))["state"]
-        except (subprocess.CalledProcessError, OSError, ValueError, KeyError, TypeError):
-            return None
+        return json.loads(gizmo_judge.GitHub()("pr", "view", str(number), "--repo", REPOSITORY, "--json",
+                                               "state"))["state"]
 
     def review_of(self, pr):
         """The review gate's own record for the pull request's current head: the fixer's reader, read only."""
@@ -278,7 +280,8 @@ class Brief:
 
     def feature_state(self, pulls, at):
         """feature/state.json as the feature lane would see it now: reconciled and advanced on a copy, never saved.
-        Returns it and the step pull requests GitHub couldn't be read for, with their last successful read."""
+        `pulls` is None when the list couldn't be read. Returns it and the step pull requests GitHub couldn't be read
+        for, with their last successful read."""
         state = copy.deepcopy(_json(self.root / "feature" / "state.json", {}))
         state["requests"] = state.get("requests") if isinstance(state.get("requests"), dict) else {}
         state["bets"] = state.get("bets") if isinstance(state.get("bets"), dict) else {}
@@ -288,10 +291,11 @@ class Brief:
 
     def gather(self):
         root = self.root
-        pulls, at = self.pull_requests(), self.clock()
+        pulls, at = gizmo_feature.read_github(self.pull_requests), self.clock()
+        self.pulls_read = pulls is not None
         state, self.unknown = self.feature_state(pulls, at)
         items = bet_items(state, self.unknown, at)
-        items += pr_items(pulls, self.review_of, {i["pr"] for i in items if i.get("pr") is not None})
+        items += pr_items(pulls or [], self.review_of, {i["pr"] for i in items if i.get("pr") is not None})
         items += problem_items(_json(root / "fix" / "state.json", {}), _json(root / "problems" / "state.json", {}),
                                root / "fix" / "ledger")
         predictions = _lines(root / "judge" / "predictions.jsonl")
@@ -307,6 +311,7 @@ class Brief:
             counts[item["kind"]] = counts.get(item["kind"], 0) + 1
         return {"generated_at": self.clock().isoformat(timespec="seconds"), "items": shown,
                 "more": len(items) - len(shown), "counts": counts, "github": self.github,
+                "pulls_read": self.pulls_read,
                 "unknown": [{"pr": n, "as_of": as_of} for n, as_of in sorted(self.unknown.items())],
                 "default_proceed": default_proceed(_json(self.root / "brief" / SETTINGS_NAME, {}))}
 
@@ -334,6 +339,9 @@ def as_markdown(report):
         lines.append(f"{report['more']} more not shown.")
     if not report["github"]:
         lines.append("Pull requests were not read (--no-github).")
+    elif report.get("pulls_read") is False:
+        lines.append("GitHub's list of open pull requests could not be read now, so no pull request is listed here "
+                     "and nothing is decided on one.")
     for entry in report.get("unknown") or []:
         lines.append(f"GitHub could not be read for #{entry['pr']}; what this brief says of it is as of "
                      f"{entry['as_of'] or 'no successful read'}.")

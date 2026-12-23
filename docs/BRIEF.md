@@ -24,9 +24,12 @@ only when the prediction records the head and the kind and both match the item n
 neither today (they would need `head` and `kind`, a change to `tools/gizmo_judge.py`), so PR items carry no
 recommendation; a problem's question ID already names the fixer run it was asked about.
 
-Unknown is never a state. When GitHub can't be read for a bet step's pull request (offline, `--no-github`, a
-failed lookup), the brief decides nothing on it and says, for each such pull request, that what it says is as
-of the last successful read, with its time.
+Unknown is never a state. Every GitHub call the brief makes goes through the feature lane's `read_github`, so
+a failed call is unknown, never an error. When GitHub can't be read for a bet step's pull request (offline,
+`--no-github`, a failed lookup), the brief decides nothing on it and says, for each such pull request, that
+what it says is as of the last successful read, with its time. When the list of open pull requests can't be
+read, the brief lists no pull request and says so (`pulls_read: false` in `--json`). A step's pull request is
+read whatever the step's stored status, so a closed one the owner reopened or merged shows as it is now.
 
 The brief carries identifiers, titles of public pull requests, counts and reasons built from fixed
 templates. It never carries record content, bet or request text, pull request bodies, fixer reports, judge
