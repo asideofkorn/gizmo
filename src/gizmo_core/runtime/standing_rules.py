@@ -27,6 +27,8 @@ a claim: claims made under it keep their value and level and show the rule's sta
 """
 import copy
 import json
+
+import provenance
 from typing import get_args
 
 import entity_domain
@@ -211,7 +213,7 @@ def create(engine, state, rule_id, rule, approved_by, approval_sources, replaces
     if sum(row['status'] == ACTIVE for row in rules.values()) >= MAX_ACTIVE:
         raise ValueError(f'At most {MAX_ACTIVE} standing rules are in force at once; remove one first.')
     rules[rule_id] = {'rule_id': rule_id, **copy.deepcopy(rule), 'status': ACTIVE, 'approval': approval_levels.EXPLICIT,
-                      **words, 'contributor': engine.worker_id or 'local-client', 'recorded_at': recorded_at,
+                      **words, 'contributor': engine.worker_id or 'local-client', 'recorded_at': recorded_at, 'writer': provenance.current(),
                       **({'lineage': lineage} if lineage else {})}
     return {'rule_id': rule_id, 'domain': rule['domain'], 'status': ACTIVE, 'approval': approval_levels.EXPLICIT,
             **({'replaced': replaces} if replaces else {})}
