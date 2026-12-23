@@ -1425,7 +1425,9 @@ class Core:
                 # depend on these words, only the raise does (source_trust reads it at each use).
                 row.setdefault("trust_raises", []).append({
                     "from": current, "to": trust, "words": list(approval_sources), "approved_by": approved_by,
-                    "operation_id": operation_id, "raised_at": _today()})
+                    "operation_id": operation_id, "raised_at": _today(),
+                    # Who performed this raise. Not provenance: the input's author and channel stay as captured.
+                    "writer": provenance.current()})
                 # Reads decide what is in effect; the write reports only what a read will show.
                 if source_trust.of_input(state, row) != trust:
                     raise ValueError(f"Raising {source_id} would not take effect: the cited words do not carry "

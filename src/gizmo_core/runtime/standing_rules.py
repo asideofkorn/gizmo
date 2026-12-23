@@ -256,7 +256,7 @@ def confirm(engine, state, rule_id, minimums, approved_by, approval_sources, rec
     settled = {item['name']: item['min_trust'] for item in rule['evidence']}
     rule.setdefault('confirmations', []).append({'recorded_at': recorded_at, 'approved_by': approved_by,
                                                  'approval_sources': copy.deepcopy(approval_sources),
-                                                 'evidence_minimums': settled})
+                                                 'evidence_minimums': settled, 'writer': provenance.current()})
     return {'rule_id': rule_id, 'domain': rule['domain'], 'status': status(engine, state, rule_id),
             'evidence_minimums': settled, 'approval': approval_levels.EXPLICIT}
 

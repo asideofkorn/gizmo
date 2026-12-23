@@ -750,6 +750,29 @@ class SecondReview(Fixture, unittest.TestCase):
         self.assertTrue(all('trust' in item for item in read['evidence']))
 
 
+class WriterAndProvenance(Fixture, unittest.TestCase):
+    """The writer is who performed a write; provenance is who wrote the content and how it arrived. Kept apart."""
+
+    def test_a_raise_and_a_confirmation_record_their_writer_and_leave_provenance_alone(self):
+        target = self.save('Fictional owner: plain note.', author_kind='person', channel='email', trust='semi_trusted')
+        captured = copy.deepcopy(self.core.store.read()[1]['inputs'][target['source_id']]['provenance'])
+        words = self.ids(self.words('trusted'))
+        self.attended.raise_input_trust(self.op(), [self.unrecord(self.save(trust='trusted'))['source_id']], 'trusted',
+                                        expected_revision=self.head(), **words)
+        row = self.core.store.read()[1]['inputs'][target['source_id']]
+        self.assertEqual(row['provenance'], captured)
+        raised = [r for r in self.core.store.read()[1]['inputs'].values() if r.get('trust_raises')]
+        self.assertEqual(len(raised), 1)
+        writer = raised[0]['trust_raises'][0]['writer']
+        self.assertIn('agent', writer)
+        self.assertEqual(set(source_trust.shown(raised[0], self.core.store.read()[1])['provenance']),
+                         {'author_kind', 'channel'})
+        self.loan(); rule = self.rule(); fresh = self.words('trusted')
+        self.agent.confirm_standing_rule(self.op(), rule, expected_revision=self.rev(), **fresh)
+        confirmation = self.e.store.read()[1]['standing_rules'][rule]['confirmations'][0]
+        self.assertIn('agent', confirmation['writer'])
+
+
 class ClientTextTests(unittest.TestCase):
     """Every text a client reads tells an attended client how to save the owner's own words."""
 
