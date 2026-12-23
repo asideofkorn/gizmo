@@ -158,8 +158,9 @@ class RelabelTests(Fixture, unittest.TestCase):
         self.rejected(PermissionError, 'user present', lambda: self.undo(change, self.scheduled, words))
         self.undo(change, approval=words)
         now = self.row(claim)['versions'][-1]
-        self.assertEqual({k: v for k, v in now.items() if k in before and k not in ('version', 'capture_method', 'recorded_at')},
-                         {k: v for k, v in before.items() if k not in ('version', 'capture_method', 'recorded_at')})
+        # The undo is a write of its own, so it records its own writer, not the restored version's.
+        self.assertEqual({k: v for k, v in now.items() if k in before and k not in ('version', 'capture_method', 'recorded_at', 'writer')},
+                         {k: v for k, v in before.items() if k not in ('version', 'capture_method', 'recorded_at', 'writer')})
         self.assertEqual((now['version'], self.read(claim)['approval']), (5, 'explicit'))
         self.rejected(ValueError, 'already undone', lambda: self.undo(change, approval=words))
         self.withdraw(change_words := self.history(claim)['changes'][0]['approval_sources'][0])

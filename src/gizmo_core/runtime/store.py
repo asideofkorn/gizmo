@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import provenance
 import request_metrics
 import read_session
 
@@ -23,6 +24,39 @@ def git_env():
 
 class Conflict(ValueError):
     """Changed request or workspace revision; reload before submitting new work."""
+
+
+def write_conflict(message, per_record=False):
+    """A Conflict raised because the workspace moved under a write. Only these are counted in the
+    write_conflicts metric (and per_record ones in write_conflicts_per_record); a reused operation ID
+    or a domain refusal is not a write conflict."""
+    error = Conflict(message)
+    error.write_conflict = "per_record" if per_record else "revision"
+    return error
+
+
+def counted(transact):
+    """Count one write attempt per transact call, and its write conflict once if it ends in one.
+    Counts only: no operation ID, argument or writer reaches the metrics."""
+    def call(self, *args, **kwargs):
+        request_metrics.count("write_attempts")
+        try:
+            return transact(self, *args, **kwargs)
+        except Conflict as error:
+            kind = getattr(error, "write_conflict", None)
+            if kind:
+                request_metrics.count("write_conflicts")
+                if kind == "per_record":
+                    request_metrics.count("write_conflicts_per_record")
+            raise
+    call.__name__, call.__doc__ = transact.__name__, transact.__doc__
+    return call
+
+
+def since_filter(writer, since):
+    """Whether a stored writer was recorded at or after since (an ISO 8601 UTC time ending in Z)."""
+    at = writer.get("at") if isinstance(writer, dict) else None
+    return isinstance(at, str) and (since is None or at >= since)
 
 
 _STATE = ".gizmo-core/state.json"
@@ -323,11 +357,31 @@ class Store:
                 found[key] = self._receipt(key, record, tip, receipts)
         return found
 
+    def writer_of(self, operation_id):
+        """The writer stored with an operation's receipt, or None (unknown operation, or saved before
+        writers were recorded). Provenance only: never an input to a permission or approval decision."""
+        record = self._load()[3].get(operation_id)
+        return dict(record["writer"]) if record and isinstance(record.get("writer"), dict) else None
+
+    def writers(self, since=None):
+        """Every stored writer recorded at or after since, one per operation, for counts."""
+        return [dict(record["writer"]) for record in self._load()[3].values()
+                if since_filter(record.get("writer"), since)]
+
+    @counted
     def transact(self, operation_id, payload, expected_revision, apply):
         if read_session.CURRENT.get() is not None:
             raise PermissionError("Cannot publish from a read-only request scope.")
         if not isinstance(operation_id, str) or not operation_id.strip():
             raise ValueError("A stable operation ID is required.")
+        writer = provenance.writer()
+        token = provenance.WRITE.set(writer)
+        try:
+            return self._transact(operation_id, payload, expected_revision, apply, writer)
+        finally:
+            provenance.WRITE.reset(token)
+
+    def _transact(self, operation_id, payload, expected_revision, apply, writer):
         base, previous_oid, state, receipts = self._load()
         fingerprint = hashlib.sha256(_encode(payload)).hexdigest()
         previous = receipts.get(operation_id)
@@ -336,9 +390,9 @@ class Store:
                 raise Conflict("Operation ID already used for a different request.")
             return self._receipt(operation_id, previous, base, receipts)
         if expected_revision is not None and expected_revision != base:
-            raise Conflict("Workspace revision changed.")
+            raise write_conflict("Workspace revision changed.")
         result = apply(state, base)
-        receipts[operation_id] = {"parent": base, "fingerprint": fingerprint, "result": result}
+        receipts[operation_id] = {"parent": base, "fingerprint": fingerprint, "result": result, "writer": writer}
         for key, edit in state.receipt_edits.items():
             receipts[key] = edit(receipts[key])
         changes = {**state._changes, self.state_path: _encode({"data": dict(state), "receipts": receipts})}
@@ -358,7 +412,7 @@ class Store:
         if self.follow_head:
             head = self._initial_revision()
             if not self._ancestor(head, base):
-                raise Conflict("Workspace HEAD advanced during the operation; reload and revalidate.")
+                raise write_conflict("Workspace HEAD advanced during the operation; reload and revalidate.")
             commands.append(f"verify HEAD {head}")
         expected = previous_oid or "0" * len(base)
         commands.append(f"update {self.ref} {revision} {expected}")
@@ -369,7 +423,7 @@ class Store:
             record = latest.get(operation_id)
             if record and record["fingerprint"] == fingerprint:
                 return self._receipt(operation_id, record, tip, latest)
-            raise Conflict("Concurrent workspace publication; reload and revalidate.")
+            raise write_conflict("Concurrent workspace publication; reload and revalidate.")
         return {"operation_id": operation_id, "revision": revision, "result": result}
 
     def purge_withdrawn(self):

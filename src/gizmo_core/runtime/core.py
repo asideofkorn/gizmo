@@ -162,7 +162,7 @@ def _put_input(state, operation_id, metadata, body, fields):
     # JSON strings/arrays are valid YAML and quote user-provided delimiters.
     header = "\n".join(f"{key}: {json.dumps(value)}" for key, value in stored.items())
     state.write_bytes(path, f"---\n{header}\n---\n".encode() + body)
-    row = {**fields, **{k: stored[k] for k in ("ingested", "saved_at", "saved_by", "app", "session", "core") if k in stored}}
+    row = {**fields, **{k: stored[k] for k in ("ingested", "saved_at", "saved_by", "app", "session", "core", "writer") if k in stored}}
     state.setdefault("inputs", {})[source_id] = {**row, "operation_id": operation_id}
     return row
 
@@ -1280,7 +1280,8 @@ class Core:
                 raise ValueError("Supply the source ID of an input in this workspace.")
             tomb = {"source_id": source_id, "domain": "inputs", "status": "withdrawn", "path": row["path"],
                     "content_sha256": row["content_sha256"], "operation_id": row["operation_id"],
-                    "withdrawn_by": operation_id, "withdrawn_at": _today(), "reason": reason}
+                    "withdrawn_by": operation_id, "withdrawn_at": _today(), "reason": reason,
+                    "writer": provenance.current()}  # who withdrew it, not who saved it
             if row.get("capture_kind") == "original_media":
                 tomb["capture_kind"] = "original_media"
             tasks = sorted(t["task_id"] for t in task_domain.rows(state, rev).values() if t["source_id"] == source_id)
@@ -1361,7 +1362,8 @@ class Core:
                              "use correct_entity.")
         for i in ids:
             tomb = {"source_id": i, "domain": domains[i], "kind": kind, "status": "withdrawn", "withdrawn_by": op,
-                    "withdrawn_at": _today(), "reason": reason, "operations": operations[i]}
+                    "withdrawn_at": _today(), "reason": reason, "operations": operations[i],
+                    "writer": provenance.current()}
             withdrawn[i] = tomb
             public = {k: v for k, v in tomb.items() if k != "operations"}
             for key in operations[i]:
@@ -1693,7 +1695,7 @@ class Core:
                 if len(references) != 1:
                     raise ValueError("Use the bare recipe ID as subject and include exactly one recipe_id@revision_id in sources.")
                 recipe_domain.validate_ref(state, rev, new["subject"], references[0])
-            for key in ("saved_by", "app", "session"):
+            for key in (*provenance.STATED, "writer"):
                 new.pop(key, None)
             new.update(source_id=operation_id, supersedes=record_id, correction_reason=reason, base_revision=rev,
                        **provenance.stamp())

@@ -217,15 +217,31 @@ def _client(server, fallback):
         return fallback, None
 
 
-def _connection(server, fallback):
-    """Client label plus the relay's app/session hints from the initialize request's _meta."""
+def _oauth_client(server):
+    """The client ID of the access token the remote gateway verified for this request, or None.
+
+    Only the remote HTTP path has one; it is established by the server, never stated by the caller.
+    Provenance only: the remote gateway's scope checks do not read this."""
+    try:
+        request = server.get_context().request_context.request
+        token = getattr(request.scope.get("user"), "access_token", None)
+    except Exception:
+        return None
+    client_id = getattr(token, "client_id", None)
+    return client_id if isinstance(client_id, str) and client_id else None
+
+
+def _connection(server, fallback, agent=None):
+    """Client label plus the relay's app/session hints from the initialize request's _meta, the verified
+    OAuth client on the remote path and the profile's operator-assigned identity (agent)."""
     name, version = _client(server, fallback)
     try:
         meta = server.get_context().session.client_params.meta
         extra = dict(getattr(meta, "model_extra", None) or {})
     except Exception:
         extra = {}
-    return provenance.connection(name, version, extra)
+    return provenance.connection(name, version, extra, oauth_client=_oauth_client(server) if server is not None else None,
+                                 configured_agent=agent)
 
 
 def _call_files(server):
@@ -247,7 +263,7 @@ def _tip(root):
     return out.stdout.strip() or None
 
 
-def _instrument(function, name, log=None, server=None, root=None, client_label="cli", content_free=False):
+def _instrument(function, name, log=None, server=None, root=None, client_label="cli", content_free=False, agent=None):
     @functools.wraps(function)
     def call(*args, **kwargs):
         started = time.monotonic()
@@ -263,7 +279,7 @@ def _instrument(function, name, log=None, server=None, root=None, client_label="
             except Exception:
                 write = False
         try:
-            token = provenance.CLIENT.set(_connection(server, client_label))
+            token = provenance.CLIENT.set(_connection(server, client_label, agent))
             files_token = provenance.FILES.set(_call_files(server) if server is not None else None)
             try:
                 with request_metrics.span("handler"), read_session.scope(name in {"get_backend_identity"} | set(READS) | set(evolution.READ_TOOLS) | set(EVOLUTION_WORK_READS) | set(WORK_READS)):
@@ -401,7 +417,7 @@ def build_server(root, writable, can_execute, worker_id=None, client_label="cli"
             "a separate reviewer connection. Reuse operation IDs on retries."))
         for name in evolution.WORKER_TOOLS:
             server.add_tool(_instrument(getattr(worker, name), name, log, server,
-                client_label=client_label, content_free=True), name=name, structured_output=True,
+                client_label=client_label, content_free=True, agent=evolution_worker_id), name=name, structured_output=True,
                 annotations=read_annotations() if name in EVOLUTION_WORK_READS else mutation_annotations())
         server.call_log = log
         return _finish_server(server, root, VERSION, _profile(writable, can_execute, worker_id or evolution_worker_id))
@@ -413,7 +429,8 @@ def build_server(root, writable, can_execute, worker_id=None, client_label="cli"
             "List and claim eligible work, then read its pinned context. Checkpoint before handoff. "
             "Reuse operation IDs on retry. Submit a sourced result or report a blocker."))
         for name in WORK_TOOLS:
-            server.add_tool(_instrument(getattr(coordinator, name), name, log, server, None, client_label),
+            server.add_tool(_instrument(getattr(coordinator, name), name, log, server, None, client_label,
+                                        agent=worker_id),
                             name=name, structured_output=True,
                             annotations=read_annotations() if name in WORK_READS else mutation_annotations())
         server.call_log = log
@@ -576,8 +593,12 @@ def main():
                 parser.error("evolve requires --evolution-worker-id and no general write/execute profile")
             import evolution_worker
             worker = evolution.Evolution(args.workspace, writable=True, worker_id=args.evolution_worker_id, repair_reviewer=args.repair_reviewer)
-            print(json.dumps(evolution_worker.run(worker, client=args.client, max_jobs=args.max_jobs,
-                timeout=args.timeout, total_seconds=args.budget_seconds)))
+            token = provenance.CLIENT.set(provenance.connection(None, None, configured_agent=args.evolution_worker_id))
+            try:
+                print(json.dumps(evolution_worker.run(worker, client=args.client, max_jobs=args.max_jobs,
+                    timeout=args.timeout, total_seconds=args.budget_seconds)))
+            finally:
+                provenance.CLIENT.reset(token)
             return
         if args.command == "stats":
             lines = list(calllog.read_lines(args.workspace, calllog.since_timestamp(args.since)))

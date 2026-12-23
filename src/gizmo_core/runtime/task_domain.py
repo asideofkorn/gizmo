@@ -4,6 +4,8 @@ import hashlib
 import json
 import re
 
+import provenance
+
 OBSERVATIONS = "personal/inventory/observations.json"
 STATUS = {"open", "completed"}
 
@@ -44,7 +46,9 @@ def _observations(state):
 
 
 def _history(status, revision, op, timestamp):
-    return {"status": status, "base_revision": revision, "operation_id": op, "at": timestamp}
+    # Each change says who made it (provenance.writer); a later change never inherits an earlier writer.
+    return {"status": status, "base_revision": revision, "operation_id": op, "at": timestamp,
+            "writer": provenance.current()}
 
 
 def _row(source_id, revision, path, title, context, priority, due_date, history, locator=None, evidence=None):

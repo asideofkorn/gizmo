@@ -5,6 +5,7 @@ Application is one fenced transaction; original claim versions never disappear.
 """
 import copy
 import jsonschema
+import provenance
 from evolution_evidence import preserve_repair_date
 from evolution import digest, text, locator_span, now, worker_value_checked
 import evolution_approval
@@ -209,7 +210,7 @@ def rollback(engine,state,repair_id,reason):
     if any(v['canonical'] is None for v in engine._entity_status(engine._latest({**row,'versions':[previous]})).values()):
         raise ValueError('Previous claim references unavailable entities.')
     previous.update(version=latest['version']+1,recorded_at=now(),rollback_of=repair_id,
-                    rollback_reason=reason)
+                    rollback_reason=reason,writer=provenance.current())
     row['versions'].append(previous);case['status']='rolled_back'
     engine._nominate(state,case['domain'],'Repair rollback requires contract reevaluation.')
     return {'repair_id':repair_id,'claim_id':case['claim_id'],'version':previous['version'],'disposition':'rolled_back'}

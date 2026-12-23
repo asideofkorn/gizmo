@@ -20,10 +20,16 @@ occurrence to the deploy that marked it fixed. Durations are medians in hours.
 
 Invariants: the violation count from the latest `gizmo_invariants.py check --save`, when its result file
 (invariants/latest.json) exists. The section is left out otherwise.
+
+Writes: writes attempted and write conflicts (writes the store refused because the workspace moved under
+them, counted once per write; of those, the ones the PostgreSQL per-record check refused), from the
+per-call metric counts, and the conflict rate. Also the number of distinct agents and sessions that wrote
+in the period, counted from the writer each write stored, read through the reader profile (WORKSPACE).
+Counts only: no agent or session value, operation ID or record content is shown.
 """
 import argparse
 from collections import Counter, defaultdict
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta, timezone
 import json
 import os
 from pathlib import Path
@@ -35,6 +41,8 @@ KEEP_DAYS = 90
 DAILY = "metrics-daily.jsonl"
 REPOSITORY = "asideofkorn/gizmo"
 LABEL = "agent-ready"
+WORKSPACE = ROOT / "runtime" / "profiles" / "reader"
+WRITE_COUNTS = ("write_attempts", "write_conflicts", "write_conflicts_per_record")
 
 
 def _lines(path):
@@ -85,6 +93,7 @@ def summarize_calls(rows):
             "avg_result_bytes": round(sum(sizes) / len(sizes)) if sizes else None,
             "apps": dict(Counter(r.get("app") or "unknown" for r in items)),
             "builds": dict(Counter(r.get("core_build") or r.get("version") or "unknown" for r in items)),
+            "writes": {name: sum(int((r.get("counts") or {}).get(name) or 0) for r in items) for name in WRITE_COUNTS},
         }
     return out
 
@@ -253,12 +262,39 @@ def invariants(root=ROOT):
     return {key: saved.get(key) for key in ("checked_at", "violations", "by_invariant")}
 
 
-def report(root=ROOT, days=7, today=None, pulls=None):
+def _utc_start(day):
+    """Local midnight at the start of day, as the ISO 8601 UTC text the stores' writer["at"] uses."""
+    moment = datetime.combine(date.fromisoformat(day), time()).astimezone().astimezone(timezone.utc)
+    return moment.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def writers(workspace, since):
+    """How many distinct agents and sessions wrote at or after since, from every scope's stored writers.
+
+    None when the workspace can't be read (Gizmo not installed in this interpreter, no reader profile).
+    Unknown values are counted apart, never as an agent or session."""
+    try:
+        import gizmo_core
+        backend = gizmo_core.load("backend")
+        found = [w for scope in ("core", "evolution", "work")
+                 for w in backend.open_store(workspace, scope, role="reader").writers(since)]
+    except Exception:
+        return None
+    agents = {(w.get("agent"), w.get("agent_source")) for w in found if w.get("agent_source") in ("server", "caller")}
+    sessions = {(w.get("session"), w.get("session_source")) for w in found if w.get("session_source") in ("server", "caller")}
+    return {"writes": len(found), "agents": len(agents), "sessions": len(sessions),
+            "unknown_agent": sum(1 for w in found if w.get("agent_source") not in ("server", "caller")),
+            "unknown_session": sum(1 for w in found if w.get("session_source") not in ("server", "caller")),
+            "by_agent_source": dict(Counter(w.get("agent_source") if w.get("agent_source") in ("server", "caller")
+                                            else "unknown" for w in found))}
+
+
+def report(root=ROOT, days=7, today=None, pulls=None, workspace=None):
     today = today or date.today()
     start = (today - timedelta(days=days - 1)).isoformat()
     rollup(root, today)
     calls = defaultdict(lambda: {"calls": 0, "errors": Counter(), "p50": [], "p95": [], "max": 0})
-    apps, builds, total, failed = Counter(), Counter(), 0, 0
+    apps, builds, writes, total, failed = Counter(), Counter(), Counter(), 0, 0
     for folder in _telemetry_dirs(root):
         for row in _lines(folder / DAILY):
             if row.get("day", "") < start:
@@ -271,6 +307,7 @@ def report(root=ROOT, days=7, today=None, pulls=None):
             entry["max"] = max(entry["max"], row.get("max_ms") or 0)
             _merge(apps, row.get("apps"))
             _merge(builds, row.get("builds"))
+            _merge(writes, row.get("writes"))
             total += row["calls"]
             failed += sum((row.get("errors") or {}).values())
     tools = [{"tool": tool, "calls": e["calls"], "errors": dict(e["errors"]),
@@ -319,6 +356,11 @@ def report(root=ROOT, days=7, today=None, pulls=None):
         "problems": gizmo_problems.summary(root, days, today),
         "flow": flow(root, start, today.isoformat(), pulls),
         "invariants": invariants(root),
+        "writes": {"attempted": writes["write_attempts"], "conflicts": writes["write_conflicts"],
+                   "per_record_conflicts": writes["write_conflicts_per_record"],
+                   "conflict_rate": round(writes["write_conflicts"] / writes["write_attempts"], 4)
+                   if writes["write_attempts"] else None,
+                   "writers": writers(workspace or root / "runtime" / "profiles" / "reader", _utc_start(start))},
     }
 
 
@@ -345,7 +387,23 @@ def as_text(data):
         lines.append("Details and a fix brief: `gizmo_problems.py brief <signature>`.")
     lines += flow_text(data["flow"])
     lines += invariants_text(data.get("invariants"))
+    lines += writes_text(data.get("writes"))
     return "\n".join(lines) + "\n"
+
+
+def writes_text(w):
+    if not w:
+        return []
+    lines = ["", f"## Writes: {w['attempted']} attempted, {w['conflicts']} conflicts (rate {w['conflict_rate']}); "
+                 f"{w['per_record_conflicts']} refused by the per-record check"]
+    who = w.get("writers")
+    if who is None:
+        lines.append("Writers: the workspace wasn't read.")
+    else:
+        lines.append(f"Writers: {who['agents']} agents and {who['sessions']} sessions over {who['writes']} stored writes "
+                     f"({who['unknown_agent']} with no known agent, {who['unknown_session']} with no known session). "
+                     f"Agent source: {who['by_agent_source'] or 'none'}.")
+    return lines
 
 
 def invariants_text(checked):

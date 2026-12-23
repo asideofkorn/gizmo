@@ -5,12 +5,24 @@ known, which client app saved it (saved_by, from the MCP initialize request), an
 label (app) and the client's session or thread ID (session). The relay supplies app and session
 in the initialize request's _meta. The gateway sets these for the duration of each tool call; Core
 reads them at publication time, so a retried operation keeps its first, committed save's values.
+
+Every write also records a writer: the agent and the session that made it, each labelled with where the
+value came from (writer()). The stores keep it with each operation's receipt, so every mutating operation
+carries one, and stamp() copies it into inputs and records. A value the server establishes itself (a
+verified OAuth client, an operator-assigned worker identity, the server's own connection) is preferred
+over one the caller states (the relay's app label, the MCP client name). A missing value is recorded as
+unknown, never guessed or copied from another write. The writer is provenance only: no permission check,
+approval path or standing rule reads it, and failed-call logs and metrics carry at most a count.
 """
 import contextvars
-from datetime import datetime
+from datetime import datetime, timezone
+import os
 import re
+import uuid
 
 CLIENT = contextvars.ContextVar("gizmo_client", default=None)
+# The writer of the write being published, set by the store for one transact so every stamp in it agrees.
+WRITE = contextvars.ContextVar("gizmo_write", default=None)
 # Facts the local relay read from a file for this one call (tools/call _meta), never chat arguments.
 FILES = contextvars.ContextVar("gizmo_files", default=None)
 META_FILE = "gizmo/file"
@@ -32,22 +44,96 @@ def _clean(value):
     return value if isinstance(value, str) and _SAFE.fullmatch(value) else None
 
 
-def connection(name, version, meta=None):
-    """What the connection told us about itself; unknown or malformed values are left out."""
+def connection(name, version, meta=None, *, oauth_client=None, configured_agent=None):
+    """What the connection told us about itself; unknown or malformed values are left out.
+
+    oauth_client is the client ID of an access token the server verified; configured_agent is an
+    operator-assigned identity from the server's own configuration. Both are server-established."""
     meta = meta if isinstance(meta, dict) else {}
     found = {"saved_by": client_label(name, version), "app": _clean(meta.get(META_APP)),
-             "session": _clean(meta.get(META_SESSION))}
+             "session": _clean(meta.get(META_SESSION)),
+             OAUTH_CLIENT: oauth_client if isinstance(oauth_client, str) and oauth_client else None,
+             CONFIGURED_AGENT: _clean(configured_agent)}
     return {k: v for k, v in found.items() if v} or None
 
 
-def stamp():
-    """saved_at in local time with its offset, plus saved_by/app/session when known."""
-    from core_version import BUILD
-    out = {"saved_at": datetime.now().astimezone().isoformat(timespec="seconds"), "core": BUILD["label"]}
+# Saved on inputs and records as the caller stated them (before writer existed); writer labels its sources.
+STATED = ("saved_by", "app", "session")
+OAUTH_CLIENT = "oauth_client"
+CONFIGURED_AGENT = "configured_agent"
+AGENT_ENV = "GIZMO_AGENT"
+UNKNOWN = "unknown"
+SERVER, CALLER = "server", "caller"
+_CONNECTION = {}  # pid -> this process's connection ID; a forked child makes its own
+
+
+def _client():
     client = CLIENT.get()
     if isinstance(client, str):  # older callers set only the client label
         client = {"saved_by": client}
-    out.update(client or {})
+    return client if isinstance(client, dict) else {}
+
+
+def connection_id():
+    """A random ID for this server connection. Local connections are one process each (stdio, or a child
+    forked per socket connection), so the ID is made once per process ID."""
+    pid = os.getpid()
+    if pid not in _CONNECTION:
+        _CONNECTION.clear()
+        _CONNECTION[pid] = uuid.uuid4().hex[:16]
+    return _CONNECTION[pid]
+
+
+def _oauth_agent(client_id):
+    if _SAFE.fullmatch(client_id) and len(client_id) <= 100:
+        return f"oauth-client:{client_id}"
+    import hashlib
+    return "oauth-client-sha256:" + hashlib.sha256(client_id.encode()).hexdigest()[:16]
+
+
+def writer():
+    """Who is making the current write: the agent and session, each with its source (server, caller or
+    unknown) and the channel it came from (via). Caller-stated values pass _SAFE (at most 120 characters
+    from a small set) or are recorded as unknown. Read once per write, at publication."""
+    client = _client()
+    configured = client.get(CONFIGURED_AGENT) or _clean(os.environ.get(AGENT_ENV))
+    if client.get(OAUTH_CLIENT):
+        agent = (_oauth_agent(client[OAUTH_CLIENT]), SERVER, "oauth_client")
+    elif configured:
+        agent = (configured, SERVER, "server_config")
+    elif client.get("app"):
+        agent = (client["app"], CALLER, "relay_app")
+    elif _clean(client.get("saved_by")):
+        agent = (client["saved_by"], CALLER, "client_info")
+    else:
+        agent = (UNKNOWN, UNKNOWN, None)
+    if client.get(OAUTH_CLIENT):
+        # Remote HTTP is stateless: one server process answers many callers, each request on its own, and
+        # the remote gateway drops the relay's hints. There is no session the server can establish.
+        session = (UNKNOWN, UNKNOWN, None)
+    else:
+        session = (connection_id(), SERVER, "connection")
+    out = {"agent": agent[0], "agent_source": agent[1], "session": session[0], "session_source": session[1],
+           "at": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")}
+    if agent[2]:
+        out["agent_via"] = agent[2]
+    if session[2]:
+        out["session_via"] = session[2]
+    return out
+
+
+def current():
+    """The writer of the write being published (the one its store read), or one read now outside a write."""
+    return dict(WRITE.get() or writer())
+
+
+def stamp():
+    """saved_at in local time with its offset, saved_by/app/session when known, and the writer."""
+    from core_version import BUILD
+    out = {"saved_at": datetime.now().astimezone().isoformat(timespec="seconds"), "core": BUILD["label"]}
+    client = _client()
+    out.update({key: client[key] for key in STATED if client.get(key)})
+    out["writer"] = current()
     return out
 
 
