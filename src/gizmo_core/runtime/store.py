@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import tempfile
@@ -204,6 +205,22 @@ class Store:
     def _ancestor(self, older, newer):
         return read_session.memo('ancestry', (str(self.root), older, newer),
             lambda: self._git("merge-base", "--is-ancestor", older, newer, check=False).returncode == 0)
+
+    def knows_revision(self, revision):
+        """False when revision can be shown not to be in this workspace's history: a PostgreSQL revision, or
+        a full commit ID this repository doesn't have. True when it is a commit here. None when it can't
+        tell (anything else), so callers keep their usual message."""
+        if not isinstance(revision, str):
+            return None
+        if revision.startswith("pg:"):
+            return False
+        if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", revision):
+            return None
+        try:
+            found = self._git("cat-file", "-e", f"{revision}^{{commit}}", check=False).returncode == 0
+        except Exception:
+            return None
+        return found
 
     def historical_state(self, revision):
         """The state published at an earlier revision of this workspace."""

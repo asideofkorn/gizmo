@@ -27,7 +27,7 @@ The PostgreSQL driver is optional. Add it to a pipx install with
 ## What `gizmo-core quickstart` does
 
 ```sh
-gizmo-core quickstart [--workspace PATH] [--json]
+gizmo-core quickstart [--workspace PATH] [--json] [--label LABEL]
 ```
 
 1. Picks the workspace folder: `--workspace`, or `$XDG_DATA_HOME/gizmo/workspace` (by default
@@ -103,6 +103,8 @@ python3 /absolute/path/to/gizmo_relay.py --socket "$HOME/.gizmo/run/core.sock"  
 The relay reconnects after a server restart and replays the app's handshake, so a deploy doesn't need
 app restarts. If the new server offers other tools, the relay tells the app to list them again. See
 [POSTGRES.md](../POSTGRES.md#shared-local-server).
+
+**Two workspaces in one app.** Run `gizmo-core quickstart --label Work` (one word) and the entry, the server name and the server's instructions name that workspace, so it can sit next to another Gizmo workspace in the same app. See [TWO-WORKSPACES.md](TWO-WORKSPACES.md).
 
 Start a session by asking the agent to call `discover`. The server's instructions tell agents how to save,
 cite and correct.

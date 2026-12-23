@@ -27,6 +27,7 @@ import recipe_domain
 import record_approval
 import search_terms
 import task_domain
+import workspace_label
 from store import Store, Conflict
 
 
@@ -204,9 +205,11 @@ def _same_as(state, source_id, fingerprint, source_ref):
 
 class Core:
     def __init__(self, root: Path, *, writable: bool = False, can_execute: bool = False,
-                 file_roots: list[Path] | None = None, can_review: bool | None = None, unattended: bool = False):
+                 file_roots: list[Path] | None = None, can_review: bool | None = None, unattended: bool = False,
+                 label: str | None = None):
         """file_roots: folders whose files capture_file may read by path. Only a local connection sets
-        them; without them a file must be sent as content."""
+        them; without them a file must be sent as content. label: the operator-set workspace label
+        (workspace_label); with it, discover and every write answer name the workspace."""
         if can_execute and not writable:
             raise ValueError("Executing operations requires a writable profile.")
         from backend import open_store
@@ -221,6 +224,8 @@ class Core:
         if self.can_review and not can_execute:
             raise ValueError("Review tools require an execution-enabled profile.")
         self.file_roots = [Path(r).expanduser().resolve() for r in (file_roots or [])]
+        self.root = Path(root)
+        self.label = workspace_label.check_label(label)
 
     def _capabilities(self):
         import evolution
@@ -287,6 +292,8 @@ class Core:
                   "domain_errors": errors, "registered_operations": compact,
                   "recipe_reference_format": "recipe_id@revision_id",
                   "guidance": guidance}
+        if self.label is not None:
+            result["workspace"] = workspace_label.describe(self.root, self.label, self.store)
         if getattr(self.store, "is_postgres", False):
             result["storage"] = {"backend": "postgresql", "workspace": self.store.workspace,
                                  "revision_scopes": ["core", "evolution", "work"]}
@@ -585,7 +592,20 @@ class Core:
             raise PermissionError("This workspace connection is read-only.")
         _required(op, "operation_id")
         _required(revision, "expected_revision")
-        return self.store.transact(op, payload, None if additive else revision, apply)
+        try:
+            answer = self.store.transact(op, payload, None if additive else revision, apply)
+        except Conflict as exc:
+            # Only a refused revision this store can show is not in its history gets the positive refusal;
+            # any other conflict, or a revision it can't place, keeps its own message.
+            if str(exc).startswith("Workspace revision changed") and self.store.knows_revision(revision) is False:
+                raise Conflict(
+                    "expected_revision is not a revision of this workspace: its history has no such revision. It "
+                    "may come from another Gizmo workspace. Do not retry this write here with it; if this is the "
+                    "workspace you meant, call discover for its current revision.") from None
+            raise
+        if self.label is not None and isinstance(answer, dict):
+            answer = {**answer, "workspace": self.label}  # in the answer only, never in the stored receipt
+        return answer
 
     def capture_input(self, operation_id: str, title: str, input_type: InputType,
                       content: str, coverage: InputCoverage, author: str, captured: str | None,
