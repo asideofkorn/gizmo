@@ -206,10 +206,11 @@ def _same_as(state, source_id, fingerprint, source_ref):
 class Core:
     def __init__(self, root: Path, *, writable: bool = False, can_execute: bool = False,
                  file_roots: list[Path] | None = None, can_review: bool | None = None, unattended: bool = False,
-                 label: str | None = None):
+                 label: str | None = None, default_workspace: bool = False):
         """file_roots: folders whose files capture_file may read by path. Only a local connection sets
         them; without them a file must be sent as content. label: the operator-set workspace label
-        (workspace_label); with it, discover and every write answer name the workspace."""
+        (workspace_label); with it, discover and every write answer name the workspace. default_workspace:
+        the operator marks this as the device's default workspace (guidance only; discover says so)."""
         if can_execute and not writable:
             raise ValueError("Executing operations requires a writable profile.")
         from backend import open_store
@@ -226,6 +227,7 @@ class Core:
         self.file_roots = [Path(r).expanduser().resolve() for r in (file_roots or [])]
         self.root = Path(root)
         self.label = workspace_label.check_label(label)
+        self.default_workspace = workspace_label.check_default(default_workspace)
 
     def _capabilities(self):
         import evolution
@@ -292,8 +294,8 @@ class Core:
                   "domain_errors": errors, "registered_operations": compact,
                   "recipe_reference_format": "recipe_id@revision_id",
                   "guidance": guidance}
-        if self.label is not None:
-            result["workspace"] = workspace_label.describe(self.root, self.label, self.store)
+        if self.label is not None or self.default_workspace:
+            result["workspace"] = workspace_label.describe(self.root, self.label, self.store, self.default_workspace)
         if getattr(self.store, "is_postgres", False):
             result["storage"] = {"backend": "postgresql", "workspace": self.store.workspace,
                                  "revision_scopes": ["core", "evolution", "work"]}

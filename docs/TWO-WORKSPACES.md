@@ -32,8 +32,23 @@ With a label, the server:
 
 Without a label, the instructions, `discover` and every answer are exactly as before.
 
-Which facts belong in which workspace is not decided yet. Until it is, the instructions only tell the agent to
-ask you when it isn't clear.
+## Make the local workspace the device's default
+
+On the device, everything from work sources belongs in the work workspace, and the personal workspace gets only
+what you explicitly say to save there. To tell the agent so, start the workspace the device serves locally with
+**`--default-workspace`** (off unless set). Its instructions then say, after the sentences naming it: "It is the
+default workspace on this device: save here by default. If another Gizmo workspace is also connected, save to
+that one only when the user explicitly names it. Never copy content from this workspace into another one unless
+the user asks for that specific content." These sentences replace the "ask the user" sentence above. `discover`
+adds `default_for_device: true` to its `workspace` entry. Without a label, the sentences say "this workspace"
+instead of a name.
+
+The remote personal server needs no setting for this: the rule lives on the device's local server.
+`serve-http` refuses `--default-workspace`, as do worker profiles.
+
+**This is guidance to the agent, not enforcement.** Nothing stops an agent from saving to the personal workspace
+or copying content there. Like the residual below (a write retried on the wrong server is saved there), it
+depends on the agent following its instructions, and on you.
 
 ## Set up the work laptop
 
@@ -41,11 +56,13 @@ ask you when it isn't clear.
 
    ```sh
    pipx install git+https://github.com/asideofkorn/gizmo
-   gizmo-core quickstart --label Work
+   gizmo-core quickstart --label Work --default-workspace
    ```
 
-   The configuration it prints starts the server with `--label Work --server-name gizmo-work` under an entry
-   named `gizmo-work` (for Claude Code: `claude mcp add gizmo-work -- …`).
+   The configuration it prints starts the server with `--label Work --server-name gizmo-work
+   --default-workspace` under an entry named `gizmo-work` (for Claude Code: `claude mcp add gizmo-work -- …`).
+   The work workspace stays on the laptop and is served over stdio. Nothing about it is published, and it opens
+   no network port.
 
 2. On your own computer, start the personal workspace's remote server with a label of its own, as in the
    README's [Remote access](../README.md#remote-access):
@@ -58,6 +75,25 @@ ask you when it isn't clear.
 
 3. On the laptop, add the personal server to the app under a different name, such as `gizmo-personal`, and sign
    in. Ask the agent to call `discover` on each one, and check that each names its own workspace.
+
+The computer serving the personal workspace has to be awake and reachable at the `--resource-url` whenever the
+laptop uses it. When it isn't, the personal server's tools fail; the work workspace keeps working.
+
+### One OAuth client per device
+
+Give each device or assistant its own OAuth client at the authorization server, and list each with its own
+`--allowed-client` (the option repeats). Then:
+
+- one device can be cut off alone: remove its `--allowed-client` and restart `serve-http`, and its tokens are
+  refused (`wrong_client`) while the others keep working. Revoking it at the authorization server works too, but
+  with signature checks (the default) a token already issued works until it expires;
+- the audit log shows which device made each call: every `remote_request` line carries the token's
+  `client_id`.
+
+The server takes the scopes the token carries, and the authorization server grants them. So a device's client
+can be limited to `gizmo.read` there today, with no change to Gizmo: its tokens then get only the read tools.
+How to restrict a client's scopes depends on the provider; that has not been tried against a live provider.
+Read still means the whole workspace (see below).
 
 In Claude Code the two entries' tools appear as `mcp__gizmo-work__…` and `mcp__gizmo-personal__…`. The tool
 names and descriptions are the same on both servers. Only the entry name, the server name and the label tell
@@ -76,7 +112,8 @@ over `serve-http` (`tests/test_two_workspaces.py`).
   can tell a PostgreSQL revision (`pg:…`) and a commit ID it doesn't have. A PostgreSQL server can tell a Git
   commit ID and a `pg:` revision it never published. When it can't tell, the refusal stays "Workspace revision
   changed."
-- **A write retried on the wrong server is saved there.** This is not prevented. Captures don't check
+- **A write retried on the wrong server is saved there.** This is not prevented, and neither is saving to the
+  personal workspace against the default-workspace guidance above. Captures don't check
   `expected_revision`. The same operation ID and arguments sent to both servers are accepted by both, and they
   produce the same source ID in each workspace. An observation's record ID is its operation ID. With labels,
   the answer names the workspace that took the write, so the agent or you can notice afterwards and withdraw
@@ -111,5 +148,5 @@ from a computer your employer manages.
 - One server serving two workspaces to one connection, shared workspaces, several people, and per-record
   access.
 - Limiting a remote token to some domains or to records not marked sensitive.
-- A rule for which facts go to which workspace.
+- Enforcing which facts go to which workspace. `--default-workspace` is guidance only.
 - Preventing a write retried on the wrong server. Labels make it visible afterwards; see above.

@@ -27,7 +27,7 @@ The PostgreSQL driver is optional. Add it to a pipx install with
 ## What `gizmo-core quickstart` does
 
 ```sh
-gizmo-core quickstart [--workspace PATH] [--json] [--label LABEL]
+gizmo-core quickstart [--workspace PATH] [--json] [--label LABEL] [--default-workspace]
 ```
 
 1. Picks the workspace folder: `--workspace`, or `$XDG_DATA_HOME/gizmo/workspace` (by default

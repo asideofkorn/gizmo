@@ -226,15 +226,16 @@ def _command():
     return str(Path(sys.argv[0]).absolute())
 
 
-def client_config(workspace, variables=(), label=None):
+def client_config(workspace, variables=(), label=None, default=False):
     """The configuration to paste. A connection variable appears by name only: the JSON holds a placeholder
     for the person to replace, and the Claude Code command expands it from their shell when they run it.
     With a label (workspace_label), the server is started with --label and the entry and server name are
-    gizmo-<label>, so a second workspace in the same app gets an entry of its own."""
+    gizmo-<label>, so a second workspace in the same app gets an entry of its own. default adds
+    --default-workspace: this is where the device's agent saves unless the user names another workspace."""
     command = _command()
     entry = "gizmo" if label is None else f"gizmo-{label.lower()}"
     naming = [] if label is None else ["--label", label, "--server-name", entry]
-    args = ["--workspace", str(workspace), *naming, "--write", "serve"]
+    args = ["--workspace", str(workspace), *naming, *(["--default-workspace"] if default else []), "--write", "serve"]
     environment = {name: placeholder(name) for name in variables}
     server = {"command": command, "args": args, **({"env": environment} if environment else {})}
     # The name comes before --env, whose values run up to the `--` that ends Claude Code's own options.
@@ -254,6 +255,8 @@ def main(argv=None):
     parser.add_argument("--json", action="store_true", help="Print one JSON object instead of instructions.")
     parser.add_argument("--label", help="A short name for this workspace (one word, such as Work), for an app that "
                         "connects to more than one Gizmo workspace. The server names its workspace with it.")
+    parser.add_argument("--default-workspace", action="store_true", help="Make this the default workspace on this "
+                        "device: agents save here unless the user explicitly names another connected Gizmo workspace.")
     args = parser.parse_args(argv)
     try:
         workspace_label.check_label(args.label)
@@ -275,7 +278,7 @@ def main(argv=None):
             raise SystemExit(1)
         parser.exit(1, f"gizmo-core quickstart: {message}\n")
     store = "postgresql" if variables else "git"
-    config = client_config(workspace, variables, args.label)
+    config = client_config(workspace, variables, args.label, args.default_workspace)
     mode = stat.S_IMODE(workspace.stat().st_mode)
     notes = []
     if mode & 0o077:

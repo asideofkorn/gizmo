@@ -160,6 +160,70 @@ class UnlabelledServerUnchangedTests(unittest.TestCase):
         self.assertNotIn("workspace", json.dumps(stored))
 
 
+class DefaultWorkspaceTests(unittest.TestCase):
+    """--default-workspace x --label: the instructions and discover; nothing when neither is set."""
+
+    STOPGAP = "ask the user instead of saving it to both"
+    RULE = ("It is the default workspace on this device: save here by default. If another Gizmo workspace is also "
+            "connected, save to that one only when the user explicitly names it. Never copy content from this "
+            "workspace into another one unless the user asks for that specific content.")
+
+    def setUp(self):
+        self.root, _ = core_fixture(self)
+        self.today = gateway.build_server(self.root, True, False)._mcp_server.instructions
+
+    def test_each_cell(self):
+        for label in (None, "Work"):
+            for default in (False, True):
+                with self.subTest(label=label, default=default):
+                    server = gateway.build_server(self.root, True, False, label=label, default_workspace=default)
+                    text = server._mcp_server.instructions
+                    found = core_module.Core(self.root, writable=True, label=label,
+                                             default_workspace=default).discover()
+                    if label is None and not default:
+                        self.assertEqual(text, self.today)
+                        self.assertNotIn("workspace", found)
+                        continue
+                    # Sentences only before today's text, never inside it.
+                    self.assertTrue(text.endswith(self.today))
+                    head = text[:-len(self.today)]
+                    self.assertEqual(head, workspace_label.instructions(self.root, label, default))
+                    self.assertEqual(self.RULE in head, default)
+                    self.assertEqual(self.STOPGAP in head, not default)
+                    self.assertEqual(f"the {label} workspace" in head, label is not None)
+                    self.assertEqual(found["workspace"]["label"], label)
+                    self.assertEqual(found["workspace"].get("default_for_device", False), default)
+
+    def test_only_a_boolean_and_only_a_local_core_server(self):
+        for bad in ("yes", 1, None):
+            with self.subTest(value=bad), self.assertRaises(ValueError):
+                gateway.build_server(self.root, True, False, default_workspace=bad)
+        with self.assertRaises(ValueError):
+            gateway.build_server(self.root, False, False, worker_id="fixture-worker", default_workspace=True)
+        with TemporaryDirectory() as temp:
+            done = subprocess.run([GIZMO_CORE, "--workspace", str(self.root), "--default-workspace", "serve-http",
+                                   "--resource-url", "https://gizmo.example/mcp", "--issuer", "https://auth.example",
+                                   "--owner-subject", "fixture", "--allowed-client", "fixture"],
+                                  capture_output=True, text=True, env=environment(temp), timeout=120)
+        self.assertEqual(done.returncode, 2)
+        self.assertIn("not serve-http", done.stderr)
+
+    def test_the_command_and_quickstart_pass_it_on(self):
+        with TemporaryDirectory() as temp:
+            done = subprocess.run([GIZMO_CORE, "--workspace", str(self.root), "--label", "Work", "--default-workspace",
+                                   "call", "discover"], capture_output=True, text=True, env=environment(temp),
+                                  timeout=120)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertTrue(json.loads(done.stdout.splitlines()[-1])["workspace"]["default_for_device"])
+            target = Path(temp) / "ws"
+            done = subprocess.run([GIZMO_CORE, "quickstart", "--json", "--workspace", str(target), "--label", "Work",
+                                   "--default-workspace"], capture_output=True, text=True, env=environment(temp),
+                                  timeout=120)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            args = json.loads(done.stdout)["mcp_servers"]["mcpServers"]["gizmo-work"]["args"]
+            self.assertIn("--default-workspace", args)
+
+
 class RevisionRefusalTests(unittest.TestCase):
     """A refused revision gets the positive message only when the store can show it is not its own."""
 
@@ -209,13 +273,14 @@ class TwoInstanceTests(unittest.IsolatedAsyncioTestCase):
             self.temp / name, os.environ["GIZMO_TEST_PG_DSN"], "synthetic-" + uuid4().hex, dsn_env="GIZMO_TEST_PG_DSN")
 
     @contextlib.asynccontextmanager
-    async def instances(self, work_label, personal_label):
+    async def instances(self, work_label, personal_label, work_default=False):
         tag = uuid4().hex[:6]
         work_root = self.temp / f"work-{tag}"
         make_core_workspace(work_root)
         self.make_pg(f"personal-{tag}")
         personal_root = self.temp / f"personal-{tag}"
         naming = ["--label", work_label, "--server-name", "gizmo-work"] if work_label else []
+        naming += ["--default-workspace"] if work_default else []
         params = StdioServerParameters(command=GIZMO_CORE, args=["--workspace", str(work_root), *naming,
                                                                  "--write", "serve"], env=self.env)
         keys = FakeKeyServer()
@@ -245,33 +310,38 @@ class TwoInstanceTests(unittest.IsolatedAsyncioTestCase):
 
             personal_info = await rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
                                                       "clientInfo": {"name": "fixture", "version": "1"}})
+            self.work_default = work_default
             yield {"work": (call_work, work_info.serverInfo.name, work_info.instructions, work_label, "git"),
                    "personal": (call_personal, personal_info["serverInfo"]["name"], personal_info["instructions"],
                                 personal_label, "postgresql")}
 
     async def test_each_cell(self):
-        for work_label, personal_label in ((None, None), ("Work", "personal")):
-            with self.subTest(labels=(work_label, personal_label)):
-                async with self.instances(work_label, personal_label) as sides:
+        for work_label, personal_label, work_default in ((None, None, False), ("Work", "personal", False),
+                                                         ("Work", "personal", True), (None, None, True)):
+            with self.subTest(labels=(work_label, personal_label), work_default=work_default):
+                async with self.instances(work_label, personal_label, work_default) as sides:
                     await self.check_cells(sides)
 
     async def check_cells(self, sides):
         saved = {}
         for side, (call, name, instructions, label, backend) in sides.items():
             # The server's name and instructions.
-            if label is None:
-                self.assertEqual(name, "gizmo-core")
+            default = side == "work" and self.work_default  # the rule lives on the device's local server only
+            self.assertEqual(name, "gizmo-core" if label is None else f"gizmo-{side}")
+            self.assertEqual("save here by default" in instructions, default)
+            if label is None and not default:
                 self.assertTrue(instructions.startswith(TODAY))
             else:
-                self.assertEqual(name, f"gizmo-{side}")
-                self.assertTrue(instructions.startswith(f"This Gizmo server is the {label} workspace"))
-                self.assertIn("ask the user instead of saving it to both", instructions)
+                self.assertTrue(instructions.startswith("This Gizmo server "))
+                self.assertEqual(label is not None, f"is the {label} workspace" in instructions)
+                self.assertEqual("ask the user instead of saving it to both" in instructions, not default)
             # discover
             found = await call("discover", {})
-            if label is None:
+            if label is None and not default:
                 self.assertNotIn("workspace", found)
             else:
                 self.assertEqual((found["workspace"]["label"], found["workspace"]["backend"]), (label, backend))
+                self.assertEqual(found["workspace"].get("default_for_device", False), default)
             # a write answer
             answer = await call("capture_input", capture_args(found["revision"], f"op-2026-12-23-{uuid4().hex[:6]}"))
             self.assertIsInstance(answer, dict, answer)
