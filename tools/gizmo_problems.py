@@ -45,7 +45,7 @@ KEEP_MONTHS = 3
 # Doubling filters the day-to-day noise of small samples; the floor keeps fast tools from flagging on a few ms.
 SLOW = {"factor": 2.0, "min_extra_ms": 500, "min_calls": 5, "baseline_days": 14, "min_baseline_days": 5}
 DEPLOY_FAILURES = {"build_failed", "smoke_failed", "rolled_back"}
-REVIEW_FAILURES = {"review_failed", "merge_refused"}
+REVIEW_FAILURES = {"review_failed", "merge_refused", "state_damaged"}
 
 _QUOTED = re.compile(r"'[^']*'|\"[^\"]*\"")
 _IDENTIFIER = re.compile(r"\b[a-z][a-z0-9]*(?:[-_][a-z0-9]+)*[-_][0-9a-f]{6,}\b", re.I)

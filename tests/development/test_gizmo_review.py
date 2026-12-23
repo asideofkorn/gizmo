@@ -43,6 +43,25 @@ def pr(number=7, author=gr.OWNER, fork=False, base="main", labels=(gr.LABEL,), f
             "statusCheckRollup": [{"name": n, "conclusion": c} for n, c in zip(gr.REQUIRED_CHECKS, checks)]}
 
 
+# The gate on main before risk flags, copied verbatim: a passed review was held when the PR touched one of these
+# paths or carried HOLD_LABEL, and merged otherwise.
+MAIN_HELD = ("src/gizmo_core/runtime/postgres_schema.sql", ".github/*", "ops/*", "tools/gizmo_deploy.py",
+             "tools/gizmo_review.py", "tools/privacy_check.py", "tools/privacy-allow.json",
+             "src/gizmo_core/runtime/gateway.py", "src/gizmo_core/runtime/evolution.py",
+             "src/gizmo_core/runtime/evolution_updates.py", "src/gizmo_core/runtime/evolution_approval.py",
+             "src/gizmo_core/runtime/evolution_succession.py", "src/gizmo_core/runtime/standing_rules.py",
+             "src/gizmo_core/runtime/claim_proposals.py", "src/gizmo_core/runtime/claim_history.py",
+             "src/gizmo_core/runtime/record_approval.py", "PROMOTION.md",
+             "AGENTS.md", "SECURITY.md", "LICENSE")
+
+
+def main_holds(change):
+    import fnmatch
+    paths = [f["path"] for f in change["files"]]
+    return (any(fnmatch.fnmatch(p, pattern) for p in paths for pattern in MAIN_HELD)
+            or any(label["name"] == gr.HOLD_LABEL for label in change["labels"]))
+
+
 class FakeGate(gr.Gate):
     def __init__(self, root):
         super().__init__(root=root, clock=lambda: T0)
@@ -185,16 +204,33 @@ class GateTests(unittest.TestCase):
             self.assertIn(f"`{path}`", self.g.calls[-1][2])
         self.assertNotIn("merge", self.g.kinds())
 
-    def test_contract_and_permission_modules_merge_when_no_flag_is_raised(self):
+    def test_permission_and_approval_modules_stay_held_by_path_with_no_flag(self):
         modules = ("src/gizmo_core/runtime/evolution.py", "src/gizmo_core/runtime/evolution_additions.py",
                    "src/gizmo_core/runtime/evolution_approval.py", "src/gizmo_core/runtime/claim_history.py",
                    "src/gizmo_core/runtime/claim_proposals.py", "src/gizmo_core/runtime/standing_rules.py",
                    "src/gizmo_core/runtime/record_approval.py", "src/gizmo_core/runtime/gateway.py")
-        self.assertEqual(gr.held_paths(pr(files=modules)), [])
+        self.assertEqual(gr.held_paths(pr(files=modules)), sorted(modules))
         self.g.prs = [pr(7, files=modules)]
-        self.assertEqual(self.events(), ["reviewed", "merged"])
+        events = gr.run(self.g)
+        self.assertEqual([e["event"] for e in events], ["reviewed", "held_for_owner"])
         comment = next(c[2] for c in self.g.calls if c[0] == "comment")
         self.assertIn("**Risk flags:** none raised", comment)
+        self.assertNotIn("merge", self.g.kinds())
+
+    @mock.patch.object(gr, "DAILY_CAP", 100)
+    def test_the_log_records_whether_flags_alone_would_merge_a_permission_path_hold(self):
+        sensitive, gate = "src/gizmo_core/runtime/standing_rules.py", "tools/gizmo_deploy.py"
+        cases = [("sensitive, no flag", (sensitive,), (gr.LABEL,), risk(), True),
+                 ("sensitive, a flag", (sensitive,), (gr.LABEL,), risk(widens_permissions="x"), False),
+                 ("sensitive and a gate", (sensitive, gate), (gr.LABEL,), risk(), None),
+                 ("sensitive and the label", (sensitive,), (gr.LABEL, gr.HOLD_LABEL), risk(), None),
+                 ("ordinary, a flag", ("src/x.py",), (gr.LABEL,), risk(exposes_network="x"), None)]
+        for number, (name, files, labels, report, expected) in enumerate(cases, start=60):
+            self.g.prs = [pr(number, files=files, labels=labels)]
+            self.g.diffs[number] = f"diff {name}"
+            self.g.reviewer_output = (0, stream({**PASS, "risk": report}))
+            held = [e for e in gr.run(self.g) if e["event"] == "held_for_owner"]
+            self.assertEqual([e["flags_alone_would_merge"] for e in held], [expected], name)
 
     def test_each_risk_flag_holds_and_is_named_with_its_evidence(self):
         for number, flag in enumerate(gr.RISK_FLAGS, start=20):
@@ -230,9 +266,10 @@ class GateTests(unittest.TestCase):
                   "src/gizmo_core/runtime/evolution_succession.py", "src/gizmo_core/runtime/standing_rules.py",
                   "src/gizmo_core/runtime/claim_proposals.py", "src/gizmo_core/runtime/claim_history.py",
                   "src/gizmo_core/runtime/record_approval.py", "PROMOTION.md", "AGENTS.md", "SECURITY.md", "LICENSE")
-        self.assertEqual(set(before) - set(gr.UNATTENDED_HELD), set())
+        self.assertEqual(set(before) - set(gr.HELD), set())
+        self.assertEqual(gr.UNATTENDED_HELD, gr.HELD)
+        self.assertEqual(gr.HELD, gr.GATES + gr.RISK_SENSITIVE)
         self.assertIn("src/gizmo_core/runtime/evolution_additions.py", gr.RISK_SENSITIVE)
-        self.assertEqual(set(gr.HELD) & set(gr.RISK_SENSITIVE), set())
 
     def test_prompt_names_every_permission_and_approval_module(self):
         for path in gr.RISK_SENSITIVE:
@@ -263,9 +300,7 @@ class GateTests(unittest.TestCase):
         gateway = "src/gizmo_core/runtime/gateway.py"
         events = self.on_branch(50, gr.FEATURE_PREFIX + "abc123-20261209", (gateway, "tests/x.py"), risk())
         self.assertEqual(events, ["reviewed", "held_for_owner"])  # labelled agent-ready only, no flag raised
-        held = self.g.calls[-1][2]
-        self.assertIn(f"`{gateway}`", held)
-        self.assertIn("unattended tool", held)
+        self.assertIn(f"`{gateway}`", self.g.calls[-1][2])
         self.assertNotIn("merge", self.g.kinds())
 
     def test_a_fixer_revision_touching_approval_code_is_held_by_path(self):
@@ -287,22 +322,20 @@ class GateTests(unittest.TestCase):
             for file_kind, path in files.items():
                 for report_kind, report in reports.items():
                     number += 1
-                    merges = report_kind == "no flag" and (
-                        file_kind == "ordinary" or (file_kind == "sensitive" and branch_kind == "other"))
+                    merges = report_kind == "no flag" and file_kind == "ordinary"
                     with self.subTest(branch=branch_kind, file=file_kind, report=report_kind):
                         events = self.on_branch(number, f"{branch}-{number}", (path,), report)
                         self.assertEqual(events, ["reviewed", "merged" if merges else "held_for_owner"])
 
-    def test_every_permission_and_approval_file_by_branch(self):
-        for path in gr.RISK_SENSITIVE + ("tools/gizmo_judge.py",):
-            self.assertEqual(gr.held_paths(pr(files=(path,))), [], path)  # supervised: flags decide
-        for branch in (gr.FIX_PREFIX + "aaaa111111-x", gr.FEATURE_PREFIX + "abc-x"):
-            for path in gr.UNATTENDED_HELD:
+    def test_every_held_file_on_every_kind_of_branch(self):
+        for branch in (gr.FIX_PREFIX + "aaaa111111-x", gr.FEATURE_PREFIX + "abc-x", "claude/x", "b7"):
+            for path in gr.HELD:
                 change = pr(files=(path.replace("*", "x"),), labels=(gr.LABEL,))
                 change["headRefName"] = branch
                 self.assertEqual(gr.held_paths(change), [path.replace("*", "x")], (branch, path))
-        for path in gr.HELD:
-            self.assertEqual(gr.held_paths(pr(files=(path.replace("*", "x"),))), [path.replace("*", "x")], path)
+            change = pr(files=("tools/gizmo_judge.py",))
+            change["headRefName"] = branch
+            self.assertEqual(gr.held_paths(change), [], branch)  # shadow mode: not a gate
 
     def test_a_stored_risk_report_in_any_other_shape_holds(self):
         good = {"raised": {}, "problem": None}
@@ -328,13 +361,13 @@ class GateTests(unittest.TestCase):
                 self.assertNotIn(markup, outside)
 
     def push(self, number, diff, verdict, head):
-        self.g.prs = [pr(number, head=head, files=("src/gizmo_core/runtime/gateway.py",))]
+        self.g.prs = [pr(number, head=head, files=("src/gizmo_core/runtime/recipes.py",))]
         self.g.diffs[number] = diff
         self.g.reviewer_output = (0, stream(verdict))
         return self.events()
 
     def test_a_risk_hold_sticks_to_the_pull_request_across_later_diffs(self):
-        flagged = {**PASS, "risk": risk(widens_permissions="gateway.py:40 lets the reader profile write")}
+        flagged = {**PASS, "risk": risk(widens_permissions="recipes.py:40 lets the reader profile write")}
         self.assertEqual(self.push(7, "diff a", flagged, "h1"), ["reviewed", "held_for_owner"])
         # the reviewer's probe: a trivial new diff, reviewed afresh, raises nothing; then several more pushes
         for n, diff in enumerate(("diff a ", "diff b", "diff c", "diff d"), start=2):
@@ -343,7 +376,7 @@ class GateTests(unittest.TestCase):
             self.assertIn("**Risk flags:** none raised", review_comment)  # later reviews still run and report
             self.assertIn("keeps that hold whatever later reviews say", review_comment)
             self.assertIn("keeps that hold whatever later reviews say", held_comment)
-            self.assertIn("gateway.py:40 lets the reader profile write", held_comment)
+            self.assertIn("recipes.py:40 lets the reader profile write", held_comment)
         self.assertEqual(self.push(7, "diff d", PASS, "h6"), ["held_for_owner"])  # same diff, branch updated
         self.assertNotIn("merge", self.g.kinds())
         self.assertEqual(self.g.kinds().count("review"), 5)
@@ -371,14 +404,14 @@ class GateTests(unittest.TestCase):
         self.assertEqual(self.push(7, "diff b", PASS, "h2"), ["reviewed", "merged"])
 
     def test_a_comment_that_cannot_be_posted_never_stops_the_pass(self):
-        evidence = "reads the token\x00 from the env\x07 here\u200b"
+        evidence = "reads the token\x00 from the env\x07 here\ud800"
         self.g.prs = [pr(7), pr(8)]
         self.g.reviewer_output = (0, stream({**PASS, "risk": risk(handles_credentials=evidence)}))
         for _ in range(3):  # the reviewer's three-pass probe
             gr.run(self.g)
         self.assertEqual(self.g.kinds().count("review"), 2)  # PR 8 was reached
         comments = [c[2] for c in self.g.calls if c[0] == "comment"]
-        self.assertTrue(comments and all("\x00" not in c and "\x07" not in c and "\u200b" not in c
+        self.assertTrue(comments and all("\x00" not in c and "\x07" not in c and "\ud800" not in c
                                          for c in comments))
         self.assertTrue(any("`reads the token from the env here`" in c for c in comments))
         refused = FakeGate(self.g.root / "other")
@@ -416,6 +449,76 @@ class GateTests(unittest.TestCase):
         self.g.prs = [pr(7)]
         self.assertEqual(self.events(), ["held_for_owner"])
         self.assertIn("no risk report", self.g.calls[-1][2])
+
+    def main_table(self):
+        """Pull requests covering every path main held, the paths added since, ordinary files, the hold label,
+        every kind of branch and every kind of risk report."""
+        files = [(p.replace("*", "x"),) for p in MAIN_HELD] + [(p.replace("*", "x"),) for p in gr.HELD] + [
+            ("src/gizmo_core/runtime/recipes.py",), ("README.md", "src/gizmo_core/runtime/gateway.py"),
+            ("tools/gizmo_judge.py",)]
+        branches = ("claude/change", gr.FIX_PREFIX + "cccc333333-x", gr.FEATURE_PREFIX + "abc-x")
+        labels = ((gr.LABEL,), (gr.LABEL, gr.HOLD_LABEL))
+        reports = (risk(), risk(publishes_as_owner="posts as the owner"), None)
+        for f in files:
+            for b in branches:
+                for l in labels:
+                    for r in reports:
+                        yield f, b, l, r
+
+    @mock.patch.object(gr, "DAILY_CAP", 100000)
+    def test_the_gate_holds_every_pull_request_mains_gate_held(self):
+        """The smaller version's promise: whatever the flags and sticky holds do, a PR main's gate would hold is
+        held. Run once as written, and once with the flag and sticky-hold code broken to release everything."""
+        broken = (mock.patch.object(gr, "risk_reasons", lambda stored: []),
+                  mock.patch.object(gr, "held_entry", lambda state, pr: {}),
+                  mock.patch.object(gr, "sticky_hold", lambda *a: None),
+                  mock.patch.object(gr, "check_risk", lambda risk: {"raised": {}, "problem": None}))
+        for sabotaged in (False, True):
+            g = FakeGate(self.g.root / f"main-{sabotaged}")
+            patches = broken if sabotaged else ()
+            for p in patches:
+                p.start()
+            try:
+                main_held = []
+                for number, (files, branch, labels, report) in enumerate(self.main_table(), start=1000):
+                    change = pr(number, files=files, labels=labels)
+                    change["headRefName"] = f"{branch}-{number}"
+                    verdict = {k: v for k, v in PASS.items() if k != "risk"}
+                    if report is not None:
+                        verdict["risk"] = report
+                    diff = f"diff {number}"
+                    g.prs, g.diffs[number] = [change], diff
+                    g.reviewer_output = (0, stream(verdict))
+                    events = [e["event"] for e in gr.run(g)]
+                    if main_holds(change):
+                        main_held.append(number)
+                        state = g.state()
+                        stored = state["reviews"][hashlib.sha256(diff.encode()).hexdigest()]
+                        with self.subTest(sabotaged=sabotaged, files=files, branch=branch, labels=labels):
+                            self.assertEqual(events, ["reviewed", "held_for_owner"])
+                            self.assertTrue(gr.owner_hold(state, change, stored))
+            finally:
+                for p in patches:
+                    p.stop()
+            self.assertGreater(len(main_held), 100)
+            merged = {c[1] for c in g.calls if c[0] == "merge"}
+            self.assertEqual(merged & set(main_held), set())
+            self.assertTrue(merged)  # the table also has PRs main merged, so this is not a gate that holds all
+
+    def test_a_sticky_hold_with_no_review_id_is_still_reported(self):
+        state = {"reviews": {}, "noted": {}, "pr_notes": {},
+                 "held_prs": {"7": {"risk": ["the reviewer raised `exposes_network`"], "branch": "b7"}}}
+        self.assertTrue(gr.owner_hold(state, pr(7), None))
+        self.assertTrue(gr.owner_hold(state, pr(7), {"verdict": "pass", "review_id": None,
+                                                    "risk": {"raised": {}, "problem": None}}))
+        own = {"verdict": "pass", "review_id": "rv-1", "risk": {"raised": {"exposes_network": "x"}, "problem": None}}
+        state["held_prs"]["7"]["review_id"] = "rv-1"
+        self.assertEqual(len(gr.owner_hold(state, pr(7), own)), 1)  # its own hold is listed once, not twice
+
+    def test_comments_keep_joiners_and_drop_only_what_cannot_be_sent(self):
+        family, joined = "\U0001F469\u200D\U0001F467", "\u0645\u200C\u0627"
+        self.assertEqual(gr.printable(f"{family} {joined}\u200b\u2067"), f"{family} {joined}\u200b\u2067")
+        self.assertEqual(gr.printable("a\x00b\x07c\ud800d\te\nf\x1b"), "abcd e\nf")
 
     def test_a_blocker_fails_whatever_the_flags_say(self):
         for number, report in ((40, risk()), (41, risk(handles_credentials="reads a token from the env"))):
@@ -601,6 +704,60 @@ class SharedStateTests(unittest.TestCase):
         self.assertEqual(len([n for n in self.g.notes if "damaged" in n]), 3)  # once per distinct damage
         self.assertNotIn("merge", self.g.kinds())
         self.assertEqual(self.g.kinds().count("review"), 1)
+
+    def test_state_that_cannot_be_read_at_all_still_tells_the_owner(self):
+        c = self.change(branch="claude/x")
+        self.assertEqual(self.gate(c, "a", FLAGGED), ["reviewed", "held_for_owner"])
+        path = self.g.folder / "state.json"
+        path.unlink()
+        path.mkdir()  # a folder where the file should be: read_bytes raises IsADirectoryError
+        for _ in range(3):
+            self.g.prs = [self.change(branch="claude/x", head="h9")]
+            self.assertEqual([e["event"] for e in gr.run(self.g)], ["state_damaged"])
+        self.assertEqual(len([n for n in self.g.notes if "damaged" in n]), 1)  # told, and told once
+        self.assertTrue(gf.Fixer(root=self.root, clock=lambda: T0).review_of(self.fixer_view(c))["held"])
+        path.rmdir()
+        if hasattr(os, "geteuid") and os.geteuid() != 0:  # permissions do not stop the superuser
+            path.write_text("{}")
+            path.chmod(0)
+            self.addCleanup(path.chmod, 0o600)
+            self.assertEqual([e["event"] for e in gr.run(self.g)], ["state_damaged"])
+            self.assertEqual(len([n for n in self.g.notes if "damaged" in n]), 2)  # a different damage
+        self.assertNotIn("merge", self.g.kinds())
+
+    def test_what_a_reviewer_raised_is_kept_whether_or_not_its_verdict_is(self):
+        """Every review outcome, with and without a flag, followed by a clean review of a new push."""
+        def outcomes(report):
+            flagged_pass, flagged_fail = {**PASS, "risk": report}, {**FAIL, "risk": report}
+            return {"kept pass": (0, stream(flagged_pass)), "kept fail": (0, stream(flagged_fail)),
+                    "non-zero exit": (1, stream(flagged_pass)),
+                    "pin not honoured": (0, stream(flagged_pass, used=[MODEL, "claude-other"])),
+                    "timeout": ("timeout", stream(flagged_pass)),
+                    "malformed report": (0, stream({**flagged_pass, "verdict": "maybe"}))}
+        first_events = {"kept pass": ["reviewed", "merged"], "kept fail": ["reviewed"]}
+        number = 200
+        for raised in (False, True):
+            report = risk(widens_permissions="lets the reader profile write") if raised else risk()
+            for name, output in outcomes(report).items():
+                number += 1
+                with self.subTest(outcome=name, raised=raised):
+                    first = self.change(number=number, branch=f"{FIX_BRANCH}-{number}")
+                    g = FakeGate(self.root)
+                    g.prs, g.diffs[number], g.reviewer_output = [first], f"first {number}", output
+                    events = [e["event"] for e in gr.run(g) if e.get("pr") == number]
+                    expected = first_events.get(name, ["review_failed"])
+                    if raised and name == "kept pass":
+                        expected = ["reviewed", "held_for_owner"]
+                    self.assertEqual(events, expected)
+                    # the next pass is a fresh gate that knows only what is on disk, and its review is clean
+                    second = self.change(number=number, branch=f"{FIX_BRANCH}-{number}", head="h2")
+                    g = FakeGate(self.root)
+                    g.prs, g.diffs[number], g.reviewer_output = [second], f"second {number}", (0, stream(PASS))
+                    events = [e["event"] for e in gr.run(g) if e.get("pr") == number]
+                    self.assertEqual(events, ["reviewed", "held_for_owner" if raised else "merged"])
+                    if raised:
+                        self.assertIn("lets the reader profile write", g.calls[-1][2])
+                        self.assertEqual(self.step(second, stale=True), HELD_STEP)
 
     def test_the_fixer_sees_path_holds_in_its_own_pull_request_shape(self):
         c = self.change(files=("src/gizmo_core/runtime/standing_rules.py",))

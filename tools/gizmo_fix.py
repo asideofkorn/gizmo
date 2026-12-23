@@ -59,7 +59,7 @@ import privacy_check  # noqa: E402
 
 ROOT = Path(os.environ.get("GIZMO_LOCAL_ROOT", "~/.gizmo/local-postgres")).expanduser()
 REPOSITORY, OWNER, LABEL = gizmo_review.REPOSITORY, gizmo_review.OWNER, gizmo_review.LABEL
-HELD = gizmo_review.UNATTENDED_HELD  # the always-held paths and the permission and approval code
+HELD = gizmo_review.UNATTENDED_HELD  # the gate's HELD: the gates and the permission and approval code
 PYTHON = gizmo_review.PYTHON
 FIXER = {"model": "claude-opus-5-5", "effort": "medium", "max_turns": 120, "timeout_seconds": 3600,
          "claude": str(Path("~/.local/bin/claude").expanduser())}
@@ -67,7 +67,7 @@ DAILY_CAP = 8
 WINDOW_DAYS = 14
 # What the fixer reads of each open pull request; `files` lets gizmo_review.owner_hold see path holds.
 PR_FIELDS = "number,headRefName,headRefOid,body,author,isCrossRepository,labels,mergeable,createdAt,files"
-BRANCH_PREFIX = gizmo_review.FIX_PREFIX  # the gate holds this branch by path on UNATTENDED_HELD
+BRANCH_PREFIX = gizmo_review.FIX_PREFIX
 OWN_BRANCH = re.compile(re.escape(BRANCH_PREFIX) + r"([0-9a-f]+)-[0-9A-Za-z-]+\Z")  # group 1: the problem's signature
 # One or two failed or slow calls in the window are not worth a session yet; the problem is picked once it keeps
 # happening. Other sources (server, deploy, backup, dispatch, coordinator, review) count from the first occurrence.

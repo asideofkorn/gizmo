@@ -18,19 +18,20 @@ the branch from main does not cost another review.
 
 The gate merges only when the review passed, the required checks passed, GitHub reports the PR
 mergeable, the head commit is the reviewed one, the PR touches no HELD path, carries no HOLD_LABEL and the
-reviewer raised no RISK_FLAGS; then it deploys. What waits for the owner is decided by risk, not by file:
-HELD is the short list of gates and policy files the owner always merges himself (on a branch the fixer or the
-feature builder opened, UNATTENDED_HELD, which adds the permission and approval code), and for everything else
-the reviewer reports, with evidence, whether the change does any of the things in RISK_FLAGS. Any raised
-flag, a missing or malformed risk report, or an unknown flag holds the PR; the code applies that rule, not
-the model's verdict. A held PR is reviewed and left for the owner with a comment naming why; owner_hold is the
-one answer to whether a PR is held and why, for this loop, its comments and the fixer.
+reviewer raised no RISK_FLAGS; then it deploys. HELD is the gates and policy files plus the permission and
+approval code (RISK_SENSITIVE), held by path on every branch. On top of that the reviewer reports, with
+evidence, whether the change does any of the things in RISK_FLAGS. Any raised flag, a missing or malformed risk
+report, or an unknown flag holds the PR; the code applies that rule, not the model's verdict. Flags only add
+holds: none releases a path or label hold, so the gate holds every PR the path-only gate before it held. A held
+PR is reviewed and left for the owner with a comment naming why; owner_hold is the one answer to whether a PR
+is held and why, for this loop, its comments and the fixer.
 
 What the gate guarantees: it never merges, by its own action, a pull request it has held. A risk hold follows
 the pull request's number and head branch through later pushes, closing and reopening, and a replacement
-opened from the same branch. It guards against work landing without the owner by accident or by routine retry.
-It is not a defence against an agent that holds the owner's GitHub credentials and chooses to go around it:
-such an agent can merge directly, and AGENTS.md and permission settings cover that, not this tool.
+opened from the same branch. A flag raised by a reviewer whose verdict is not kept (a failed session, an
+unhonoured pin) is kept as a hold all the same. It guards against work landing without the owner by accident or
+by routine retry. It is not a defence against an agent that holds the owner's GitHub credentials and chooses to
+go around it: such an agent can merge directly, and AGENTS.md and permission settings cover that, not this tool.
 
 Feature pull requests (branches under FEATURE_PREFIX, opened by tools/gizmo_feature.py) are larger, so their
 review gets REVIEWER_FEATURE's turns and time. Creating KILL_SWITCH stops all reviews and merges. At most DAILY_CAP reviews start per local day.
@@ -64,31 +65,31 @@ REVIEWER_FEATURE = {**REVIEWER, "max_turns": 150, "timeout_seconds": 5400}
 FEATURE_PREFIX = "feature/"
 # Branches the unattended tools open: tools/gizmo_fix.py imports FIX_PREFIX, tools/gizmo_feature.py FEATURE_PREFIX.
 FIX_PREFIX = "fix/problem-"
-UNATTENDED_PREFIXES = (FIX_PREFIX, FEATURE_PREFIX)
 # Reviewed like any agent-ready PR, but only the owner merges it.
 HOLD_LABEL = "hold-for-owner"
 DAILY_CAP = 30
 PYTHON = "/opt/homebrew/bin/python3.12"
-# Always held, whatever the review says: the gates and policy files the owner merges himself. No flag, label or
-# verdict shrinks this list; only a change to this file, which is itself on it, can. The fixer and the feature
-# builder are here because they are gates too: they decide what is published and whether it is labelled for
-# auto-merge, and run the privacy check before anything leaves the machine. Everything else, the contract and
-# approval modules and the gateway's permission levels included, is held only when the reviewer raises a flag.
-HELD = ("src/gizmo_core/runtime/postgres_schema.sql", ".github/*", "ops/*", "tools/gizmo_deploy.py",
-        "tools/gizmo_review.py", "tools/gizmo_fix.py", "tools/gizmo_feature.py",
-        "tools/privacy_check.py", "tools/privacy-allow.json", "PROMOTION.md",
-        "AGENTS.md", "SECURITY.md", "LICENSE")
-# The code that decides what a connection, profile or agent may call, approve or replace. On a supervised branch the
-# gate holds a PR here only when a flag is raised, and the reviewer prompt names every one of them. On a branch an
-# unattended tool opened (UNATTENDED_PREFIXES) the gate holds by path on UNATTENDED_HELD, whatever the labels and
-# flags say: this list leaves the owner's merge for supervised work, not for sessions nobody watches. The tools'
-# own prompts and labelling use the same list, as defence in depth.
+# The gates and policy files the owner merges himself. The fixer and the feature builder are here because they
+# are gates too: they decide what is published and whether it is labelled for auto-merge, and run the privacy
+# check before anything leaves the machine. The judge is not: it runs in shadow mode and decides nothing.
+GATES = ("src/gizmo_core/runtime/postgres_schema.sql", ".github/*", "ops/*", "tools/gizmo_deploy.py",
+         "tools/gizmo_review.py", "tools/gizmo_fix.py", "tools/gizmo_feature.py",
+         "tools/privacy_check.py", "tools/privacy-allow.json", "PROMOTION.md",
+         "AGENTS.md", "SECURITY.md", "LICENSE")
+# The code that decides what a connection, profile or agent may call, approve or replace. Held by path on every
+# branch, as before risk flags existed; the reviewer prompt also names each file, so a flag explains the risk.
+# The log records, for a PR held only by one of these paths, whether its flags alone would have let it merge:
+# the evidence the owner needs before moving any of them to flag-only holds.
 RISK_SENSITIVE = ("src/gizmo_core/runtime/gateway.py", "src/gizmo_core/runtime/evolution.py",
                   "src/gizmo_core/runtime/evolution_updates.py", "src/gizmo_core/runtime/evolution_approval.py",
                   "src/gizmo_core/runtime/evolution_succession.py", "src/gizmo_core/runtime/evolution_additions.py",
                   "src/gizmo_core/runtime/standing_rules.py", "src/gizmo_core/runtime/claim_proposals.py",
                   "src/gizmo_core/runtime/claim_history.py", "src/gizmo_core/runtime/record_approval.py")
-UNATTENDED_HELD = HELD + RISK_SENSITIVE
+# Always held, whatever the review says. No flag, label or verdict shrinks this list; only a change to this file,
+# which is itself on it, can.
+HELD = GATES + RISK_SENSITIVE
+# The tools that open branches unattended import this name; it is HELD, since every branch is now held alike.
+UNATTENDED_HELD = HELD
 # What the reviewer must answer for every PR, with evidence. Any one raised holds the PR for the owner.
 RISK_FLAGS = {
     "widens_permissions": "widens what a connection, role, profile or agent is allowed to do",
@@ -398,6 +399,9 @@ def summarize(stream, model):
             verdict = json.loads(final.get("result") or "")
         except ValueError:
             verdict = None
+    # Whatever the reviewer raised, read from its output before deciding whether the verdict is kept: a flag
+    # holds even when the verdict around it is discarded.
+    raised = check_risk(verdict.get("risk"))["raised"] if isinstance(verdict, dict) else {}
     if not (isinstance(verdict, dict) and verdict.get("verdict") in {"pass", "fail"}
             and isinstance(verdict.get("findings"), list)):
         verdict = None
@@ -411,7 +415,7 @@ def summarize(stream, model):
             "result_subtype": final.get("subtype"), "num_turns": final.get("num_turns"),
             "tokens": {k: usage[k] for k in ("input_tokens", "output_tokens", "cache_creation_input_tokens",
                                              "cache_read_input_tokens") if isinstance(usage.get(k), int)} or None,
-            "cost_usd_list_estimate": final.get("total_cost_usd"), "verdict": verdict}
+            "cost_usd_list_estimate": final.get("total_cost_usd"), "verdict": verdict, "risk_raised": raised}
 
 
 def check_risk(risk):
@@ -440,9 +444,10 @@ def one_line(text):
 
 
 def printable(body):
-    """A comment body with every control, format and unassigned character removed (a NUL would make the gh
-    command line fail); newlines stay, tabs become spaces."""
-    return "".join(c if c == "\n" else " " if c == "\t" else "" if unicodedata.category(c).startswith("C") else c
+    """A comment body the gh command line can carry: control characters (a NUL makes it fail) and lone surrogates
+    (which cannot be encoded) removed; newlines stay, tabs become spaces. Format characters such as the
+    zero-width joiner stay, so emoji sequences and joined scripts are shown as written."""
+    return "".join(c if c == "\n" else " " if c == "\t" else "" if unicodedata.category(c) in ("Cc", "Cs") else c
                    for c in body)
 
 
@@ -481,6 +486,13 @@ def sticky_hold(state, pr, stored, clock):
             "at": clock().isoformat()}
 
 
+def hold_raised(state, pr, review_id, raised, clock):
+    """Keep as a sticky hold what a reviewer raised when its verdict is not kept (a failed session, an unhonoured
+    pin): the retry may raise nothing, and the flag must not be lost with the verdict."""
+    if raised:
+        sticky_hold(state, pr, {"review_id": review_id, "risk": {"raised": dict(raised), "problem": None}}, clock)
+
+
 def owner_hold(state, pr, review):
     """Why the owner merges this PR, from the gate's state; [] when nothing holds it. The one answer the gate's
     merge decision, its comments and the fixer all use.
@@ -496,15 +508,14 @@ def owner_hold(state, pr, review):
     reasons = []
     paths = held_paths(pr)
     if paths:
-        whose = ("paths the owner merges when an unattended tool opened the branch" if unattended(pr)
-                 else "paths the owner always merges")
-        reasons.append(f"it touches {whose}: {', '.join(f'`{p}`' for p in paths)}")
+        reasons.append(f"it touches paths the owner always merges: {', '.join(f'`{p}`' for p in paths)}")
     if hold_labelled(pr):
         reasons.append(f"it is labelled `{HOLD_LABEL}`")
     if review is not None:
         reasons += risk_reasons(review)
     entry = held_entry(state, pr)
-    if entry and entry.get("review_id") != (review or {}).get("review_id"):
+    # Reported unless it is this very review's hold, whose reasons are already listed above.
+    if entry and not (review is not None and entry.get("review_id") and entry["review_id"] == review.get("review_id")):
         reasons.append(f"an earlier review (`{entry.get('review_id')}`) held this PR or its branch, and the gate "
                        "keeps that hold whatever later reviews say: " + "; ".join(map(str, entry["risk"])))
     return [one_line(r) for r in reasons]
@@ -546,16 +557,14 @@ def hold_labelled(pr):
     return any(label.get("name") == HOLD_LABEL for label in pr.get("labels") or [])
 
 
-def unattended(pr):
-    """A branch the fixer or the feature builder opened, which nobody watched being written."""
-    return (pr.get("headRefName") or "").startswith(UNATTENDED_PREFIXES)
+def matching(pr, patterns):
+    paths = [f.get("path", "") for f in pr.get("files") or []]
+    return sorted(p for p in paths if any(fnmatch.fnmatch(p, pattern) for pattern in patterns))
 
 
 def held_paths(pr):
-    """The PR's paths the owner merges himself: HELD, and on an unattended branch UNATTENDED_HELD."""
-    patterns = UNATTENDED_HELD if unattended(pr) else HELD
-    paths = [f.get("path", "") for f in pr.get("files") or []]
-    return sorted(p for p in paths if any(fnmatch.fnmatch(p, pattern) for pattern in patterns))
+    """The PR's paths the owner merges himself: HELD, on every branch."""
+    return matching(pr, HELD)
 
 
 def checks_passed(pr):
@@ -622,18 +631,33 @@ def review(g, pr, diff, key):
 
 
 def damaged_state(g, exc):
-    """Fail closed: no review or merge this pass. The damaged file is copied aside and the owner told, once per
-    distinct damage; it stays in place, so every pass refuses until the owner repairs or removes it."""
-    path, aside = g.folder / "state.json", g.folder / "state.json.damaged"
+    """Fail closed: no review or merge this pass. The owner is told once per distinct damage, even when the file
+    cannot be read at all (its permissions, or a folder in its place); a readable copy is kept aside. The file
+    stays in place, so every pass refuses until the owner repairs or removes it."""
+    path, aside, notice = g.folder / "state.json", g.folder / "state.json.damaged", g.folder / "state.json.notice"
     try:
         content = path.read_bytes()
-        if not aside.exists() or aside.read_bytes() != content:
-            temporary = g.folder / "state.json.damaged.tmp"
-            temporary.write_bytes(content)
-            os.replace(temporary, aside)
-            g.notify("Review gate state is damaged; nothing merges until it is repaired")
+        signature = hashlib.sha256(content).hexdigest()
+    except OSError as error:
+        content, signature = None, f"unreadable: {type(error).__name__}"
+    if content is not None:
+        try:
+            if not aside.exists() or aside.read_bytes() != content:
+                temporary = g.folder / "state.json.damaged.tmp"
+                temporary.write_bytes(content)
+                os.replace(temporary, aside)
+        except OSError:
+            pass
+    try:
+        told = notice.read_text()
     except OSError:
-        pass
+        told = None
+    if told != signature:
+        g.notify("Review gate state is damaged; nothing merges until it is repaired")
+        try:
+            notice.write_text(signature)
+        except OSError:
+            pass  # told again next pass: louder, never quieter
     return g.log("state_damaged", detail=str(exc))
 
 
@@ -670,10 +694,14 @@ def run(g):
                 reviewed_this_pass = True
                 record = review(g, pr, diff, key)
                 if record["verdict"] is None:
+                    # Saved at once (and again by the pass's finally): the retry must not forget the flag.
+                    hold_raised(state, pr, record["review_id"], record.get("risk_raised"), g.clock)
+                    g.save(state)
                     g.set_status(head, "error", "Review produced no verdict; it will be retried")
                     g.notify(f"Review of #{number} produced no verdict")
                     events.append(g.log("review_failed", pr=number, review=record["review_id"],
-                                        exit_code=record["exit_code"], pin=record["model_pin_honoured"]))
+                                        exit_code=record["exit_code"], pin=record["model_pin_honoured"],
+                                        risk=sorted(record.get("risk_raised") or {})))
                     return
                 stored = {"verdict": record["verdict"]["verdict"], "review_id": record["review_id"],
                           "head": head, "at": record["finished_at"], "risk": record["verdict"]["risk_check"]}
@@ -706,9 +734,16 @@ def run(g):
                     g.notify(f"#{number} passed review and waits for you")
                     notes["held_noted"] = head  # noted even if the comment failed: the hold doesn't depend on it
                 check = stored.get("risk") if isinstance(stored.get("risk"), dict) else {}
-                events.append(g.log("held_for_owner", pr=number, paths=held_paths(pr), label=hold_labelled(pr),
+                paths = held_paths(pr)
+                # Evidence only, after the decision: would the flags alone have merged a PR held only by a
+                # permission or approval path?
+                sensitive_only = bool(paths) and paths == matching(pr, RISK_SENSITIVE) and not hold_labelled(pr)
+                events.append(g.log("held_for_owner", pr=number, paths=paths, label=hold_labelled(pr),
                                     risk=sorted(check.get("raised") or {}), sticky=bool(held_entry(state, pr)),
-                                    risk_problem=check.get("problem") if check else "no risk report"))
+                                    risk_problem=check.get("problem") if check else "no risk report",
+                                    flags_alone_would_merge=(sensitive_only and not risk_reasons(stored)
+                                                             and not held_entry(state, pr)) if sensitive_only
+                                    else None))
                 return
             merge_state = pr.get("mergeStateStatus")
             if merge_state == "BEHIND":
