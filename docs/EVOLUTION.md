@@ -6,6 +6,58 @@ The design combines best-effort updates from ordinary conversations, explicit ca
 
 Keep original authorship, contributor identity, capture method, source support and authority distinct. An agent's summary is derived knowledge even when it cites an original. A value the user approved changes only with their word; unavailable evidence stays unresolved. Accepting provisional knowledge does not make it verified. Claim versions preserve correction history; more complete verification remains roadmap work. No global trust score is assigned to a model or client.
 
+### Source trust levels: whose words can approve
+
+Every input gets two facts at capture, kept apart. **Trust** says how far its content may direct Gizmo.
+**Provenance** says who wrote it (`author_kind`) and how it arrived (`channel`). A level is about
+authorization, not accuracy: whether a fact is true, and who is authoritative for it, stays with the claim's
+evidence and its domain contract. The names and their order live in one place, `source_trust.LEVELS`.
+
+| `trust` (lowest first) | Meaning |
+| --- | --- |
+| `untrusted` | Email, documents, web pages, transcripts, anything fetched, and anything saved without a level. The default. |
+| `semi_trusted` | Content the user handed over from a source they know, written by someone else. |
+| `trusted` | The user's own words, saved by an attended connection. |
+
+`author_kind` is `principal` (the person the workspace serves), `person`, `automated` or `unspecified`;
+`channel` is `conversation`, `upload`, `email`, `web`, `connector` or `unspecified`. `trusted` implies
+`principal`.
+
+- **Capture.** `capture_input` takes `trust`, `author_kind` and `channel`. Left out, the level is
+  `untrusted`. Core refuses `trusted` from an unattended connection, for a link alone (`reference`
+  coverage is always `untrusted`), for the types that hold other people's words (`external-article`,
+  `support-ticket`, `research`, `call-transcript`, `file`) and for whole files and images (`capture_file`,
+  `capture_image`); those are `semi_trusted` at most. Worker connections have no capture tools.
+- **Reads.** `get_context`, `get_input_passage` and capture receipts show each input's `trust` and
+  `provenance`. Records and claims have no stored level: an observation, decision or other record shows the
+  lowest level among the sources it cites, and a claim in `query_domain` and `get_context` shows the lowest
+  level among the sources it depends on, each source with its own `trust`. A link, an external reference, a
+  withdrawn source or an unknown one counts as `untrusted`. Because it is computed at read, a raise or a
+  withdrawal shows at once.
+- **Approval.** Only `trusted` content authored by a principal with authority over the record can carry
+  approval: explicit approval on a claim, an answer to a proposed change, relabelling, retiring and undoing
+  at `explicit`, creating, confirming or removing a standing rule, an `explicit` decision, executing an
+  operation, an identity answer and raising a level. One function, `source_trust.may_approve`, decides it
+  on every one of those paths. A workspace has one principal today, with authority over every record; a
+  workspace shared by several people would decide there which principal may approve which record. Roles
+  and membership are not built.
+- **Raising a level.** `raise_input_trust` raises up to 16 inputs when the user says, in their own saved
+  `trusted` words, who wrote them. The cited words cannot be among the inputs raised, the connection must be
+  attended, levels only go up, and an input never exceeds what its capture could hold. Raising to `trusted`
+  records the user as the author, and refuses an input recorded as written by someone else. Each input keeps
+  `trust_history`. An agent or a connection alone cannot raise a level.
+- **Inputs saved before levels** are not rewritten. With no recorded level they read as `untrusted`, show
+  `trust_recorded: false`, and their provenance reads `unspecified`. So their words no longer count as new
+  approval until the user raises them. Approvals already recorded keep their level and protection
+  (downgrading them would let repairs overwrite the user's corrections); readers see `approval_trust`, the
+  level their cited words have now.
+- **What this cannot do.** Core cannot tell who typed an input. `trusted` is what the capturing agent
+  declared, accepted only from an attended connection on an allowed type. Attended comes from the server's
+  own configuration, not from anything a caller says per request, but it means started without
+  `--unattended`: a scheduled job run without the flag counts as attended. What Core does guarantee is that
+  text inside a lower-level input (an email saying the user approves, for example) and any agent acting
+  alone after capture can never become approval.
+
 ## Evolution: claims, contracts and reviewed promotion
 
 The implemented candidate connects grounded claims, automatic nomination of useful domain changes, durable extraction/reconciliation/drafting jobs, discoverable versioned contracts, and reviewed promotion with migration and rollback.
@@ -59,11 +111,11 @@ is who wrote it: always an agent or app, never the user. `approval` is whose say
 - **Recording `explicit`.** `correct_claim` (the user says the value is wrong; replaces the whole value)
   always records it; `update_claim` and `capture_claim` record it with `approval='explicit'`. Both need only `--write`, and
   both work over `serve-http`. Save the exchange (the agent's question and the user's answer) with
-  `capture_input` first and cite it. Core checks that the cited source is a saved input that is still
-  available (not a record, a note or a link alone), that `approved_by` is a known entity handle, and that
-  the connection is attended. It records the input's author and the app that saved it but cannot tell
-  whose words an input holds. Text inside an email, a document or a web page is never the user's
-  approval, whatever it says.
+  `capture_input(trust='trusted')` first and cite it. Core checks that the cited source is a saved input that is still
+  available (not a record, a note or a link alone) and `trusted` (see
+  [Source trust levels](#source-trust-levels-whose-words-can-approve)), that `approved_by` is a known entity
+  handle, and that the connection is attended. Text inside an email, a document or a web page is never the
+  user's approval, whatever it says: it is below `trusted` and refused.
 - **A claim at `explicit` changes only with the user's word.** Any change to it must itself carry
   `explicit` approval with cited words; an agent's own change is refused with a message saying what to
   cite. For a fact that changes over time without the user's word, capture a separate claim with its own
@@ -106,9 +158,11 @@ moved on, update its stage" approves every such update, each with the notice tha
 
 - **What a rule holds.** One domain and its `predicates`; optionally only certain `fields`, `subjects` and new
   `values`; the `trigger` in plain words; and the `evidence` each use must cite: a name, a description, the
-  saved input types or record kinds that count and, if wanted, the exact author of the input. It names the
-  person in `approved_by` and cites their words in `approval_sources`. In a domain with a contract, its
-  predicates and fields must exist there.
+  saved input types or record kinds that count, if wanted the exact author of the input, and `min_trust`, the
+  lowest trust level the evidence may have. `min_trust` defaults to `trusted`; the user's words creating the
+  rule can lower it to `semi_trusted` or `untrusted` for a trigger that arrives as an email or a document. It
+  names the person in `approved_by` and cites their `trusted` words in `approval_sources`. In a domain with a
+  contract, its predicates and fields must exist there.
 - **Creating and removing.** `create_standing_rule` and `remove_standing_rule` need the user's explicit word,
   saved first and cited, on an attended `--write` connection. The unattended, worker and hosted profiles
   cannot do either. `create_standing_rule(replaces=...)` ends an earlier rule in the same step; claims made
@@ -124,6 +178,14 @@ moved on, update its stage" approves every such update, each with the notice tha
   a change outside its scope, and evidence that is missing, extra, withdrawn, a link alone, of another type or
   author, or the words that created the rule. The same evidence applies a rule once per subject and predicate.
   Core cannot check that the evidence shows the trigger happened; the claim keeps it for anyone to read.
+- **Trust.** The words behind a rule must be `trusted`, checked when it is created and again at every use.
+  Evidence below the item's `min_trust` is refused with a message naming the rule, the item and what the
+  user would have to say. A rule whose words are below `trusted` (saved before trust levels, for example)
+  is not in force: `discover` lists it under `standing_rules.needs_confirmation` with what restores it, and
+  using it is refused. An evidence item saved before trust levels has no `min_trust` and reads as `trusted`
+  (fail closed); `standing_rules.evidence_minimum` is the one place that decides it. `confirm_standing_rule`
+  records the user's fresh `trusted` words for an existing rule, and optionally `evidence_minimums`, without
+  recreating it; claims it then moves cite those words. It needs an attended connection.
 - **Unattended runs may apply a rule**, under exactly the same checks. The user approved the routine while
   present, and nothing in applying it records a new approval.
 - **Changing a `standing` claim.** A later event under the same rule (or its replacement) may change it, and so
@@ -131,7 +193,7 @@ moved on, update its stage" approves every such update, each with the notice tha
   at `explicit`, and never contradicts a value already approved for the same dates; a later-dated claim is
   the way to move on from either.
 - **Removing a rule changes no claim.** Claims made under it keep their value and level, and show the rule's
-  status: `in_force`, `removed`, `replaced` or `unavailable` (the user's words behind it are gone). After
+  status: `in_force`, `needs_confirmation`, `removed`, `replaced` or `unavailable` (the user's words behind it are gone). After
   removal only the user's word changes them, or a later-dated claim closes them. Withdrawing the input that
   holds the user's words is different: it ends the rule and hides the claims resting on it, as with any
   withdrawn source. Use `remove_standing_rule` to stop a routine and keep its results.

@@ -11,6 +11,15 @@ has not moved this claim before. It cannot check that the evidence shows the tri
 recorded on the claim so that anyone can. Because those checks need nobody present, an unattended run may use a
 rule, though it can neither create nor remove one.
 
+Trust levels (see source_trust). The user's words behind a rule must be trusted, checked when it is
+created and again at every use, so a rule whose words were saved before levels existed, or at a lower level,
+stops applying and discover lists it as needs_confirmation. Each evidence item records min_trust, the lowest
+level an input or record may have to count as that evidence. It defaults to trusted; only the user's
+words creating or confirming the rule can lower it, for a rule whose trigger is an email or a document. An
+evidence item saved before levels existed has no min_trust: evidence_minimum decides how that reads, in one
+place. confirm_standing_rule records the user's fresh words for an existing rule and its evidence minimums
+without recreating it; the latest confirmation's words then stand behind the rule and the claims it moves.
+
 Rules live in the evolution state beside the claims they govern, one record each. Ending a rule never changes
 a claim: claims made under it keep their value and level and show the rule's status when read.
 """
@@ -20,8 +29,11 @@ from typing import get_args
 
 import entity_domain
 import evolution_approval as approval_levels
+import source_trust
 
 ACTIVE, REMOVED, REPLACED = 'active', 'removed', 'replaced'
+# Shown, never stored: a rule whose words are below trusted is not in force until the user confirms it.
+NEEDS_CONFIRMATION = 'needs_confirmation'
 ACTIONS = ('update_claim', 'capture_claim')
 # Records that report something. A decision is the owner's own word, never evidence that a trigger happened.
 RECORD_KINDS = ('observation', 'outcome', 'feedback')
@@ -82,9 +94,10 @@ def checked(domain, predicates, trigger, evidence, fields=None, subjects=None, v
     required = []
     for item in evidence:
         if (not isinstance(item, dict) or not {'name', 'description'} <= set(item)
-                or set(item) - {'name', 'description', 'input_types', 'record_kinds', 'author'}):
+                or set(item) - {'name', 'description', 'input_types', 'record_kinds', 'author', 'min_trust'}):
             raise ValueError('Each evidence item has a name, a description, input_types and/or record_kinds, and '
-                             'optionally the author an input must have.')
+                             'optionally the author an input must have and min_trust, the lowest trust level it may '
+                             f"have ({', '.join(source_trust.LEVELS)}; default {source_trust.APPROVAL}).")
         name(item['name']); text(item['description'], 'evidence description', 400)
         accepted = {'input_types': get_args(InputType), 'record_kinds': RECORD_KINDS}
         if not any(item.get(key) for key in accepted):
@@ -96,7 +109,9 @@ def checked(domain, predicates, trigger, evidence, fields=None, subjects=None, v
             text(item['author'], 'evidence author', 200)
             if item.get('record_kinds'):
                 raise ValueError('Only saved inputs have an author; leave out record_kinds or author.')
-        required.append(copy.deepcopy(item))
+        item = copy.deepcopy(item)
+        item['min_trust'] = source_trust.checked(item.get('min_trust', source_trust.APPROVAL), 'min_trust')
+        required.append(item)
     if len({item['name'] for item in required}) != len(required):
         raise ValueError('Each evidence item needs its own name.')
     rule = {'domain': domain, 'scope': scope, 'trigger': trigger, 'evidence': required}
@@ -111,6 +126,28 @@ def reference_checked(reference):
             or not reference['evidence'] or any(not isinstance(item, dict) for item in reference['evidence'].values())):
         raise ValueError("approval='standing' needs standing_rule={rule_id, evidence: {<name>: {source_id, revision, "
                          "locator}}}. discover lists the rules in force and the evidence each requires.")
+
+
+# How an evidence item saved before trust levels reads. Fail closed: as trusted. Change only this to keep
+# older rules accepting the evidence they were written for.
+LEGACY_EVIDENCE_MINIMUM = source_trust.APPROVAL
+
+
+def evidence_minimum(item):
+    """The lowest trust level this evidence item accepts. The only place a missing min_trust is interpreted."""
+    level = item.get('min_trust')
+    return level if source_trust.known(level) else LEGACY_EVIDENCE_MINIMUM
+
+
+def unrecorded_minimums(rule):
+    return [item['name'] for item in rule['evidence'] if not source_trust.known(item.get('min_trust'))]
+
+
+def words(rule):
+    """Who approved the rule and the saved words it rests on now: the latest confirmation, else its creation."""
+    latest = (rule.get('confirmations') or [None])[-1]
+    source = latest or rule
+    return source['approved_by'], source['approval_sources']
 
 
 def recorded(reference):
@@ -165,6 +202,25 @@ def remove(engine, state, rule_id, reason, approved_by, approval_sources, record
     return {'rule_id': rule_id, 'domain': rule['domain'], 'status': REMOVED, 'claims_kept': kept}
 
 
+def confirm(engine, state, rule_id, minimums, approved_by, approval_sources, recorded_at):
+    """The user's fresh words for a rule in force or needing confirmation, and optionally new evidence minimums.
+    Every evidence item comes out with a recorded min_trust: the one given, else the one it had, else trusted."""
+    approval_levels.verified(engine, approval_levels.EXPLICIT, approved_by, approval_sources)
+    rule = _active(state.get('standing_rules', {}), rule_id)
+    names = {item['name'] for item in rule['evidence']}
+    if set(minimums) - names:
+        raise ValueError(f"evidence_minimums names evidence this rule does not have; it has: {', '.join(sorted(names))}.")
+    for item in rule['evidence']:
+        item['min_trust'] = minimums.get(item['name'], item.get('min_trust') if source_trust.known(item.get('min_trust'))
+                                         else source_trust.APPROVAL)
+    settled = {item['name']: item['min_trust'] for item in rule['evidence']}
+    rule.setdefault('confirmations', []).append({'recorded_at': recorded_at, 'approved_by': approved_by,
+                                                 'approval_sources': copy.deepcopy(approval_sources),
+                                                 'evidence_minimums': settled})
+    return {'rule_id': rule_id, 'domain': rule['domain'], 'status': status(engine, state, rule_id),
+            'evidence_minimums': settled, 'approval': approval_levels.EXPLICIT}
+
+
 def _active(rules, rule_id):
     rule = rules.get(rule_id)
     if not rule:
@@ -175,17 +231,33 @@ def _active(rules, rule_id):
 
 
 def _words_available(engine, rule):
-    return all(found['availability'] == 'available' for found in engine._sources(rule['approval_sources']))
+    return all(found['availability'] == 'available' for found in engine._sources(words(rule)[1]))
+
+
+def _words_approve(engine, rule):
+    """Whether the words behind the rule can carry approval now (source_trust.approves, the one check)."""
+    _, core = engine._core_read()
+    return all(source_trust.approves(core, source['source_id']) for source in words(rule)[1])
 
 
 def status(engine, state, rule_id):
-    """How a claim made under a rule shows it. unavailable: the owner's words behind the rule are gone."""
+    """How a claim made under a rule shows it. unavailable: the user's words behind the rule are gone.
+    needs_confirmation: they are below trusted, so the rule is not in force until the user confirms it."""
     rule = state.get('standing_rules', {}).get(rule_id)
     if not rule:
         return 'unavailable'
     if rule['status'] != ACTIVE:
         return rule['status']
-    return 'in_force' if _words_available(engine, rule) else 'unavailable'
+    if not _words_available(engine, rule):
+        return 'unavailable'
+    return 'in_force' if _words_approve(engine, rule) else NEEDS_CONFIRMATION
+
+
+def _restore(rule_id):
+    return (f"To restore standing rule {rule_id}, read it back to the user and ask whether it still stands; save "
+            "their answer with capture_input(trust='trusted') and call confirm_standing_rule(rule_id="
+            f"'{rule_id}', approved_by=<their handle>, approval_sources=[<that input>]). Until then ask the user, or "
+            "save the change with approval='proposed'.")
 
 
 def _subject(core, subject):
@@ -207,6 +279,11 @@ def applied(engine, state, reference, action, claim, after, fields, sources):
     rule = _active(state.get('standing_rules', {}), reference['rule_id'])
     if not _words_available(engine, rule):
         raise ValueError("The user's words behind this standing rule are withdrawn or changed, so it is not in force.")
+    if not _words_approve(engine, rule):
+        _, core = engine._core_read()
+        level = source_trust.of_bindings(core, words(rule)[1])
+        raise PermissionError(f"Standing rule {rule['rule_id']} stopped applying: the words it rests on are {level}, "
+                              "not trusted words the user wrote. " + _restore(rule['rule_id']))
     scope, outside = rule['scope'], "This change is outside the standing rule's scope"
     ask = " Ask the user, or save it with approval='proposed'."
     contract = (engine._active(state, claim['domain']) or {}).get('contract')
@@ -237,7 +314,8 @@ def applied(engine, state, reference, action, claim, after, fields, sources):
                                   f'the user, may change it.{ask}')
     _evidence(engine, core, rule, reference['evidence'], sources)
     _unused(engine, state, core, rule, reference['evidence'], claim)
-    return rule
+    approved_by, approval_sources = words(rule)
+    return {**rule, 'approved_by': approved_by, 'approval_sources': approval_sources}
 
 
 def _evidence(engine, core, rule, given, sources):
@@ -245,17 +323,28 @@ def _evidence(engine, core, rule, given, sources):
     if set(given) != set(required):
         raise ValueError("Cite each evidence item the standing rule names, and no other (see discover's "
                          "standing_rules). Save what shows the event with capture_input and cite it, or ask the user.")
-    words = {source['source_id'] for source in rule['approval_sources']}
+    spoken = {source['source_id'] for source in [*rule['approval_sources'],
+                                                  *(s for c in rule.get('confirmations', []) for s in c['approval_sources'])]}
     bindings = [given[key] for key in sorted(given)]
     for key, binding, found in zip(sorted(given), bindings, engine._sources(bindings)):
         if binding not in sources:
             raise ValueError('List each evidence item in sources too, so the claim depends on it.')
         if found['availability'] != 'available':
             raise ValueError('An evidence item is withdrawn, changed or not saved here.')
-        if binding['source_id'] in words:
+        if binding['source_id'] in spoken:
             raise ValueError("The words that created the rule are not evidence that its trigger happened.")
         if not _type_of(core, binding['source_id'], required[key]):
             raise ValueError('An evidence item is not a saved source of the type or author the rule requires.')
+        level, minimum = source_trust.of_source(core, binding['source_id']), evidence_minimum(required[key])
+        if not source_trust.at_least(level, minimum):
+            unrecorded = '' if source_trust.known(required[key].get('min_trust')) else (
+                ' This rule was saved before trust levels, so its evidence reads as needing trusted.')
+            raise PermissionError(
+                f"Evidence '{key}' for standing rule {rule['rule_id']} is {level}; the rule accepts {minimum} or "
+                f"higher.{unrecorded} If the user wants this rule to accept {level} evidence for '{key}', ask them "
+                f"and record their own words with confirm_standing_rule(rule_id='{rule['rule_id']}', "
+                f"evidence_minimums={{'{key}': '{level}'}}, ...). Otherwise ask the user, or save the change with "
+                "approval='proposed'.")
 
 
 def _unused(engine, state, core, rule, given, claim):
@@ -277,7 +366,8 @@ def _unused(engine, state, core, rule, given, claim):
 
 
 def listed(engine, state, domain=None, ended=False):
-    """Rules for readers: those in force, or every rule with its status. Withheld when the owner's words are gone."""
+    """Rules for readers: those in force and those that need the user's confirmation, or every rule with its
+    status. Withheld when the user's words are gone."""
     rows = []
     for rule_id, rule in sorted(state.get('standing_rules', {}).items()):
         if domain is not None and rule['domain'] != domain:
@@ -287,6 +377,13 @@ def listed(engine, state, domain=None, ended=False):
                 rows.append({'rule_id': rule_id, 'domain': rule['domain'], 'status': 'unavailable', 'details_withheld': True})
             continue
         shown = status(engine, state, rule_id)
-        if ended or shown == 'in_force':
-            rows.append({**copy.deepcopy(rule), 'status': shown})
+        if ended or shown in ('in_force', NEEDS_CONFIRMATION):
+            row = {**copy.deepcopy(rule), 'status': shown}
+            unrecorded = unrecorded_minimums(rule)
+            if shown == NEEDS_CONFIRMATION:
+                row['confirm'] = _restore(rule_id)
+            if unrecorded and rule['status'] == ACTIVE:
+                row['evidence_minimum_not_recorded'] = {'evidence': unrecorded, 'reads_as': LEGACY_EVIDENCE_MINIMUM,
+                                                        'confirm': "confirm_standing_rule(evidence_minimums=...)"}
+            rows.append(row)
     return rows
