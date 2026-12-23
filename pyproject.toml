@@ -11,7 +11,13 @@ requires-python = ">=3.12"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 classifiers = ["Private :: Do Not Upload"]
+keywords = ["mcp", "memory", "agents", "provenance"]
 dependencies = ["mcp==1.29.0", "Pillow>=13,<14", "pyjwt[crypto]>=2.8,<3"]
+
+[project.urls]
+Repository = "https://github.com/asideofkorn/gizmo"
+Changelog = "https://github.com/asideofkorn/gizmo/blob/main/CHANGELOG.md"
+Issues = "https://github.com/asideofkorn/gizmo/issues"
 
 [project.optional-dependencies]
 postgres = ["psycopg[binary]>=3.2,<4"]

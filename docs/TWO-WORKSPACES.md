@@ -60,7 +60,7 @@ depends on the agent following its instructions, and on you.
    ```
 
    The configuration it prints starts the server with `--label Work --server-name gizmo-work
-   --default-workspace` under an entry named `gizmo-work` (for Claude Code: `claude mcp add gizmo-work -- …`).
+   --default-workspace` under an entry named `gizmo-work` (for Claude Code: `claude mcp add --scope user gizmo-work -- …`).
    The work workspace stays on the laptop and is served over stdio. Nothing about it is published, and it opens
    no network port.
 
