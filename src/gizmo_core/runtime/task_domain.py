@@ -45,10 +45,11 @@ def _observations(state):
     return rows
 
 
-def _history(status, revision, op, timestamp):
-    # Each change says who made it (provenance.writer); a later change never inherits an earlier writer.
+def _history(status, revision, op, timestamp, writer=None):
+    # Each change says who made it; a later change never inherits an earlier writer. A change no write
+    # made (an open entry derived from an older observation) passes provenance.unknown().
     return {"status": status, "base_revision": revision, "operation_id": op, "at": timestamp,
-            "writer": provenance.current()}
+            "writer": writer or provenance.current()}
 
 
 def _row(source_id, revision, path, title, context, priority, due_date, history, locator=None, evidence=None):
@@ -77,7 +78,8 @@ def rows(state, revision):
         source_rev = source_rev or state.source_revision(OBSERVATIONS)
         tasks[_id(source_id)] = _row(source_id, source_rev, OBSERVATIONS, raw, None,
                                     obs.get("priority"), obs.get("due_date"),
-                                    [_history("open", source_rev, None, obs.get("captured_at"))])
+                                    [_history("open", source_rev, None, obs.get("captured_at"),
+                                              provenance.unknown())])
     return tasks
 
 

@@ -337,6 +337,59 @@ class WriterTable:
                 else:
                     self.assertEqual((found["agent"], found["agent_source"]), ("unknown", "unknown"))
 
+    def test_no_read_tool_shows_its_reader_as_a_writer(self):
+        """Writes by one agent, then every read tool the gateway registers, called as another: no result names
+        the reader, and no read reaches provenance.current() (which raises outside a write)."""
+        import asyncio
+        import gateway
+        from mcp.server.fastmcp.exceptions import ToolError
+        source, revision = self.source()
+        claim = self.claim()
+        with As(SETUP):
+            for operation in self.OPERATIONS:  # every write in the table, so reads have every kind of writer
+                getattr(self, operation)()
+        reader = "fixture-reader-sweep"
+        arguments = {
+            "discover": {}, "discover_evolution": {}, "find_input_captures": {}, "get_capture_skill": {},
+            "get_backend_identity": {},
+            "get_evolution_worker_skill": {}, "identity_questions": {}, "list_claim_repairs": {},
+            "list_evolution_work": {}, "list_tasks": {}, "list_work": {},
+            "find_tasks": {"query": "shelf"}, "get_context": {"query": "Rowan shelf"},
+            "resolve_entity": {"query": "Rowan"}, "get_capture_receipt": {"operation_id": "op-1"},
+            "get_claim_history": {"claim_id": claim}, "query_domain": {"domain": "people"},
+            "get_evolution_batch": {"domain": "people"}, "get_image_original": {"source_id": source},
+            "get_input_passage": {"source_id": source, "revision": revision, "start_line": 1, "end_line": 2},
+            "get_evolution_work": {"work_id": "fixture-work", "attempt": 1},
+            "get_work_context": {"work_id": "fixture-work", "attempt": 1},
+            "get_extraction_coverage": {"work_id": "fixture-work"}}
+        servers = [gateway.build_server(self.root, client_label=reader, **profile) for profile in (
+            dict(writable=False, can_execute=False), dict(writable=False, can_execute=False, worker_id="w"),
+            dict(writable=False, can_execute=False, evolution_worker_id="e", repair_reviewer=True))]
+        reads = {name: server for server in reversed(servers) for name, tool in server._tool_manager._tools.items()
+                 if tool.annotations and tool.annotations.readOnlyHint}
+        self.assertEqual(sorted(set(reads) - set(arguments)), [], "every read tool is called here")
+        # get_backend_identity is registered only on a PostgreSQL workspace.
+        self.assertEqual(sorted(set(arguments) - set(reads) - {"get_backend_identity"}), [], "a listed read is gone")
+        shown = 0
+        for name, server in sorted(reads.items()):
+            with self.subTest(tool=name):
+                try:
+                    result = asyncio.run(server._tool_manager.call_tool(name, arguments[name], convert_result=True))
+                except ToolError as error:  # a read of a job that doesn't exist; it still must not read a writer
+                    result = str(error)
+                    self.assertNotIn("read only inside a write", result)
+                text = json.dumps(result, default=str)
+                self.assertNotIn(reader, text)
+                shown += text.count('"writer"')
+        self.assertGreater(shown, 0, "reads did show writers, none of them the reader's")
+
+    def test_the_writer_is_read_only_inside_a_write(self):
+        with As(SOURCES["caller_client_info"][0]):
+            with self.assertRaises(provenance.OutsideWrite):
+                provenance.current()
+            with self.assertRaises(provenance.OutsideWrite):
+                provenance.stamp()
+
     def test_writers_lists_each_write_once_for_counts(self):
         with As(SOURCES["caller_client_info"][0]):
             self.capture_input()
@@ -396,6 +449,81 @@ class MutatingToolCoverageTests(unittest.TestCase):
         self.assertEqual(found, ["evolution.py", "postgres_store.py", "seed_replay.py", "store.py", "workspace_seed.py"])
 
 
+class DerivedTaskWriterTests(unittest.TestCase):
+    """A task derived at read time from an older "Pending separate task:" observation was made by no write
+    through Gizmo, so its open entry says unknown: never the reader, and never a later change's writer."""
+
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        patcher = mock.patch.dict(os.environ)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        os.environ.pop(provenance.AGENT_ENV, None)
+        self.root = Path(temp.name) / "git-ws"
+        observations = self.root / "personal/inventory/observations.json"
+        observations.parent.mkdir(parents=True)
+        observations.write_text(json.dumps({"schema_version": 1, "records": [
+            {"id": "shop-return", "kind": "observation", "raw": "Pending separate task: return brackets to the shop.",
+             "status": "pending", "captured_at": "2026-03-04T00:00:00Z", "provenance": ["fixture"]}]}))
+        (self.root / ".gizmo-workspace").touch()
+        git(self.root, "init", "-q")
+        git(self.root, "add", ".")
+        git(self.root, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "seed")
+
+    def read_as(self, name):
+        with As(dict(name=name, version="1")):
+            return Core(self.root).list_tasks()["matches"][0]
+
+    def test_a_read_does_not_attribute_the_task_to_the_reader(self):
+        for reader in ("fixture-reader-one", "fixture-reader-two"):
+            self.assertEqual(self.read_as(reader)["history"][0]["writer"], provenance.unknown())
+
+    def test_a_later_write_does_not_store_its_writer_on_the_earlier_open_entry(self):
+        core = Core(self.root, writable=True)
+        task = core.list_tasks()["matches"][0]
+        with As(dict(name="fixture-finisher", version="1")):
+            core.set_task_status("op-finish", task["task_id"], "completed", core.discover()["revision"])
+        history = core.store.read()[1]["personal_tasks"][task["task_id"]]["history"]
+        self.assertEqual(history[0]["writer"], provenance.unknown())
+        self.assertEqual(history[-1]["writer"]["agent"], "fixture-finisher 1")
+
+
+class WriterCallSiteTests(unittest.TestCase):
+    """Every function that reads the current writer runs only inside a store's transact: each is one of a write's
+    callbacks or called only from one. A new call site fails here until someone checks that it is."""
+
+    WRITE_ONLY = {
+        ("store.py", "transact", "writer"), ("postgres_store.py", "transact", "writer"),
+        ("core.py", "_put_input", "stamp"),        # capture_input/capture_file/capture_image apply callbacks
+        ("core.py", "_record", "stamp"),           # its nested apply, the record operations' write
+        ("core.py", "apply", "stamp"), ("core.py", "apply", "current"),  # nested apply callbacks of writes
+        ("core.py", "correct_record", "stamp"), ("core.py", "withdraw_input", "current"),
+        ("core.py", "_withdraw_record", "current"),
+        ("task_domain.py", "_history", "current"),  # capture/update/set_status; derived rows pass unknown()
+        ("evolution.py", "_put_claim", "current"), ("evolution_updates.py", "apply", "current"),
+        ("evolution_repair.py", "rollback", "current"), ("standing_rules.py", "create", "current"),
+        ("claim_proposals.py", "propose_update", "current"), ("claim_proposals.py", "propose_capture", "current"),
+        ("claim_history.py", "_record", "current"), ("claim_history.py", "relabel", "current"),
+        ("claim_history.py", "_split", "current"), ("claim_history.py", "undo", "current")}
+
+    def test_every_writer_read_is_a_known_write_path(self):
+        import ast
+        found = set()
+        for path in RUNTIME.glob("*.py"):
+            if path.name == "provenance.py":
+                continue
+            for function in ast.walk(ast.parse(path.read_text())):
+                if isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    for call in ast.walk(function):
+                        if (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
+                                and isinstance(call.func.value, ast.Name) and call.func.value.id == "provenance"
+                                and call.func.attr in ("current", "stamp", "writer")):
+                            found.add((path.name, function.name, call.func.attr))
+        self.assertEqual(sorted(found - self.WRITE_ONLY), [], "a new place reads the writer")
+        self.assertEqual(sorted(self.WRITE_ONLY - found), [], "a listed place no longer reads the writer")
+
+
 class WriterResolutionTests(unittest.TestCase):
     def setUp(self):
         patcher = mock.patch.dict(os.environ)
@@ -419,6 +547,17 @@ class WriterResolutionTests(unittest.TestCase):
         found = self.writer(dict(name=None, version=None, oauth_client="client with spaces\nand a newline"))
         self.assertRegex(found["agent"], r"^oauth-client-sha256:[0-9a-f]{16}$")
         self.assertEqual(found["agent_source"], "server")
+
+    def test_a_long_or_unusual_worker_identity_is_hashed_never_replaced_by_the_callers(self):
+        """Evolution accepts worker identities up to 200 characters; one past the writer's plain-value limit is
+        still the server's, so the caller's relay label or client name never takes its place."""
+        for worker in ("w" * 150, "worker with\na newline"):
+            found = self.writer(dict(name="fixture-desktop", version="3.1", meta={"gizmo/app": "owner"},
+                                     configured_agent=worker))
+            self.assertRegex(found["agent"], r"^worker-sha256:[0-9a-f]{16}$")
+            self.assertEqual((found["agent_source"], found["agent_via"]), ("server", "server_config"))
+        os.environ[provenance.AGENT_ENV] = "s" * 150
+        self.assertRegex(self.writer(dict(name="fixture-desktop", version="3.1"))["agent"], r"^worker-sha256:")
 
     def test_a_forked_connection_gets_its_own_session(self):
         read, write = os.pipe()
@@ -646,9 +785,13 @@ class ReportTests(unittest.TestCase):
         import gizmo_report
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.assertIsNone(gizmo_report.writers(Path(temp.name) / "missing", None))
-        self.assertIn("wasn't read", "\n".join(gizmo_report.writes_text(
-            {"attempted": 0, "conflicts": 0, "per_record_conflicts": 0, "conflict_rate": None, "writers": None})))
+        found = gizmo_report.writers(Path(temp.name) / "missing", None)
+        self.assertEqual(list(found), ["unread"])
+        self.assertRegex(found["unread"], r"^\w+$", "the error type only, never its message")
+        text = "\n".join(gizmo_report.writes_text(
+            {"attempted": 0, "conflicts": 0, "per_record_conflicts": 0, "conflict_rate": None, "writers": found}))
+        self.assertIn(f"wasn't read ({found['unread']})", text)
+        self.assertNotIn(temp.name, text)
 
 
 

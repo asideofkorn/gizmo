@@ -53,7 +53,7 @@ def connection(name, version, meta=None, *, oauth_client=None, configured_agent=
     found = {"saved_by": client_label(name, version), "app": _clean(meta.get(META_APP)),
              "session": _clean(meta.get(META_SESSION)),
              OAUTH_CLIENT: oauth_client if isinstance(oauth_client, str) and oauth_client else None,
-             CONFIGURED_AGENT: _clean(configured_agent)}
+             CONFIGURED_AGENT: configured_agent if isinstance(configured_agent, str) and configured_agent else None}
     return {k: v for k, v in found.items() if v} or None
 
 
@@ -84,11 +84,17 @@ def connection_id():
     return _CONNECTION[pid]
 
 
-def _oauth_agent(client_id):
-    if _SAFE.fullmatch(client_id) and len(client_id) <= 100:
-        return f"oauth-client:{client_id}"
+def _server_value(prefix, value):
+    """A server-established identity as a writer value: kept when short and plain, otherwise hashed, so a long
+    or unusual value is still the server's and never falls back to what the caller states."""
+    if _SAFE.fullmatch(value) and len(value) <= 100:
+        return f"{prefix}:{value}" if prefix else value
     import hashlib
-    return "oauth-client-sha256:" + hashlib.sha256(client_id.encode()).hexdigest()[:16]
+    return f"{prefix or 'worker'}-sha256:" + hashlib.sha256(value.encode()).hexdigest()[:16]
+
+
+def _oauth_agent(client_id):
+    return _server_value("oauth-client", client_id)
 
 
 def writer():
@@ -96,7 +102,8 @@ def writer():
     unknown) and the channel it came from (via). Caller-stated values pass _SAFE (at most 120 characters
     from a small set) or are recorded as unknown. Read once per write, at publication."""
     client = _client()
-    configured = client.get(CONFIGURED_AGENT) or _clean(os.environ.get(AGENT_ENV))
+    configured = client.get(CONFIGURED_AGENT) or os.environ.get(AGENT_ENV) or None
+    configured = _server_value(None, configured) if configured else None
     if client.get(OAUTH_CLIENT):
         agent = (_oauth_agent(client[OAUTH_CLIENT]), SERVER, "oauth_client")
     elif configured:
@@ -122,9 +129,22 @@ def writer():
     return out
 
 
+class OutsideWrite(RuntimeError):
+    """The writer was read where no write is being published."""
+
+
 def current():
-    """The writer of the write being published (the one its store read), or one read now outside a write."""
-    return dict(WRITE.get() or writer())
+    """The writer of the write being published, as its store read it. Only a write has a writer: called
+    anywhere else (a read, a record derived at read time) this raises instead of naming whoever is reading."""
+    found = WRITE.get()
+    if found is None:
+        raise OutsideWrite("The writer is read only inside a write.")
+    return dict(found)
+
+
+def unknown():
+    """The writer of something no write through Gizmo made, such as a task derived from an older record."""
+    return {"agent": UNKNOWN, "agent_source": UNKNOWN, "session": UNKNOWN, "session_source": UNKNOWN}
 
 
 def stamp():

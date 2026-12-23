@@ -271,15 +271,16 @@ def _utc_start(day):
 def writers(workspace, since):
     """How many distinct agents and sessions wrote at or after since, from every scope's stored writers.
 
-    None when the workspace can't be read (Gizmo not installed in this interpreter, no reader profile).
-    Unknown values are counted apart, never as an agent or session."""
+    When the workspace can't be read (Gizmo not installed in this interpreter, no reader profile, no database
+    in this environment), {"unread": <error type>}: the type only, since an error's message may carry a path
+    or connection string. Unknown values are counted apart, never as an agent or session."""
     try:
         import gizmo_core
         backend = gizmo_core.load("backend")
         found = [w for scope in ("core", "evolution", "work")
                  for w in backend.open_store(workspace, scope, role="reader").writers(since)]
-    except Exception:
-        return None
+    except Exception as error:
+        return {"unread": type(error).__name__}
     agents = {(w.get("agent"), w.get("agent_source")) for w in found if w.get("agent_source") in ("server", "caller")}
     sessions = {(w.get("session"), w.get("session_source")) for w in found if w.get("session_source") in ("server", "caller")}
     return {"writes": len(found), "agents": len(agents), "sessions": len(sessions),
@@ -360,7 +361,8 @@ def report(root=ROOT, days=7, today=None, pulls=None, workspace=None):
                    "per_record_conflicts": writes["write_conflicts_per_record"],
                    "conflict_rate": round(writes["write_conflicts"] / writes["write_attempts"], 4)
                    if writes["write_attempts"] else None,
-                   "writers": writers(workspace or root / "runtime" / "profiles" / "reader", _utc_start(start))},
+                   "writers": writers(workspace or (WORKSPACE if root == ROOT else root / "runtime" / "profiles" / "reader"),
+                                      _utc_start(start))},
     }
 
 
@@ -397,8 +399,8 @@ def writes_text(w):
     lines = ["", f"## Writes: {w['attempted']} attempted, {w['conflicts']} conflicts (rate {w['conflict_rate']}); "
                  f"{w['per_record_conflicts']} refused by the per-record check"]
     who = w.get("writers")
-    if who is None:
-        lines.append("Writers: the workspace wasn't read.")
+    if who is None or "unread" in who:
+        lines.append(f"Writers: the workspace wasn't read ({(who or {}).get('unread', 'not attempted')}).")
     else:
         lines.append(f"Writers: {who['agents']} agents and {who['sessions']} sessions over {who['writes']} stored writes "
                      f"({who['unknown_agent']} with no known agent, {who['unknown_session']} with no known session). "
