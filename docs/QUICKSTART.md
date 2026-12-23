@@ -30,8 +30,8 @@ You need Python 3.12 or later and Git (check with `python3 --version` and `git -
 4. **Check it** (under a minute). Tell the app a fact of your own and ask for it back; quickstart prints an
    example sentence. The answer repeats the fact and cites a saved source ID.
 
-`tools/install_check.py` runs steps 1, 2 and 4 on every pull request, on Linux and macOS, from the built
-wheel and sdist and through pipx, with an MCP client in place of the app, and fails if they take more than
+`tools/install_check.py` runs steps 1, 2 and 4 on Linux on every pull request and on macOS after every
+merge, from the built wheel and sdist and through pipx, with an MCP client in place of the app, and fails if they take more than
 five minutes. They take 10 to 20 seconds of machine time; the rest of the five minutes is yours, for
 reading, pasting and restarting the app.
 
