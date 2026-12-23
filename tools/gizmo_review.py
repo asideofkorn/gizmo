@@ -399,9 +399,9 @@ def summarize(stream, model):
             verdict = json.loads(final.get("result") or "")
         except ValueError:
             verdict = None
-    # Whatever the reviewer raised, read from its output before deciding whether the verdict is kept: a flag
-    # holds even when the verdict around it is discarded.
-    raised = check_risk(verdict.get("risk"))["raised"] if isinstance(verdict, dict) else {}
+    # What the reviewer reported, read from whatever output exists before deciding whether the verdict is kept:
+    # a report holds on the same terms whether the verdict around it is kept or discarded.
+    seen = reported_risk(reviewer_output(rows))
     if not (isinstance(verdict, dict) and verdict.get("verdict") in {"pass", "fail"}
             and isinstance(verdict.get("findings"), list)):
         verdict = None
@@ -409,13 +409,43 @@ def summarize(stream, model):
         verdict["verdict"] = "fail"  # the rule holds even if the model's own verdict says otherwise
     usage = final.get("usage") or {}
     if verdict is not None:
-        verdict["risk_check"] = check_risk(verdict.get("risk"))
+        verdict["risk_check"] = reported_risk(verdict)
     return {"init_model": init.get("model"), "model_usage_models": used,
             "model_pin_honoured": init.get("model") == model and used in ([], [model]),
             "result_subtype": final.get("subtype"), "num_turns": final.get("num_turns"),
             "tokens": {k: usage[k] for k in ("input_tokens", "output_tokens", "cache_creation_input_tokens",
                                              "cache_read_input_tokens") if isinstance(usage.get(k), int)} or None,
-            "cost_usd_list_estimate": final.get("total_cost_usd"), "verdict": verdict, "risk_raised": raised}
+            "cost_usd_list_estimate": final.get("total_cost_usd"), "verdict": verdict, "risk_seen": seen}
+
+
+def reviewer_output(rows):
+    """The reviewer's structured answer from whatever output exists: the final result row's, or, when the session
+    ended without a usable one (a timeout or a crash), the input of its last StructuredOutput call. None when it
+    gave none."""
+    final = next((r for r in reversed(rows) if r.get("type") == "result"), None)
+    if final is not None:
+        output = final.get("structured_output")
+        if not isinstance(output, dict):
+            try:
+                output = json.loads(final.get("result") or "")
+            except ValueError:
+                output = None
+        if isinstance(output, dict):
+            return output
+    for row in reversed(rows):
+        content = (row.get("message") or {}).get("content") if row.get("type") == "assistant" else None
+        for block in reversed(content if isinstance(content, list) else []):
+            if (isinstance(block, dict) and block.get("type") == "tool_use" and block.get("name") == "StructuredOutput"
+                    and isinstance(block.get("input"), dict)):
+                return block["input"]
+    return None
+
+
+def reported_risk(output):
+    """The one answer to what a reviewer reported, for kept and discarded verdicts alike: check_risk of its risk
+    report, or None when it gave no structured answer at all. Anything that holds a kept verdict (a raised flag, a
+    malformed or missing entry, no report) holds a discarded one too."""
+    return check_risk(output.get("risk")) if isinstance(output, dict) else None
 
 
 def check_risk(risk):
@@ -486,11 +516,12 @@ def sticky_hold(state, pr, stored, clock):
             "at": clock().isoformat()}
 
 
-def hold_raised(state, pr, review_id, raised, clock):
-    """Keep as a sticky hold what a reviewer raised when its verdict is not kept (a failed session, an unhonoured
-    pin): the retry may raise nothing, and the flag must not be lost with the verdict."""
-    if raised:
-        sticky_hold(state, pr, {"review_id": review_id, "risk": {"raised": dict(raised), "problem": None}}, clock)
+def hold_raised(state, pr, review_id, seen, clock):
+    """Keep as a sticky hold what a reviewer reported when its verdict is not kept (a failed session, an
+    unhonoured pin, a timeout): the retry may raise nothing, and the hold must not be lost with the verdict.
+    `seen` is reported_risk's answer; anything in it that would hold a kept verdict holds."""
+    if isinstance(seen, dict) and (seen.get("raised") or seen.get("problem")):
+        sticky_hold(state, pr, {"review_id": review_id, "risk": seen}, clock)
 
 
 def owner_hold(state, pr, review):
@@ -652,13 +683,15 @@ def damaged_state(g, exc):
         told = notice.read_text()
     except OSError:
         told = None
-    if told != signature:
+    new = told != signature
+    if new:
         g.notify("Review gate state is damaged; nothing merges until it is repaired")
         try:
             notice.write_text(signature)
         except OSError:
             pass  # told again next pass: louder, never quieter
-    return g.log("state_damaged", detail=str(exc))
+    # `new` marks the first pass that saw this damage, so the problem collector counts it once, not every pass.
+    return g.log("state_damaged", detail=str(exc), new=new)
 
 
 def run(g):
@@ -672,6 +705,10 @@ def run(g):
             state = g.state()
         except StateDamaged as exc:
             return [damaged_state(g, exc)]
+        try:  # healthy again: the same damage recurring after a repair is news and is told again
+            (g.folder / "state.json.notice").unlink(missing_ok=True)
+        except OSError:
+            pass
         events = []
         reviewed_this_pass = False
 
@@ -695,13 +732,14 @@ def run(g):
                 record = review(g, pr, diff, key)
                 if record["verdict"] is None:
                     # Saved at once (and again by the pass's finally): the retry must not forget the flag.
-                    hold_raised(state, pr, record["review_id"], record.get("risk_raised"), g.clock)
+                    hold_raised(state, pr, record["review_id"], record.get("risk_seen"), g.clock)
                     g.save(state)
                     g.set_status(head, "error", "Review produced no verdict; it will be retried")
                     g.notify(f"Review of #{number} produced no verdict")
                     events.append(g.log("review_failed", pr=number, review=record["review_id"],
                                         exit_code=record["exit_code"], pin=record["model_pin_honoured"],
-                                        risk=sorted(record.get("risk_raised") or {})))
+                                        risk=sorted((record.get("risk_seen") or {}).get("raised") or {}),
+                                        risk_problem=(record.get("risk_seen") or {}).get("problem")))
                     return
                 stored = {"verdict": record["verdict"]["verdict"], "review_id": record["review_id"],
                           "head": head, "at": record["finished_at"], "risk": record["verdict"]["risk_check"]}
@@ -784,8 +822,15 @@ def main(argv=None):
     if args.command == "run":
         run(g)
         return 0
-    print(json.dumps({"disabled": g.disabled(), "reviews_today": g.reviews_today(), "daily_cap": DAILY_CAP,
-                      "reviewer": REVIEWER, **g.state()}, indent=2, sort_keys=True))
+    report = {"disabled": g.disabled(), "reviews_today": g.reviews_today(), "daily_cap": DAILY_CAP,
+              "reviewer": REVIEWER}
+    try:
+        report.update(g.state())
+    except StateDamaged as exc:  # the moment the owner most needs status: say what is wrong, not a traceback
+        report["state_damaged"] = f"{exc}; nothing is reviewed or merged until {g.folder / 'state.json'} is repaired"
+        print(json.dumps(report, indent=2, sort_keys=True))
+        return 1
+    print(json.dumps(report, indent=2, sort_keys=True))
     return 0
 
 

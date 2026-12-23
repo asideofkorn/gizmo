@@ -156,7 +156,9 @@ class SourceTests(unittest.TestCase):
                     {"event": "reviewed", "pr": 3, "verdict": "fail", "time": self.when(3)},
                     {"event": "review_failed", "pr": 4, "exit_code": 1, "time": self.when(3)},
                     {"event": "merge_refused", "pr": 5, "detail": "GraphQL: Pull request is not mergeable", "time": self.when(2)},
-                    {"event": "state_damaged", "detail": "unreadable: PermissionError", "time": self.when(2)})
+                    {"event": "state_damaged", "detail": "unreadable: PermissionError", "new": True, "time": self.when(2)},
+                    {"event": "state_damaged", "detail": "unreadable: PermissionError", "new": False, "time": self.when(2)},
+                    {"event": "state_damaged", "detail": "unreadable: PermissionError", "new": False, "time": self.when(1)})
         self.append("backups/backup-log.jsonl", {"time": self.when(5), "status": "ok", "backup": "nightly-1"},
                     {"time": self.when(1), "status": "failed", "backup": "nightly-2", "detail": "records=12"})
         self.append("workers/runs/coordinator-log.jsonl", {"time": self.when(2), "status": "skipped_no_change"},

@@ -269,6 +269,8 @@ def retryable_conflict(problem):
 
 def not_worth(problem):
     """Why a problem isn't worth a fixer session whatever was tried before, or None."""
+    if problem.get("source") == "review" and problem.get("error_category") == "state_damaged":
+        return "owner_repair"  # the owner repairs or removes the gate's state file; no code change fixes it
     if retryable_conflict(problem):
         return "retryable_conflict"
     few = problem.get("source", "call") in THRESHOLD_SOURCES and problem.get("count", 0) < MIN_OCCURRENCES

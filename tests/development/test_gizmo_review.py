@@ -1,5 +1,7 @@
 """Eligibility, held paths, risk flags, budget, kill switch and merging, with GitHub and the reviewer faked."""
+import contextlib
 from datetime import datetime, timedelta, timezone
+import io
 import hashlib
 import json
 import os
@@ -20,6 +22,15 @@ def stream(verdict, model=MODEL, used=None):
     rows = [{"type": "system", "subtype": "init", "model": model},
             {"type": "result", "subtype": "success", "num_turns": 7, "modelUsage": {m: {} for m in (used or [model])},
              "structured_output": verdict, "usage": {"input_tokens": 10, "output_tokens": 20}}]
+    return "\n".join(json.dumps(r) for r in rows)
+
+
+def truncated(verdict, model=MODEL):
+    """What a timed-out session leaves: the init row and the StructuredOutput call, but no result row."""
+    rows = [{"type": "system", "subtype": "init", "model": model},
+            {"type": "assistant", "message": {"content": [
+                {"type": "text", "text": "Writing the verdict."},
+                {"type": "tool_use", "id": "toolu_1", "name": "StructuredOutput", "input": verdict}]}}]
     return "\n".join(json.dumps(r) for r in rows)
 
 
@@ -725,6 +736,7 @@ class SharedStateTests(unittest.TestCase):
             self.assertEqual(len([n for n in self.g.notes if "damaged" in n]), 2)  # a different damage
         self.assertNotIn("merge", self.g.kinds())
 
+    @mock.patch.object(gr, "DAILY_CAP", 100)
     def test_what_a_reviewer_raised_is_kept_whether_or_not_its_verdict_is(self):
         """Every review outcome, with and without a flag, followed by a clean review of a new push."""
         def outcomes(report):
@@ -732,12 +744,14 @@ class SharedStateTests(unittest.TestCase):
             return {"kept pass": (0, stream(flagged_pass)), "kept fail": (0, stream(flagged_fail)),
                     "non-zero exit": (1, stream(flagged_pass)),
                     "pin not honoured": (0, stream(flagged_pass, used=[MODEL, "claude-other"])),
-                    "timeout": ("timeout", stream(flagged_pass)),
+                    "timeout": ("timeout", truncated(flagged_pass)),
                     "malformed report": (0, stream({**flagged_pass, "verdict": "maybe"}))}
         first_events = {"kept pass": ["reviewed", "merged"], "kept fail": ["reviewed"]}
+        reports = {False: risk(),
+                   True: risk(widens_permissions="lets the reader profile write"),
+                   "malformed entry": {**risk(), "widens_permissions": {"raised": True}}}  # no evidence
         number = 200
-        for raised in (False, True):
-            report = risk(widens_permissions="lets the reader profile write") if raised else risk()
+        for raised, report in reports.items():
             for name, output in outcomes(report).items():
                 number += 1
                 with self.subTest(outcome=name, raised=raised):
@@ -756,8 +770,48 @@ class SharedStateTests(unittest.TestCase):
                     events = [e["event"] for e in gr.run(g) if e.get("pr") == number]
                     self.assertEqual(events, ["reviewed", "held_for_owner" if raised else "merged"])
                     if raised:
-                        self.assertIn("lets the reader profile write", g.calls[-1][2])
+                        self.assertIn("lets the reader profile write" if raised is True
+                                      else "malformed answer for `widens_permissions`", g.calls[-1][2])
                         self.assertEqual(self.step(second, stale=True), HELD_STEP)
+
+    def test_one_answer_to_what_a_reviewer_reported_whatever_output_exists(self):
+        report = {**risk(handles_credentials="reads the token"), "exposes_network": {"raised": True}}
+        kept = gr.summarize(stream({**PASS, "risk": report}), MODEL)
+        expected = kept["verdict"]["risk_check"]
+        self.assertTrue(expected["raised"] and expected["problem"])
+        for name, output in {"result row": stream({**PASS, "risk": report}),
+                             "unhonoured pin": stream({**PASS, "risk": report}, used=[MODEL, "claude-other"]),
+                             "malformed verdict": stream({**PASS, "verdict": "maybe", "risk": report}),
+                             "no result row": truncated({**PASS, "risk": report})}.items():
+            self.assertEqual(gr.summarize(output, MODEL)["risk_seen"], expected, name)
+        self.assertIsNone(gr.summarize("", MODEL)["risk_seen"])  # no structured answer at all: nothing reported
+        self.assertIsNone(gr.summarize(truncated(None), MODEL)["risk_seen"])
+
+    def test_the_same_damage_after_a_repair_is_told_again(self):
+        c = self.change(branch="claude/x")
+        self.assertEqual(self.gate(c, "a", FLAGGED), ["reviewed", "held_for_owner"])
+        path = self.g.folder / "state.json"
+        healthy = path.read_text()
+        for _ in range(2):
+            path.write_text("{not json")
+            self.g.prs = [self.change(branch="claude/x", head="h9")]
+            first, again = gr.run(self.g), gr.run(self.g)
+            self.assertEqual([(e["event"], e["new"]) for e in first + again],
+                             [("state_damaged", True), ("state_damaged", False)])
+            path.write_text(healthy)  # the owner repairs it
+            self.assertNotIn("state_damaged", [e["event"] for e in gr.run(self.g)])
+        self.assertEqual(len([n for n in self.g.notes if "damaged" in n]), 2)
+
+    def test_status_reports_damaged_state_instead_of_failing(self):
+        (self.g.folder).mkdir(parents=True, exist_ok=True)
+        (self.g.folder / "state.json").write_text("{not json")
+        out = io.StringIO()
+        with mock.patch.object(gr, "Gate", lambda: self.g), contextlib.redirect_stdout(out):
+            code = gr.main(["status"])
+        self.assertEqual(code, 1)
+        report = json.loads(out.getvalue())
+        self.assertIn("unreadable", report["state_damaged"])
+        self.assertIn("state.json", report["state_damaged"])
 
     def test_the_fixer_sees_path_holds_in_its_own_pull_request_shape(self):
         c = self.change(files=("src/gizmo_core/runtime/standing_rules.py",))

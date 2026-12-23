@@ -188,6 +188,16 @@ class Selection(Base):
         for source in ("server", "deploy", "backup", "dispatch", "coordinator", "review"):
             self.assertIsNone(gf.not_worth({**problem(count=1), "source": source}), source)
 
+    def test_damaged_gate_state_is_the_owners_repair_not_a_fixer_session(self):
+        damaged = {**problem(count=50), "source": "review", "error_category": "state_damaged"}
+        self.assertEqual(gf.not_worth(damaged), "owner_repair")
+        self.assertIsNone(gf.not_worth({**damaged, "error_category": "review_failed"}))
+        self.fixer.found = [damaged]
+        row = gf.run(self.fixer)
+        self.assertEqual((row["event"], row["skipped"]),
+                         ("idle", [{"signature": damaged["signature"], "reason": "owner_repair"}]))
+        self.assertEqual(self.called("fixer"), [])
+
     def test_a_refused_close_keeps_the_pull_request_and_the_run_going(self):
         def refuse(number, note):
             raise subprocess.CalledProcessError(1, "gh")
