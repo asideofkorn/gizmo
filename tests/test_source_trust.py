@@ -471,6 +471,10 @@ class ReadTable(Fixture, unittest.TestCase):
         chained = self.core.capture_observation(self.op(), 'library', 'Atlas chain', 'Fictional note.',
                                                 [made['trusted']], self.head())['result']['source_id']
         self.assertEqual(self.core.get_context(chained)['matches'][0]['cited_trust'], 'untrusted')
+        self.withdraw(mine)
+        # A record whose support was withdrawn is listed as affected, with its content withheld.
+        found, = self.core.get_context(chained)['matches']
+        self.assertEqual((found['affected_by_withdrawal'], found['content_withheld']), (True, True))
 
     def test_an_approval_recorded_before_levels_keeps_its_level_and_shows_its_words_trust(self):
         claim = self.loan(); words = self.owner()

@@ -22,6 +22,7 @@ import evolution_approval
 import evolution_succession
 import standing_rules
 import source_trust
+import withdrawn_support
 import claim_proposals
 import evolution_batch
 import request_metrics
@@ -597,8 +598,13 @@ class Evolution:
         for claim in self._claims(state, domain):
             evidence = self._evidence(claim)
             if any(s['availability'] != 'available' for s in evidence):
-                gaps.append({'claim_id': claim['claim_id'], 'status': 'source_unavailable',
-                             'sources': [{k: v for k, v in x.items() if k != 'author'} for x in evidence]})
+                gap = {'claim_id': claim['claim_id'], 'status': 'source_unavailable',
+                       'sources': [{k: v for k, v in x.items() if k != 'author'} for x in evidence]}
+                # Which support a withdrawal took and which is left, computed now; the value stays withheld.
+                support = withdrawn_support.of_evidence(evidence)
+                if support:
+                    gap.update(affected_by_withdrawal=True, support=support, content_withheld=True)
+                gaps.append(gap)
                 continue
             item, issue = self._read_claim(state, claim, contract, evidence, rule_status)
             if any(row['canonical'] is None for row in self._entity_status(claim).values()):
@@ -1301,6 +1307,7 @@ class Evolution:
         revision,state = self.store.read()
         matches,provisional,gaps = self._view(state,domain)
         proposed = [row | {'claim_id': row.get('claim_id')} for row in claim_proposals.waiting(self, state, domain)]
+        proposed_affected = claim_proposals.affected(self, state, domain)
         scope_label = subject if subject is not None else (None if (query or '').startswith('ent-') else query)
         subject_scope = None
         if scope_label:
@@ -1347,6 +1354,8 @@ class Evolution:
                            if selected(x, dated=False)],
                 'provisional':[x for x in provisional if selected(x)], 'gaps':gaps,
                 'proposed':[x for x in proposed if selected(x, dated=False)],
+                'proposed_affected':[x for x in proposed_affected if not exact_id or exact_id in
+                                     (x['proposal_id'], x.get('claim_id'))],
                 'status':'registered' if active else 'provisional', 'source_check':'current_at_read',
                 'verification_limit':'Schema fit is not independent evidence of claim truth.'}
         if subject_scope is not None:

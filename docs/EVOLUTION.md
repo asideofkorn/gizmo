@@ -64,6 +64,41 @@ evidence and its domain contract. The names and their order live in one place, `
   text inside a lower-level input (an email saying the user approves, for example) and any agent acting
   alone after capture can never become approval.
 
+### What a withdrawal reaches
+
+Withdrawing an input (`withdraw_input`) or a record (`withdraw_record`) changes no record that cites it.
+Every read instead works out, from the citations as they are now, whether each derived record still rests on
+what it cited, on both stores. Nothing is stored, so a withdrawal shows at once and nothing goes stale.
+
+| `support.status` | Meaning |
+| --- | --- |
+| `supported` | No cited source is withdrawn. Not shown; the record reads as before. |
+| `partly_withdrawn` | Some support is gone and some is left: `withdrawn_sources` names what is gone and `remaining_sources` what is left. |
+| `support_withdrawn` | Everything it cited is withdrawn. `remaining_sources` is empty. |
+
+- **Chains.** A cited record counts as withdrawn when it was withdrawn itself or when everything it rests on is,
+  and as partly withdrawn (`partly_withdrawn_sources`) when its own support is. So a record citing a record that
+  cites a withdrawn input is reached too.
+- **Records** (observations, decisions, feedback, outcomes, improvement proposals). `get_context` lists an
+  affected record with `affected_by_withdrawal: true`, its `support`, its ID, kind, domain and citations, and
+  `content_withheld: true`: its text may quote what was withdrawn, so it is not served, and a topic search no
+  longer finds it. Ask for it by its ID, or ask for the withdrawn source's ID to list every record it reached.
+  If what remains still supports the fact, save it again as a new record citing only the remaining sources.
+- **Claims.** `query_domain` lists an affected claim under `gaps` with `affected_by_withdrawal`, its `support`
+  and `content_withheld`, never its value. `get_context` returns that entry for the claim's ID or the withdrawn
+  source's ID.
+- **Proposed claim changes.** One whose evidence, or whose claim's support, was withdrawn is listed under
+  `proposed_affected` with its `support` (with `of_claim` when it is the claim's support that went),
+  `can_accept: false` and no changes. It cannot be accepted.
+- **Which content stays readable** is decided in one place, `withdrawn_support.shows_content`. It withholds the
+  content of every affected record, partly withdrawn included, because a derived text cannot show which of its
+  sources each sentence came from.
+- **PostgreSQL.** The reader's view keeps leaving affected records out of its state; it now also keeps their ID,
+  kind, domain and citations aside (never their content), so they are listed the same way as on Git. A record
+  that also cites a source the reader's role may not read stays out entirely. The write path does not reach an
+  affected record there, so `correct_record` and `withdraw_record` cannot change one; the operator purge
+  (`purge_withdrawn`) still erases records and claims resting on withdrawn sources, as before.
+
 ## Evolution: claims, contracts and reviewed promotion
 
 The implemented candidate connects grounded claims, automatic nomination of useful domain changes, durable extraction/reconciliation/drafting jobs, discoverable versioned contracts, and reviewed promotion with migration and rollback.
@@ -150,10 +185,11 @@ is who wrote it: always an agent or app, never the user. `approval` is whose say
   as `explicit` if it was a protected correction and as `none` otherwise. `protected` is still written on
   each version, derived from the level, for older readers. Older corrections have no sources;
   [`relabel_claims`](#a-claims-earlier-versions-relabelling-and-retiring) restores them.
-- **Withdrawn words.** The user's cited words count as the claim's evidence: withdrawing them hides the
-  claim, and the PostgreSQL purge erases it, as with any withdrawn source.
+- **Withdrawn words.** The user's cited words count as the claim's evidence: withdrawing them takes the
+  claim out of the matches and lists it as affected (see [What a withdrawal reaches](#what-a-withdrawal-reaches)),
+  and the PostgreSQL purge erases it, as with any withdrawn source.
 
-A claim depends on every source it cites, an update's included: withdrawing one hides the claim, and the
+A claim depends on every source it cites, an update's included: withdrawing one lists the claim as affected instead of reading it, and the
 PostgreSQL purge erases it, as for any claim. Save it again from what remains if it should stay.
 
 ### Standing rules: a routine approved once

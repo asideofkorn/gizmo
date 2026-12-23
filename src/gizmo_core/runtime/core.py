@@ -1,5 +1,6 @@
 """Local, workspace-scoped capability layer shared by CLI and MCP."""
 import base64
+import copy
 from datetime import date, datetime, timezone
 import hashlib
 import json
@@ -26,6 +27,7 @@ from guidance import planning_query, task_guidance
 import recipe_domain
 import record_approval
 import source_trust
+import withdrawn_support
 import search_terms
 import task_domain
 import workspace_label
@@ -179,6 +181,15 @@ def _request(fields, **given):
     existed matches its receipt."""
     return {**{k: v for k, v in fields.items() if k not in ("trust", "provenance")},
             **{k: v for k, v in given.items() if v is not None}}
+
+
+def _with_events(state, events):
+    """The same snapshot with only these Core records, for reads. Never written back."""
+    if len(events) == len(state.get("events", {})):
+        return state
+    view = copy.copy(state)
+    view["events"] = events
+    return view
 
 
 def _source_ref(value):
@@ -382,6 +393,10 @@ class Core:
             raise ValueError("Use limit 1–100 and a nonnegative offset.")
         domain = _domain(domain)
         revision, state = self.store.read()
+        # Records resting on withdrawn sources are listed as affected, never read: every reader below sees only
+        # the readable ones (withdrawn_support).
+        readable, affected = withdrawn_support.split(state)
+        state = _with_events(state, readable)
         # Exact contract queries use query_domain. This bridge lets ordinary discovery/search
         # find those records without treating legacy notes as validated contract instances.
         evolution = self._evolution() if self._has_evolution() else None
@@ -405,6 +420,14 @@ class Core:
                                            for row in view.get("matches", []))
                     evolved_matches.extend({**row, "kind": "evolution_claim", "domain_status": "provisional"}
                                            for row in view.get("provisional", []))
+                    # A claim or proposed change a withdrawal reached, asked for by its ID or by the withdrawn source.
+                    asked = query.strip()
+                    evolved_matches.extend(
+                        {**row, "kind": "evolution_claim" if "proposal_id" not in row else "claim_proposal",
+                         "domain": candidate, "domain_status": "affected_by_withdrawal"}
+                        for row in [*view.get("gaps", []), *view.get("proposed_affected", [])] if page_offset == 0
+                        and row.get("affected_by_withdrawal") and asked in (
+                            row.get("claim_id"), row.get("proposal_id"), *row["support"]["withdrawn_sources"]))
                     following = view.get("next_offset")
                     if following is None:
                         break
@@ -479,9 +502,19 @@ class Core:
             return {"revision": revision, "status": "candidates",
                     "matches": [record_approval.read_event(record, state)], "domain_errors": errors,
                     "capabilities": self._capabilities()}
+        stub = affected.get(query.strip())
+        if stub is not None and domain in ("all", _domain(stub.get("domain", "general"))):
+            return {"revision": revision, "status": "candidates", "matches": [stub], "domain_errors": errors,
+                    "capabilities": self._capabilities()}
         tomb = state.get("withdrawn_records", {}).get(query.strip())
         if tomb:
             matches.append({k: v for k, v in tomb.items() if k not in ("operations",)})
+        if query.strip() in withdrawn_support.withdrawn_ids(state):
+            # What withdrawing it reached: every record that cites it, listed without its content.
+            matches.extend(row for _, row in sorted(affected.items())
+                           if domain in ("all", _domain(row.get("domain", "general")))
+                           and (query.strip() in row["support"].get("withdrawn_sources", ())
+                                or query.strip() in row.get("sources", ())))
         linked = {(row["domain"], row["source_id"]) for row in matches}
         query_terms = _terms(query)
         topic = query_terms - GENERIC_TERMS or query_terms

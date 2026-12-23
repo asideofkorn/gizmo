@@ -30,6 +30,7 @@ import test_claim_history
 import test_claim_updates
 import test_standing_approval
 import test_source_trust
+import test_withdrawn_support
 from store import Conflict
 
 
@@ -232,6 +233,13 @@ class PostgresTrustStandingEvidenceTable(PostgreSQLFixture, test_source_trust.St
 
 class PostgresTrustReadTable(PostgreSQLFixture, test_source_trust.ReadTable):
     pass
+
+
+# Every store-backed class in the withdrawal tests runs here too.
+for _name, _base in sorted(vars(test_withdrawn_support).items()):
+    if isinstance(_base, type) and issubclass(_base, test_withdrawn_support.Fixture) and issubclass(_base, unittest.TestCase):
+        globals()['PostgresWithdrawn' + _name] = type('PostgresWithdrawn' + _name, (PostgreSQLFixture, _base),
+                                                      {'__module__': __name__})
 
 
 class PostgresEvolutionTests(PostgreSQLFixture, EvolutionTests):

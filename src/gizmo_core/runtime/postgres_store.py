@@ -389,6 +389,40 @@ class PostgresStore:
                 return frozenset(denied)
             denied=following
 
+    def _restricted(self, conn):
+        return read_session.memo('restricted', (str(self.root),self.workspace,self.role), lambda: self._restricted_uncached(conn))
+
+    def _restricted_uncached(self, conn):
+        """Sources this role may not read for a reason other than withdrawal, and what references them."""
+        rows=conn.execute('SELECT source_id,withdrawn,allowed_roles,metadata FROM gizmo_pg_sources WHERE workspace=%s', (self.workspace,)).fetchall()
+        restricted={key for key,withdrawn,roles,metadata in rows if not withdrawn and self.role not in roles}
+        references={key:_refs(metadata) for key,_,_,metadata in rows}
+        while True:
+            following=restricted | {key for key,refs in references.items() if refs & restricted}
+            if following==restricted:
+                return frozenset(restricted)
+            restricted=following
+
+    @staticmethod
+    def _withheld(raw, filtered, restricted):
+        """Core records the reader's view leaves out only because they rest on withdrawn sources: their identity
+        and citations, never their content, so readers can list them as affected (see withdrawn_support). A record
+        that also rests on a source this role may not read stays out entirely."""
+        events, kept = raw.get('events') or {}, filtered.get('events') or {}
+        if len(events) == len(kept):
+            return {}
+        deps = {key: _refs(row) - {key} for key, row in events.items()}
+        blocked = set(restricted)
+        while True:
+            following = blocked | {key for key, found in deps.items() if found & blocked}
+            if following == blocked:
+                break
+            blocked = following
+        return {key: {**{field: row[field] for field in ('source_id', 'domain', 'kind', 'superseded_by', 'supersedes')
+                         if field in row},
+                      'sources': [source for source in row.get('sources') or [] if isinstance(source, str)]}
+                for key, row in events.items() if key not in kept and key not in blocked}
+
     def _path_bindings(self, conn):
         return read_session.memo('path_bindings', (str(self.root),self.workspace), lambda: self._path_bindings_uncached(conn))
 
@@ -512,6 +546,7 @@ class PostgresStore:
             # the candidate which supplies the authorization dependency. Public
             # Evolution reads revalidate every binding against current Core.
             state = raw_state if self.scope == 'evolution' else self._filter(raw_state, self._denied(conn))
+            withheld = {} if self.scope == 'evolution' else self._withheld(raw_state, state, self._restricted(conn))
             receipt_rows = conn.execute('SELECT operation_id,fingerprint,revision,parent,result,withdrawn_by FROM gizmo_pg_receipts '
                                        'WHERE workspace=%s AND scope=%s', (self.workspace,self.scope)).fetchall()
             receipts = {key:{'fingerprint':fp,'revision':rev,'parent':parent,'result':result,
@@ -522,7 +557,10 @@ class PostgresStore:
                 raise _raced('Workspace changed while loading; retry.')
         if self.scope == 'evolution' and (type(state.get('evolution_format',1)) is not int or state.get('evolution_format',1) not in range(1,6)):
             raise Conflict('Unsupported evolution workspace format.')
-        return revision, revision, PostgresSnapshot(self,revision,state,seq), receipts
+        snapshot = PostgresSnapshot(self,revision,state,seq)
+        # Never a state key: it is not a collection and must never be written back.
+        snapshot.withheld_records = withheld
+        return revision, revision, snapshot, receipts
 
     @staticmethod
     def _input_terms_entry(state, row):
