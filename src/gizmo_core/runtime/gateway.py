@@ -27,6 +27,7 @@ from core_version import BUILD, DESCRIPTION, VERSION
 from store import _REF
 from tool_annotations import mutation_annotations, read_annotations
 from work import Coordinator
+import workspace_label
 
 
 WORK_TOOLS = ("list_work", "claim_work", "get_work_context", "checkpoint_work", "submit_result", "report_blocker")
@@ -387,8 +388,13 @@ def _finish_server(server, root, version, profile):
 
 
 def build_server(root, writable, can_execute, worker_id=None, client_label="cli", file_roots=None,
-                 evolution_worker_id=None, repair_reviewer=False, can_review=None, unattended=False):
+                 evolution_worker_id=None, repair_reviewer=False, can_review=None, unattended=False,
+                 label=None, server_name=None, default_workspace=False):
     """file_roots: folders capture_file may read by path. Only the local stdio connection passes them.
+
+    label, server_name and default_workspace: operator configuration naming this workspace to agents, and
+    marking it as the device's default (workspace_label); the general Core profile uses them. With none of
+    them, the server is exactly as without them.
 
     can_execute enables execute_operation for confirmed proposals. can_review (default: can_execute)
     adds the operator's evolution review tools; the apply profile sets it False. unattended is for
@@ -396,8 +402,14 @@ def build_server(root, writable, can_execute, worker_id=None, client_label="cli"
     create or remove a standing rule. It may apply a rule the user already approved."""
     if can_review is None:
         can_review = can_execute
+    label, server_name = workspace_label.check_label(label), workspace_label.check_server_name(server_name)
+    default_workspace = workspace_label.check_default(default_workspace)
     if can_review and not can_execute:
         raise ValueError("Review tools require an execution-enabled profile.")
+    if ((label is not None or server_name != workspace_label.DEFAULT_SERVER_NAME or default_workspace)
+            and (worker_id or evolution_worker_id)):
+        raise ValueError("--label, --server-name and --default-workspace are for a Core workspace server, not a "
+                         "worker profile.")
     if repair_reviewer and not evolution_worker_id:raise ValueError('Repair review requires an evolution worker identity.')
     if unattended and not writable:
         raise ValueError("The unattended profile is a write profile.")
@@ -433,7 +445,7 @@ def build_server(root, writable, can_execute, worker_id=None, client_label="cli"
         server.call_log = log
         return _finish_server(server, root, VERSION, _profile(writable, can_execute, worker_id or evolution_worker_id))
     core = Core(root, writable=writable, can_execute=can_execute, file_roots=file_roots, can_review=can_review,
-                unattended=unattended)
+                unattended=unattended, label=label, default_workspace=default_workspace)
     server = FastMCP("gizmo-core", log_level="CRITICAL", instructions=(
         "When a task involves workspace information, start with discover(task=<user intent>, "
         "domain=<domain if known>). Follow its steps and reference IDs. "
@@ -497,6 +509,15 @@ def build_server(root, writable, can_execute, worker_id=None, client_label="cli"
         server.add_tool(_instrument(getattr(ontology, name), name, log, server,
             client_label=client_label, content_free=True), name=name, structured_output=True,
             annotations=annotations)
+    # Operator-set naming (workspace_label): sentences before the instructions and the workspace's label on
+    # every refusal. Nothing here changes which tools are served or what they may do.
+    server._mcp_server.name = server_name
+    if label is not None or default_workspace:
+        server._mcp_server.instructions = (workspace_label.instructions(root, label, default_workspace)
+                                           + server._mcp_server.instructions)
+    if label is not None:
+        for tool in server._tool_manager._tools.values():
+            tool.fn = workspace_label.name_refusals(tool.fn, label)
     server.call_log = log
     return _finish_server(server, root, VERSION, profile)
 
@@ -516,6 +537,12 @@ def main():
                         "approval or create or remove a rule. Requires --write.")
     parser.add_argument("--evolution-worker-id", help="Select the evolution-work-only profile; no promotion authority.")
     parser.add_argument("--repair-reviewer", action="store_true", help="Grant only independent repair-review application to this evolution worker; no contract promotion.")
+    parser.add_argument("--label", help="A short name for this workspace (one word, such as Work), shown to agents in the "
+                        "server's instructions, discover, write answers and refusals.")
+    parser.add_argument("--server-name", help="The MCP server name clients see (default gizmo-core).")
+    parser.add_argument("--default-workspace", action="store_true", help="Mark this locally served workspace as "
+                        "this device's default: agents are told to save here unless the user explicitly names "
+                        "another connected Gizmo workspace. Guidance, not enforcement. Not for serve-http.")
     parser.add_argument("--file-root", type=Path, action="append",
                         help="A folder capture_file may read by path (repeatable). Defaults to the home folder.")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -581,6 +608,11 @@ def main():
         parser.error("--execute requires --write")
     if args.unattended and not args.write:
         parser.error("--unattended requires --write")
+    try:
+        workspace_label.check_label(args.label)
+        workspace_label.check_server_name(args.server_name)
+    except ValueError as exc:
+        parser.error(str(exc))
     executes = args.execute or args.apply  # --execute includes everything --apply grants
     if args.command == "call" and not isinstance(args.arguments, dict):
         parser.error("Expected a JSON object for the tool arguments.")
@@ -625,6 +657,8 @@ def main():
             print(json.dumps(report))
             return
         if args.command == "serve-http":
+            if args.default_workspace:
+                parser.error("--default-workspace is for the workspace this device serves locally, not serve-http")
             if (args.write or args.execute or args.apply or args.unattended or args.worker_id or args.evolution_worker_id
                     or args.file_root):
                 parser.error("serve-http takes no profile flags or file roots: each token's scope selects the "
@@ -644,7 +678,8 @@ def main():
 
             def child():
                 server = build_server(args.workspace, args.write, executes, can_review=args.execute,
-                                      unattended=args.unattended)
+                                      unattended=args.unattended, label=args.label, server_name=args.server_name,
+                                      default_workspace=args.default_workspace)
                 _emit({"event": "start", "workspace": workspace_id(args.workspace), "profile": profile,
                        "version": DESCRIPTION, "mode": "serve-socket"})
                 server.call_log.write({"event": "start", "mode": "serve-socket"})
@@ -658,7 +693,8 @@ def main():
         server = build_server(args.workspace, args.write, executes, args.worker_id, can_review=args.execute,
                               file_roots=(args.file_root or [Path.home()]) if args.write else None,
                               evolution_worker_id=args.evolution_worker_id, repair_reviewer=args.repair_reviewer,
-                              unattended=args.unattended)
+                              unattended=args.unattended, label=args.label, server_name=args.server_name,
+                              default_workspace=args.default_workspace)
         profile = _profile(args.write, executes, args.worker_id or args.evolution_worker_id, args.execute, args.unattended)
         _emit({"event": "start", "workspace": workspace_id(args.workspace), "profile": profile,
                "version": DESCRIPTION, "mode": args.command})
