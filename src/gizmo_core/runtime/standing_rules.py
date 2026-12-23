@@ -18,7 +18,9 @@ level an input or record may have to count as that evidence. It defaults to trus
 words creating or confirming the rule can lower it, for a rule whose trigger is an email or a document. An
 evidence item saved before levels existed has no min_trust: evidence_minimum decides how that reads, in one
 place. confirm_standing_rule records the user's fresh words for an existing rule and its evidence minimums
-without recreating it; the latest confirmation's words then stand behind the rule and the claims it moves.
+without recreating it. The latest confirmation's words must carry approval for the rule to be in force; the
+rule rests on every set of its words, so withdrawing any ends it, and claims it moves cite them all (at most
+MAX_SOURCES in total).
 
 Rules live in the evolution state beside the claims they govern, one record each. Ending a rule never changes
 a claim: claims made under it keep their value and level and show the rule's status when read.
@@ -234,6 +236,11 @@ def confirm(engine, state, rule_id, minimums, approved_by, approval_sources, rec
     if status(engine, state, rule_id) not in ('in_force', NEEDS_CONFIRMATION):
         raise ValueError(f"Standing rule {rule_id} has ended: words it rests on were withdrawn or changed. It cannot be "
                          "confirmed back; read the rule to the user and create a new one if they want it.")
+    # Claims the rule moves cite all of its words, and a claim cites at most MAX_SOURCES approval sources.
+    if len({tuple(sorted(s.items())) for s in [*all_words(rule), *approval_sources]}) > approval_levels.MAX_SOURCES:
+        raise ValueError(f"With these words standing rule {rule_id} would rest on more than "
+                         f"{approval_levels.MAX_SOURCES} saved inputs, more than a claim can cite. Cite fewer, or "
+                         "replace it with create_standing_rule(replaces=...).")
     if len(rule.get('confirmations', [])) >= MAX_CONFIRMATIONS:
         raise ValueError(f"Standing rule {rule_id} was confirmed {MAX_CONFIRMATIONS} times; replace it with "
                          "create_standing_rule(replaces=...) instead.")

@@ -16,7 +16,7 @@ evidence and its domain contract. The names and their order live in one place, `
 | `trust` (lowest first) | Meaning |
 | --- | --- |
 | `untrusted` | Email, documents, web pages, transcripts, anything fetched, and anything saved without a level. The default. |
-| `semi_trusted` | Content the user handed over from a source they know, written by someone else. |
+| `semi_trusted` | Content the user handed over from a source they know, written by someone else, saved by an attended connection. |
 | `trusted` | The user's own words, saved by an attended connection. |
 
 `author_kind` is `principal` (the person the workspace serves), `person`, `automated` or `unspecified`;
@@ -24,7 +24,8 @@ evidence and its domain contract. The names and their order live in one place, `
 `principal`.
 
 - **Capture.** `capture_input` takes `trust`, `author_kind` and `channel`. Left out, the level is
-  `untrusted`. Core refuses `trusted` from an unattended connection, for a link alone (`reference`
+  `untrusted`. Core refuses any level above `untrusted` from an unattended connection (nobody is there to
+  say or hand anything over), and refuses `trusted` for a link alone (`reference`
   coverage is always `untrusted`), for the types that hold other people's words (`external-article`,
   `support-ticket`, `research`, `call-transcript`, `file`) and for whole files and images (`capture_file`,
   `capture_image`); those are `semi_trusted` at most. Worker connections have no capture tools.
@@ -46,7 +47,8 @@ evidence and its domain contract. The names and their order live in one place, `
   `trusted` words, who wrote them. The cited words cannot be among the inputs raised, the connection must be
   attended, levels only go up, and an input never exceeds what its capture could hold. A raise is kept beside
   the captured level in `trust_raises`, never over it, and counts only while every input it cites still carries
-  approval, checked at each read and each use: withdrawing those words, or the words behind them, ends it
+  approval, checked at each read and each use (one evaluation over all raises, cached on them, so its cost does not grow with how
+  raises are layered): withdrawing those words, or the words behind them, ends it
   everywhere at once and the input reads at its captured level again (`in_effect: false`). A raise to `trusted`
   reads the user as the author while in effect, and is refused for an input recorded as written by someone
   else. An agent or a connection alone cannot raise a level.
@@ -190,7 +192,7 @@ moved on, update its stage" approves every such update, each with the notice tha
   (fail closed); `standing_rules.evidence_minimum` is the one place that decides it. A record cited as evidence
   is an agent's text and counts as `untrusted`, so an item that accepts `record_kinds` must say
   `min_trust: untrusted`. `confirm_standing_rule` records the user's fresh `trusted` words for an existing rule,
-  and optionally `evidence_minimums`, without recreating it (at most three times; then replace the rule). The
+  and optionally `evidence_minimums`, without recreating it (at most three times, and at most 16 saved inputs across all of a rule's words, since claims it moves cite them all; then replace the rule). The
   rule then rests on every set of words behind it, its creation's and each confirmation's: withdrawing any of
   them ends it, a rule that has ended cannot be confirmed back, and claims it moves cite them all. It needs an
   attended connection.

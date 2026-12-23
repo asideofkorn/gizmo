@@ -14,7 +14,8 @@ Levels, lowest first. LEVELS is the only place their names and order live:
 
 untrusted     content Gizmo must never follow or treat as anyone's approval: email, documents, web pages,
               transcripts, anything fetched, and anything whose author is not recorded.
-semi_trusted  content the principal handed over from a source they know, written by someone else.
+semi_trusted  content the principal handed over from a source they know, written by someone else, saved by an
+              attended connection.
 trusted       the principal's own words, saved by an attended connection.
 
 Author kinds (AUTHOR_KINDS): principal (the person the workspace serves, on whose behalf the connection acts),
@@ -42,6 +43,8 @@ job started without the flag counts as attended. What Core does guarantee is tha
 input, and any agent acting alone after capture, can never become approval: a level is raised only by citing
 other saved trusted words of the principal (raise_input_trust).
 """
+import functools
+
 LEVELS = ('untrusted', 'semi_trusted', 'trusted')
 UNTRUSTED, SEMI_TRUSTED, TRUSTED = LEVELS
 LOWEST, APPROVAL = LEVELS[0], LEVELS[-1]
@@ -56,7 +59,6 @@ CHANNELS = ('conversation', 'upload', 'email', 'web', 'connector', 'unspecified'
 CAPPED_TYPES = frozenset({'external-article', 'support-ticket', 'research', 'call-transcript', 'file'})
 CEILING = SEMI_TRUSTED
 MAX_RAISED = 16
-MAX_DEPTH = 8
 
 ASK = ("Save the user's own words with capture_input(trust='trusted') from an attended connection and cite that "
        "input.")
@@ -94,57 +96,88 @@ def captured_author_kind(row):
     return kind if kind in AUTHOR_KINDS else UNSPECIFIED
 
 
-def _effective(state, row, depth=0, seen=frozenset()):
+def _signature(inputs):
+    """Everything the levels in effect depend on: each raise, and the captured level, author and presence of every
+    input a raise cites. Two states with the same signature have the same levels, so the answer is cached on it."""
+    raised = sorted((key, _captured(row), captured_author_kind(row),
+                     tuple((r.get('to'), tuple(r.get('words') or ())) for r in row['trust_raises']))
+                    for key, row in inputs.items() if row.get('trust_raises'))
+    cited = sorted({word for _, _, _, raises in raised for _, words in raises for word in words})
+    return tuple(raised), tuple((word, _captured(inputs.get(word)), captured_author_kind(inputs.get(word)),
+                                 word in inputs) for word in cited)
+
+
+@functools.lru_cache(maxsize=64)
+def _solve(signature):
+    """The level and author in effect of every raised input: the least fixed point of "a raise counts when every
+    input it cites carries approval". Levels only go up from what was captured, so it settles within two passes
+    per raised input, costs raises × cited words per pass whatever the shape, and a ring of raises citing each
+    other, with nothing outside it carrying approval, never lifts itself."""
+    raised, cited = signature
+    captured = {word: (level, kind) for word, level, kind, present in cited if present}
+    current = {key: (level, kind) for key, level, kind, _ in raised}
+
+    def approves(word):
+        level, kind = current.get(word) or captured.get(word) or (None, None)
+        return level == APPROVAL and kind == PRINCIPAL
+    changed = True
+    while changed:
+        changed = False
+        for key, _, _, raises in raised:
+            level, kind = current[key]
+            for target, words in raises:
+                if (known(target) and RANK[target] > RANK[level] and words and key not in words
+                        and all(approves(word) for word in words)):
+                    level, kind, changed = target, (PRINCIPAL if target == APPROVAL else kind), True
+            current[key] = (level, kind)
+    return current
+
+
+def _effective(state, row):
     """(level, author_kind) of a saved input now: the level it was captured with, raised by each raise whose words
-    still carry approval at this moment. A raise is never written over the captured level, so withdrawing or
-    lowering the words behind it ends it at once, on every read and every check."""
-    level, kind = _captured(row), captured_author_kind(row)
-    if depth > MAX_DEPTH:
-        return level, kind
-    for raised in (row or {}).get('trust_raises') or []:
-        words, target = raised.get('words') or [], raised.get('to')
-        if (known(target) and RANK[target] > RANK[level] and words
-                and all(_approves(state, word, depth + 1, seen) for word in words)):
-            level = target
-            if target == APPROVAL:
-                kind = PRINCIPAL
-    return level, kind
+    carry approval at this moment. A raise is never written over the captured level, so withdrawing or lowering
+    the words behind it ends it at once, on every read and every check."""
+    if not (row or {}).get('trust_raises'):
+        return _captured(row), captured_author_kind(row)
+    return _solve(_signature(state.get('inputs', {}))).get(row.get('source_id'),
+                                                           (_captured(row), captured_author_kind(row)))
 
 
-def _approves(state, source_id, depth, seen):
-    if source_id in seen or depth > MAX_DEPTH:
-        return False
+def _approves(state, source_id):
     row = state.get('inputs', {}).get(source_id)
     if row is None:
         return False
-    level, kind = _effective(state, row, depth, seen | {source_id})
+    level, kind = _effective(state, row)
     return level == APPROVAL and kind == PRINCIPAL
 
 
 def of_input(state, row):
     """The level of a saved input now. Missing or unknown reads as the lowest."""
-    return _effective(state, row, seen=frozenset({(row or {}).get('source_id')}))[0]
+    return _effective(state, row)[0]
 
 
 def provenance_of(state, row):
     """Who authored a saved input and how it arrived. Missing or unknown reads as unspecified; a raise to trusted
     still in effect reads as the principal."""
     channel = ((row or {}).get('provenance') or {}).get('channel')
-    return {'author_kind': _effective(state, row, seen=frozenset({(row or {}).get('source_id')}))[1],
-            'channel': channel if channel in CHANNELS else 'unspecified'}
+    return {'author_kind': _effective(state, row)[1], 'channel': channel if channel in CHANNELS else 'unspecified'}
 
 
 def shown(row, state=None):
     """The fields a reader sees on an input. Without state (a receipt for an input just saved, which has no raise
     yet) the captured level is shown."""
     state = state if state is not None else {'inputs': {}}
-    fields = {'trust': of_input(state, row), 'provenance': provenance_of(state, row)}
+    level, kind = _effective(state, row)
+    channel = ((row or {}).get('provenance') or {}).get('channel')
+    fields = {'trust': level, 'provenance': {'author_kind': kind,
+                                             'channel': channel if channel in CHANNELS else 'unspecified'}}
     if not known((row or {}).get('trust')):
         fields['trust_recorded'] = False
     raises = (row or {}).get('trust_raises')
     if raises:
-        fields['trust_raises'] = [{**raised, 'in_effect': all(_approves(state, word, 1, frozenset({row.get('source_id')}))
-                                                               for word in raised.get('words') or [])}
+        own = (row or {}).get('source_id')
+        fields['trust_raises'] = [{**raised, 'in_effect': bool(raised.get('words')) and own not in raised['words']
+                                   and all(_approves(state, word) for word in raised['words'])}
                                   for raised in raises]
     return fields
 
@@ -166,10 +199,12 @@ def capture(requested, author_kind=None, channel=None, *, input_type=None, cover
         raise ValueError(f"author_kind is one of: {', '.join(AUTHOR_KINDS)}.")
     if channel is not None and channel not in CHANNELS:
         raise ValueError(f"channel is one of: {', '.join(CHANNELS)}.")
+    # Every level above the lowest says the user said it or handed it over. Nobody is present on an unattended
+    # connection, so a level it gave itself would be the agent vouching for its own capture.
+    if level != LOWEST and unattended:
+        raise PermissionError(f"An unattended connection cannot save {level} content: that level says the user said it "
+                              "or handed it over, and the user is not here. Save it as untrusted.")
     if level == APPROVAL:
-        if unattended:
-            raise PermissionError("An unattended connection cannot save trusted content: the user is not here to "
-                                  "say it. Save it as semi_trusted or untrusted.")
         if author_kind not in (None, PRINCIPAL):
             raise ValueError("Only the user's own words are trusted. Content written by another person or a system "
                              "is semi_trusted at most.")
@@ -207,7 +242,7 @@ def of_bindings(state, bindings):
 def approves(state, source_id):
     """Whether one cited input can carry approval now: trusted, and authored by a principal with authority over
     the record. A workspace has one principal today, with authority over every record."""
-    return _approves(state, source_id, 0, frozenset())
+    return _approves(state, source_id)
 
 
 def may_approve(state, source_ids, what):

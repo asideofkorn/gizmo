@@ -1424,6 +1424,10 @@ class Core:
                 row.setdefault("trust_raises", []).append({
                     "from": current, "to": trust, "words": list(approval_sources), "approved_by": approved_by,
                     "operation_id": operation_id, "raised_at": _today()})
+                # Reads decide what is in effect; the write reports only what a read will show.
+                if source_trust.of_input(state, row) != trust:
+                    raise ValueError(f"Raising {source_id} would not take effect: the cited words do not carry "
+                                     "approval as reads evaluate them. Nothing was saved.")
                 raised.append({"source_id": source_id, "from": current, "to": trust})
             return {"status": "raised", "raised": raised, **approval}
         return self._write(operation_id, payload, expected_revision, apply)

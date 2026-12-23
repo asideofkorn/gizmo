@@ -50,8 +50,8 @@ DESCRIPTIONS = {
     ),
     "get_context": (
         "Find matching workspace records. Input matches carry passages (line number and text) and "
-        "matched_terms/missing_terms. Every input and record shows its trust level (untrusted, semi_trusted, "
-        "trusted); a record or claim reads as the lowest level it cites. Status partial means no record matched every topic term: report "
+        "matched_terms/missing_terms. Every input shows its trust level (untrusted, semi_trusted, "
+        "trusted); a record or claim is an agent's text and shows cited_trust, the lowest level it cites. Status partial means no record matched every topic term: report "
         "the miss instead of substituting a near match. To read a saved input in full, use its exact "
         'receipt source_id as query and domain="inputs". Label excerpts and passages as such.'
     ),

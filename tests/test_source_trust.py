@@ -117,11 +117,20 @@ class CaptureTable(Fixture, unittest.TestCase):
         for level in LEVELS:
             with self.subTest('attended', level=level):
                 self.assertEqual(self.level_of(self.save(trust=level, core=self.attended)), level)
-        with self.subTest('unattended', level='trusted'):
-            self.assertIn('unattended', self.unchanged(lambda: self.save(trust='trusted', core=self.unattended_core)))
-        for level in ('semi_trusted', 'untrusted'):
-            with self.subTest('unattended', level=level):
-                self.assertEqual(self.level_of(self.save(trust=level, core=self.unattended_core)), level)
+        # Above untrusted every level says the user said it or handed it over: never from an unattended run.
+        core = self.unattended_core
+        for level in ('trusted', 'semi_trusted'):
+            with self.subTest('unattended capture_input', level=level):
+                self.assertIn('unattended', self.unchanged(lambda: self.save(trust=level, core=core)))
+            with self.subTest('unattended capture_file', level=level):
+                self.unchanged(lambda: core.capture_file(self.op(), self.head(), content='a,b\n1,2\n', filename='f.csv',
+                                                         trust=level))
+            with self.subTest('unattended capture_image', level=level):
+                self.unchanged(lambda: core.capture_image(self.op(), self.head(), 'image/png', data_base64='AA==',
+                                                          trust=level))
+        with self.subTest('unattended', level='untrusted'):
+            self.assertEqual(self.level_of(self.save(trust='untrusted', core=core)), 'untrusted')
+            self.assertEqual(self.level_of(self.save(core=core)), 'untrusted')
         # A worker connection has no capture tools at all.
         import gateway
         worker = gateway.build_server(self.root, False, False, evolution_worker_id='fixture-worker')
@@ -634,6 +643,111 @@ class NextRound(Fixture, unittest.TestCase):
         fresh = self.words('trusted')
         self.unchanged(lambda: self.agent.confirm_standing_rule(self.op(), rule, expected_revision=self.rev(),
                                                                 evidence_minimums={'notice': 'trusted'}, **fresh))
+
+
+class SecondReview(Fixture, unittest.TestCase):
+    """The second adversarial review's findings, one test per class of mistake."""
+
+    def raise_(self, target, level, words):
+        return self.attended.raise_input_trust(self.op(), [target['source_id']], level, expected_revision=self.head(),
+                                               **self.ids(words))['result']
+
+    def level(self, source):
+        return self.core.get_context(source['source_id'], domain='inputs')['matches'][0]['trust']
+
+    def test_reading_levels_costs_raises_times_words_whatever_their_shape(self):
+        """Class: a read-time evaluation over a graph that callers build. Wide, deep and cyclic shapes all stay cheap."""
+        import time
+        source_trust._solve.cache_clear()
+        width, depth = 16, 10
+        inputs = {f'w0-{n}': {'source_id': f'w0-{n}', 'trust': 'trusted', 'provenance': {'author_kind': 'principal'}}
+                  for n in range(width)}
+        for layer in range(1, depth + 1):
+            for n in range(width):
+                key = f'w{layer}-{n}'
+                inputs[key] = {'source_id': key, 'trust': 'untrusted', 'trust_raises': [
+                    {'to': 'trusted', 'words': [f'w{layer - 1}-{m}' for m in range(width)]}]}
+        ring = {f'r{n}': {'source_id': f'r{n}', 'trust': 'untrusted', 'trust_raises': [
+            {'to': 'trusted', 'words': [f'r{(n + 1) % width}']}]} for n in range(width)}
+        state = {'inputs': {**inputs, **ring}}
+        started = time.perf_counter()
+        self.assertEqual(source_trust.of_input(state, inputs[f'w{depth}-0']), 'trusted')
+        self.assertEqual(source_trust.of_input(state, ring['r0']), 'untrusted')
+        self.assertLess(time.perf_counter() - started, 1.0)
+        # Withdrawing the root layer drops every layer above it.
+        del state['inputs']['w0-3']
+        self.assertEqual(source_trust.of_input(state, inputs[f'w{depth}-0']), 'untrusted')
+
+    def test_an_unattended_run_cannot_mint_the_evidence_level_a_rule_asks_for(self):
+        """Class: a level an agent declares alone. Only untrusted can come from nobody present."""
+        claim = self.loan()
+        rule = self.rule(evidence=[{'name': 'notice', 'description': "The library's notice", 'input_types': ['observation'],
+                                    'author': 'Library desk', 'min_trust': 'semi_trusted'}])
+        self.unchanged(lambda: self.save('Your copy is ready.', trust='semi_trusted', author='Library desk',
+                                         core=self.unattended_core))
+        own = self.save('Your copy is ready.', author='Library desk', core=self.unattended_core)
+        self.unchanged(lambda: self.move(claim, rule, 'ready', own, engine=self.scheduled))
+
+    def test_every_accepted_raise_reads_as_raised(self):
+        """Class: a write reporting what reads will not show. A long chain of raises, each read back."""
+        previous = self.words('trusted')
+        for link in range(12):
+            with self.subTest(link=link):
+                target = self.unrecord(self.save(f'Fictional owner: link {link}.', trust='trusted'))
+                self.assertEqual(self.raise_(target, 'trusted', previous)['raised'][0]['to'], 'trusted')
+                self.assertEqual(self.level(target), 'trusted')
+                approval = {'approved_by': self.principal(), 'approval_sources': [target]}
+                self.assertTrue(source_trust.approves(self.core.store.read()[1], target['source_id']))
+                previous = approval
+
+    def many_words(self, count):
+        sources = [self.save(f'Fictional owner: yes {n}.', trust='trusted') for n in range(count)]
+        return {'approved_by': self.principal(), 'approval_sources': sources}
+
+    def test_a_rule_never_rests_on_more_words_than_a_claim_can_cite(self):
+        """Class: a union of cited lists passing a cap that another path enforces. The union is capped where it grows."""
+        claim = self.loan()
+        made = self.many_words(9)
+        rule = self.rule(approval=made, evidence=[{'name': 'notice', 'description': "The library's notice",
+                                                   'input_types': ['observation'], 'author': 'Library desk',
+                                                   'min_trust': 'untrusted'}])
+        too_many = self.many_words(8)
+        self.assertIn('more than 16', self.unchanged(lambda: self.agent.confirm_standing_rule(
+            self.op(), rule, expected_revision=self.rev(), **too_many)))
+        enough = self.many_words(7)
+        self.assertEqual(self.agent.confirm_standing_rule(self.op(), rule, expected_revision=self.rev(),
+                                                          **enough)['result']['status'], 'in_force')
+        moved = self.move(claim, rule, 'ready', self.save('Your copy is ready.', author='Library desk'))
+        self.assertEqual(moved['approval'], 'standing')
+        self.assertEqual(len(self.read(claim)['approval_sources']), 16)
+
+    def test_client_texts_promise_only_fields_their_paths_return(self):
+        """Class: a text a client reads naming a field a path does not return."""
+        import gizmo_core
+        import gateway
+        from pathlib import Path
+        runtime = Path(gizmo_core.RUNTIME)
+        worker = (runtime / 'skills/gizmo-worker/SKILL.md').read_text()
+        self.assertIn('Assignment evidence carries no trust level', worker)
+        found, = self.e._sources([self.source])
+        self.assertNotIn('trust', found)
+        # get_context: inputs show trust and provenance; records and claims show cited_trust, never trust.
+        self.assertIn('Every input shows its trust level', gateway.DESCRIPTIONS['get_context'])
+        self.assertIn('cited_trust', gateway.DESCRIPTIONS['get_context'])
+        source = self.save(trust='trusted')
+        shown = self.core.get_context(source['source_id'], domain='inputs')['matches'][0]
+        self.assertLessEqual({'trust', 'provenance'}, set(shown))
+        passage = self.core.get_input_passage(source['source_id'], source['revision'], 1, 1)
+        self.assertLessEqual({'trust', 'provenance'}, set(passage))
+        receipt = self.core.get_capture_receipt(self.core.store.read()[1]['inputs'][source['source_id']]['operation_id'])
+        self.assertLessEqual({'trust', 'provenance'}, set(receipt['receipt']['result']))
+        record = self.core.capture_observation(self.op(), 'library', 'Atlas', 'Fictional note.', [source['source_id']],
+                                               self.head())['result']['source_id']
+        shown = self.core.get_context(record)['matches'][0]
+        self.assertIn('cited_trust', shown); self.assertNotIn('trust', shown)
+        claim = self.loan(); read = self.read(claim)
+        self.assertIn('cited_trust', read); self.assertNotIn('trust', read)
+        self.assertTrue(all('trust' in item for item in read['evidence']))
 
 
 class ClientTextTests(unittest.TestCase):
