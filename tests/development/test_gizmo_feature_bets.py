@@ -24,8 +24,8 @@ SPECS = [{"title": f"Add the {name} tool", "specification": f"Add a `{name}` too
          for name in ("ping", "pong", "status")]
 DIGESTS = [hashlib.sha256(gft.spec_text(s).encode()).hexdigest() for s in SPECS]
 FEATURES = [gft.step_id(BET_ID, step, digest) for step, digest in enumerate(DIGESTS, 1)]
-UNREADABLE_NOTE = ("Feature lane: GitHub can't be read (check `gh auth status`); nothing is planned or built "
-                   "until it can")
+UNREADABLE_NOTE = ("Feature lane: a call to GitHub from this Mac failed (`gh auth status` shows the sign-in); no "
+                   "planner or builder session starts until GitHub can be read")
 NAMES = {gft.spec_text(s): name for s, name in zip(SPECS, ("ping", "pong", "status"))}
 
 
@@ -1096,22 +1096,22 @@ class Unreachable(Base):
         self.assertNotIn("github_unreadable", self.b.state())
 
 
-PREPARE_FAILURES = ("network_fetch", "network_clone", "pinned_missing", "pinned_changed", "local_git", "local_disk")
-NETWORK = ("network_fetch", "network_clone")  # only these are GitHub out of reach
+# Each way preparing a session's checkout can fail. A clone or fetch that fails counts as GitHub out of reach only
+# when GitHub also fails to answer a write-free call; when GitHub answers, the same failure is this machine's.
+PREPARE_FAILURES = ("fetch_github_silent", "clone_github_silent", "fetch_local", "clone_local", "pinned_missing",
+                    "pinned_changed", "local_git", "local_disk")
+NETWORK = ("fetch_github_silent", "clone_github_silent")  # only these are GitHub out of reach
+BUILDER_FAILURES = ("fetch_github_silent", "clone_github_silent", "fetch_local", "clone_local", "local_git",
+                    "local_disk")
 
 
-class PrepareFailures(Base):
-    """The real prepare_planner, with only Git (subprocess.run) faked, failing at each step, crossed with whether
-    GitHub's list of pull requests can be read. Only a failed clone or fetch from GitHub is GitHub out of reach;
-    every local fault fails the plan as it always has, with a note naming the bet, and the lane moves on."""
+class GitRouter:
+    """subprocess.run for the real fetch_source and prepare steps, failing as `kind` says."""
 
-    def setUp(self):
-        super().setUp()
-        self.b.prepare_planner = types.MethodType(gft.Builder.prepare_planner, self.b)
-        self.b.inputs[SOURCE] = saved()
-        self.kind = None
+    def __init__(self, builder):
+        self.b, self.kind, self.probes = builder, None, 0
 
-    def git(self, args, **kwargs):
+    def __call__(self, args, **kwargs):
         source, kind = self.b.folder / "source", self.kind
 
         def done(stdout=""):
@@ -1119,13 +1119,24 @@ class PrepareFailures(Base):
 
         if args[:2] == ["git", "--version"]:
             return done("git version 2")
-        if "fetch" in args:
-            if kind == "network_fetch":
+        if args[:2] == ["git", "ls-remote"]:  # the write-free call: answered unless GitHub is silent
+            self.probes += 1
+            self.assertWritesNothing(kwargs)
+            if kind in NETWORK:
                 raise subprocess.CalledProcessError(128, args, stderr="Could not resolve host")
+            return done("abc\trefs/heads/main\n")
+        if "fetch" in args:
+            if kind == "fetch_github_silent":
+                raise subprocess.CalledProcessError(128, args, stderr="Could not resolve host")
+            if kind == "fetch_local":
+                raise subprocess.CalledProcessError(
+                    128, args, stderr="cannot lock ref 'refs/remotes/origin/main': No space left on device")
             return done()
         if args[:3] == ["git", "clone", "-q"] and args[3].startswith("https://"):
-            if kind == "network_clone":
+            if kind == "clone_github_silent":
                 raise subprocess.CalledProcessError(128, args, stderr="Could not resolve host")
+            if kind == "clone_local":
+                raise subprocess.CalledProcessError(128, args, stderr="No space left on device")
             (source / ".git").mkdir(parents=True)
             return done()
         if "rev-parse" in args and "--verify" in args:
@@ -1137,17 +1148,59 @@ class PrepareFailures(Base):
         if "--no-hardlinks" in args:
             if kind == "local_disk":
                 raise OSError(28, "No space left on device")
-            Path(args[-1]).mkdir(parents=True)
+            Path(args[-1]).mkdir(parents=True, exist_ok=True)
             return done()
         if "checkout" in args:
             return done()
         raise AssertionError(f"unexpected command {args}")
 
+    @staticmethod
+    def assertWritesNothing(kwargs):
+        assert "cwd" not in kwargs and kwargs.get("timeout"), kwargs  # no clone to write into, and bounded
+
+
+class Prepared(Base):
+    """Shared set-up for the tables below: the real fetch_source, with only Git (subprocess.run) faked."""
+
+    def setUp(self):
+        super().setUp()
+        self.b.inputs[SOURCE] = saved()
+        self.router = GitRouter(self.b)
+
+    def run_lane(self, **kwargs):
+        with mock.patch("subprocess.run", side_effect=self.router):
+            return gft.run(self.b, **kwargs)
+
+    def ledger(self, name="plan-ledger"):
+        folder = self.b.folder / name
+        return sorted(p.name for p in folder.iterdir()) if folder.is_dir() else []
+
+    def builds(self):
+        return len([c for c in self.b.calls if c[0] == "builder"])
+
+    def days(self, n):
+        rows = [self.run_lane()]
+        for _ in range(n - 1):
+            self.next_day()
+            rows.append(self.run_lane())
+        return rows
+
+
+class PrepareFailures(Prepared):
+    """The real prepare_planner failing at each step, crossed with whether GitHub's list of pull requests can be
+    read. A failed clone or fetch is GitHub out of reach only when GitHub doesn't answer either; every local
+    fault, inside the fetch or not, fails the plan as it always has, with a note naming the bet, and the lane
+    moves on. While the list can't be read, no planner session starts at all, as the note says."""
+
+    def setUp(self):
+        super().setUp()
+        self.b.prepare_planner = types.MethodType(gft.Builder.prepare_planner, self.b)
+
     def start(self, kind, readable):
-        self.kind = kind
+        self.router.kind = kind
         self.approve()
         self.assertEqual(gft.approve(self.b, SOURCE)["event"], "approved")  # a single request waits behind the bet
-        if kind != "network_clone":
+        if not kind or not kind.startswith("clone"):
             (self.b.folder / "source" / ".git").mkdir(parents=True)
         if kind == "pinned_missing":
             self.b.bet_path(BET_ID).unlink()
@@ -1155,38 +1208,29 @@ class PrepareFailures(Base):
             self.b.bet_path(BET_ID).write_text(BET + "\nA later edit.\n")
         self.b.list_fails = not readable
 
-    def run_lane(self):
-        with mock.patch("subprocess.run", side_effect=self.git):
-            return gft.run(self.b)
-
-    def ledger(self):
-        folder = self.b.folder / "plan-ledger"
-        return sorted(p.name for p in folder.iterdir()) if folder.is_dir() else []
-
-    def builds(self):
-        return len([c for c in self.b.calls if c[0] == "prepare"])
-
     def test_each_prepare_failure_with_github_readable_or_not(self):
         for kind in PREPARE_FAILURES:
             for readable in (True, False):
                 with self.subTest(kind=kind, github_readable=readable):
                     self.setUp()
                     self.start(kind, readable)
-                    first = self.run_lane()
-                    for _ in range(4):
-                        self.next_day()
-                        self.run_lane()
+                    first = self.days(5)[0]
                     bet = self.bet()
                     unreadable_notes = self.b.notes.count(UNREADABLE_NOTE)
-                    if kind in NETWORK:
+                    self.assertNotIn(("planner", BET_ID), self.b.calls)
+                    if not readable:  # the list can't be read: no planner session is even prepared
+                        self.assertEqual((first["event"], bet["status"]), ("waiting_github", "approved"))
+                        self.assertEqual((self.ledger(), self.b.planner_sessions_today()), ([], 0))
+                        self.assertEqual((unreadable_notes, self.builds()), (1, 0))
+                    elif kind in NETWORK:
+                        step = kind.split("_")[0]
                         self.assertEqual((first["event"], first["reason"]),
-                                         ("waiting_github", f"git {kind.split('_')[1]} failed: CalledProcessError"))
+                                         ("waiting_github", f"git {step} failed and GitHub did not answer"))
                         self.assertEqual(bet["status"], "approved")
                         self.assertEqual(self.ledger(), [])  # no session started: no record, ever
                         self.assertEqual(self.b.planner_sessions_today(), 0)
                         self.assertEqual(unreadable_notes, 1)  # once for the whole stretch
                         self.assertEqual(self.builds(), 0)  # GitHub is out of reach for the builder too
-                        self.assertNotIn(("planner", BET_ID), self.b.calls)
                     else:
                         self.assertEqual((first["event"], first["outcome"]), ("planned", "plan_failed"))
                         self.assertTrue(first["reason"].startswith("exit prepare_failed: "), first)
@@ -1194,16 +1238,33 @@ class PrepareFailures(Base):
                         self.assertEqual(len(self.ledger()), 1)  # recorded, as a plan failure always was
                         self.assertIn(f"Bet {BET_ID}: plan failed; see feature/plan-ledger/{first['run']}",
                                       self.b.notes)
-                        self.assertNotIn(("planner", BET_ID), self.b.calls)
-                        self.assertEqual(unreadable_notes, 0 if readable else 1)
-                        self.assertEqual(self.builds(), 1 if readable else 0)  # the lane moves on to the request
+                        self.assertEqual(unreadable_notes, 0)
+                        self.assertEqual(self.builds(), 1)  # the lane moves on to the request
+                    # GitHub is asked only after a clone or fetch failed, never to explain a local fault elsewhere
+                    self.assertEqual(self.router.probes > 0,
+                                     readable and kind in NETWORK + ("fetch_local", "clone_local"))
+
+    def test_probe_a_local_fault_inside_the_fetch_fails_the_plan(self):
+        # The fetch itself fails on a full disk while GitHub answers: this machine's fault, not GitHub's.
+        self.start("fetch_local", readable=True)
+        rows = self.days(5)
+        self.assertEqual((self.bet()["status"], rows[0]["event"], rows[1]["event"]),
+                         ("plan_failed", "planned", "attempted"))
+        self.assertNotIn("waiting_github", [r["event"] for r in rows])
+        self.assertNotIn(UNREADABLE_NOTE, self.b.notes)
+        self.assertEqual(self.builds(), 1)
+
+    def test_probe_no_planner_session_while_the_note_says_none_starts(self):
+        self.start(None, readable=False)
+        row = self.run_lane()
+        self.assertIn(UNREADABLE_NOTE, self.b.notes)
+        self.assertEqual((row["event"], ("planner", BET_ID) in self.b.calls, self.b.planner_sessions_today()),
+                         ("waiting_github", False, 0))
+        self.assertNotIn("plan_prepare", [c[0] for c in self.b.calls])
 
     def test_probe_a_pinned_bet_changed_after_approval_never_blocks_a_queued_request(self):
         self.start("pinned_changed", readable=True)
-        events = [self.run_lane()["event"]]
-        for _ in range(4):
-            self.next_day()
-            events.append(self.run_lane()["event"])
+        events = [r["event"] for r in self.days(5)]
         self.assertEqual(events[:2], ["planned", "attempted"])
         self.assertNotIn("waiting_github", events)
         self.assertEqual(len(self.ledger()), 1)
@@ -1211,7 +1272,10 @@ class PrepareFailures(Base):
         self.assertEqual(self.builds(), 1)
 
     def test_probe_a_run_that_raises_saves_only_the_outage_marker(self):
-        self.start(None, readable=False)  # GitHub's list can't be read, so this run starts a stretch
+        self.start(None, readable=False)
+        self.run_lane()  # a stretch begins; the bet waits
+        self.assertIn("github_unreadable", self.b.state())
+        self.b.list_fails = False  # GitHub reads again, so this run ends the stretch, and then raises
         before = json.loads((self.b.folder / "state.json").read_text())
         paths = self.b.request_path
 
@@ -1225,10 +1289,91 @@ class PrepareFailures(Base):
         with self.assertRaises(RuntimeError):
             self.run_lane()
         after = json.loads((self.b.folder / "state.json").read_text())
-        self.assertIn("github_unreadable", after)
-        after.pop("github_unreadable")
-        self.assertEqual(after, before)  # no half-stored plan
+        before.pop("github_unreadable")
+        self.assertEqual(after, before)  # only the marker changed: no half-stored plan
         self.assertEqual(self.b.notes.count(UNREADABLE_NOTE), 1)
+
+
+class BuilderPrepareFailures(Prepared):
+    """The same rule for the builder: the real fixer prepare (gizmo_fix.Fixer.prepare, through the builder's
+    refresh_source), with only Git faked and the virtual environment left out. GitHub not answering leaves the
+    request approved with no ledger record and nothing used up; a local fault is a failed session, as always."""
+
+    def setUp(self):
+        super().setUp()
+        self.b.prepare = types.MethodType(gft.gizmo_fix.Fixer.prepare, self.b)
+        self.b.equip = lambda request, workdir: None
+        self.b.workdir = lambda run_id: self.b.root / "work" / run_id
+
+    def start(self, kind, readable):
+        self.router.kind = kind
+        if not kind.startswith("clone"):
+            (self.b.folder / "source" / ".git").mkdir(parents=True)
+        self.assertEqual(gft.approve(self.b, SOURCE)["event"], "approved")
+        self.b.list_fails = not readable
+
+    def test_each_prepare_failure_with_github_readable_or_not(self):
+        for kind in BUILDER_FAILURES:
+            for readable in (True, False):
+                with self.subTest(kind=kind, github_readable=readable):
+                    self.setUp()
+                    self.start(kind, readable)
+                    first = self.days(3)[0]
+                    request = next(iter(self.b.state()["requests"].values()))
+                    unreadable_notes = self.b.notes.count(UNREADABLE_NOTE)
+                    self.assertEqual(self.builds(), 0)  # no session ran in any cell
+                    if not readable or kind in NETWORK:
+                        self.assertEqual((first["event"], request["status"]), ("waiting_github", "approved"))
+                        if readable:
+                            step = kind.split("_")[0]
+                            self.assertEqual(first["reason"], f"git {step} failed and GitHub did not answer")
+                        self.assertEqual((self.ledger("ledger"), self.b.sessions_today()), ([], 0))
+                        self.assertEqual(unreadable_notes, 1)
+                        self.assertEqual(request["attempts"], [])
+                    else:
+                        self.assertEqual((first["event"], first["outcome"]), ("attempted", "failed"))
+                        self.assertTrue(first["reason"].startswith("exit prepare_failed: "), first)
+                        self.assertEqual((request["status"], len(self.ledger("ledger"))), ("failed", 1))
+                        self.assertEqual(unreadable_notes, 0)
+                        self.assertTrue(any("the builder run failed" in n for n in self.b.notes), self.b.notes)
+
+    def test_the_builder_brings_its_clone_up_to_date_through_fetch_source(self):
+        self.assertEqual(gft.Builder.refresh_source.__qualname__, "Builder.refresh_source")
+        with mock.patch.object(gft.Builder, "fetch_source") as fetch:
+            gft.Builder(root=self.b.root).refresh_source()
+        fetch.assert_called_once_with()
+
+
+class Stretches(Base):
+    """A stretch of unreadable GitHub starts and ends only on a call to GitHub."""
+
+    def events(self):
+        log = self.b.folder / f"{self.b.name}-log.jsonl"
+        return [json.loads(line)["event"] for line in log.read_text().splitlines()]
+
+    def test_a_run_that_reads_nothing_neither_starts_nor_ends_a_stretch(self):
+        self.approve()
+        self.b.list_fails = True
+        gft.run(self.b)
+        self.assertIn("github_unreadable", self.b.state())
+        state = self.b.state()
+        state["bets"], state["requests"] = {}, {}  # nothing tracked: the next run asks GitHub nothing
+        self.b.save(state)
+        self.b.list_fails = False
+        self.next_day()
+        self.assertEqual(gft.run(self.b)["event"], "idle")
+        self.assertIn("github_unreadable", self.b.state())  # not ended without a read
+        self.assertNotIn("github_readable", self.events())
+
+    def test_a_run_that_reads_github_ends_the_stretch(self):
+        self.approve()
+        self.b.list_fails = True
+        gft.run(self.b)
+        self.b.list_fails = False
+        self.next_day()
+        gft.run(self.b)
+        self.assertNotIn("github_unreadable", self.b.state())
+        self.assertIn("github_readable", self.events())
 
 
 class Limits(Base):

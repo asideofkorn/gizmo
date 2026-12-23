@@ -39,13 +39,18 @@ reasoning or the text of failed calls.
 
 The brief is the list; the feature lane's notifications are what reaches the owner between briefs.
 - A bet that stops or finishes is told once, recorded on the bet, never again on later runs.
-- When GitHub can't be read, the owner is told once per stretch, not once per run, and the stretch ends at the
-  first run that reads GitHub again. Only a failed call to GitHub counts: the list of pull requests, a lookup
-  of one, or the planner's own clone or fetch from GitHub (offline, an expired `gh` sign-in). Nothing is
-  planned or built meanwhile; a bet waiting for its planner stays approved, and no planner record is written
-  or counted. Any other failure while preparing a planner session (the pinned bet text missing or changed, a
-  full disk, a broken local clone) fails the plan with a note naming the bet, as it always has, and the lane
-  goes on to other requests.
+- When GitHub can't be read, the owner is told once per stretch, not once per run. The stretch starts and
+  ends only on a call to GitHub: it ends at the first run that reads GitHub again, and a run that asks GitHub
+  nothing, because nothing is tracked, leaves it as it is. Only a failed call to GitHub counts: the list of pull
+  requests or a lookup of one (whatever the reason, an expired `gh` sign-in or no `gh` at all, since the lane
+  then can't know GitHub's state), or a session's clone or fetch from GitHub when GitHub also fails to answer a
+  call that writes nothing on this machine. The note names no cause it can't know; `gh auth status` shows the
+  sign-in. No planner or builder session starts meanwhile: a bet waiting for its planner and a request waiting
+  for the builder stay approved, and no record is written or counted toward either daily cap. A clone or fetch
+  that fails while GitHub answers is this machine's fault (a full disk, a stale ref lock, a broken remote), and
+  so is any other failure while preparing a session (the pinned bet text missing or changed, a broken local
+  clone): the plan or the build fails with a note naming the bet or request, as it always has, and the lane goes
+  on to other work.
 - `gizmo_feature.py run --no-publish` sends none of those: no bet event, no note that GitHub can't be read,
   and it runs no planner session. It still sends the builder's own notes on a session that failed, was not
   built, or was not published because a check rejected it, exactly as it always has for single requests.

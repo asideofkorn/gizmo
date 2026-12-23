@@ -59,16 +59,20 @@ session or tell the owner what to do. A stored status is never overwritten by a 
 already has an open pull request, in any bet is that work and is never built again, whatever a replan
 returns. Every read of GitHub goes through read_github, which turns a failure into unknown. Every fact read
 about a pull request records its number, head and time, is kept by pull request and counts only when read in
-the same pass; when GitHub can't be read, nothing is decided, built, saved or sent on its account, and nothing
-is built at all while any step's pull request or the list of open pull requests is unknown.
+the same pass; when GitHub can't be read, nothing is decided, built, saved or sent on its account, and no
+planner or builder session starts at all while any step's pull request or the list of open pull requests is
+unknown.
 The owner is told each bet fact (a bet stopped or done) once, and never from `run --no-publish`, which also runs
 no planner session and sends no note that GitHub can't be read. `run --no-publish` still sends the builder's
 own notes on a failed, not built or rejected session, as it always has for single requests. When GitHub stays
-unreadable, a publishing run tells the owner once per stretch, not once per run (note_github). GitHub counts as
-unreadable only when a call to it failed: the pull request list or a lookup (read_github), or the planner's
-clone or fetch from GitHub (GitHubUnreachable, told apart by the step that failed). Then the bet stays approved,
-nothing is recorded or used up, and the run waits. Any other failure while preparing a planner session (the
-pinned text missing or changed, the disk, the local clone) fails the plan, as it always has. At most PLANNER_DAILY_CAP planner
+unreadable, a publishing run tells the owner once per stretch, not once per run (note_github); a run that
+reads nothing from GitHub, because nothing is tracked, neither starts nor ends a stretch. GitHub counts as
+unreadable only when a call to it failed: the pull request list or a lookup (read_github, whatever the reason,
+since the lane then can't know GitHub's state), or a session's clone or fetch from GitHub when GitHub also
+fails to answer a write-free call (GitHubUnreachable). Then the bet or request stays approved, nothing is
+recorded or used up, and the run waits. Any other failure while preparing a session (the pinned text missing
+or changed, a full disk or a ref lock during the fetch itself, the local clone) fails it, as it always has: a
+planner's bet becomes plan_failed and a builder's request failed, and the lane moves on. At most PLANNER_DAILY_CAP planner
 sessions per local day, counted from feature/plan-ledger/. The owner may change either daily cap in
 feature/settings.json (`builder_daily_cap`, `planner_daily_cap`), never above MAX_CAPS.
 """
@@ -231,6 +235,7 @@ def step_id(bet, step, digest):
 STRENGTH = {"merged": 2, "pr": 1}  # every other status is 0; a status is never overwritten by a weaker one
 GITHUB_STATUS = {"MERGED": "merged", "CLOSED": "closed", "OPEN": "pr"}
 GITHUB_ERRORS = (subprocess.CalledProcessError, OSError, ValueError, KeyError, TypeError)
+GITHUB_PROBE_SECONDS = 60
 
 
 def read_github(call, *args):
@@ -483,8 +488,9 @@ def select(state, pulls, unknown=()):
 
 
 class GitHubUnreachable(Exception):
-    """The network step of preparing a planner session, the clone or fetch from GitHub, failed. Never raised for
-    a local fault: pinned text missing or changed, the disk, or the local clone's own state."""
+    """Preparing a session's checkout failed because GitHub did not answer: the clone or fetch from GitHub failed
+    and a write-free call to GitHub (github_answers) failed too. Never raised when GitHub answers, so a local
+    fault inside the fetch itself (a full disk, a stale ref lock, a broken remote) stays a local fault."""
 
 
 class Builder(gizmo_fix.Fixer):
@@ -597,11 +603,29 @@ class Builder(gizmo_fix.Fixer):
             return "timeout", out
 
     # ---- the planner session -----------------------------------------------------------------------------
+    def github_answers(self):
+        """Whether GitHub answers a call that writes nothing on this machine (`git ls-remote` of main), so that no
+        local state can make it fail. Raises OSError when Git can't be started at all, which is a local fault."""
+        try:
+            subprocess.run(["git", "ls-remote", "-q", f"https://github.com/{REPOSITORY}.git", "refs/heads/main"],
+                           capture_output=True, text=True, check=True, timeout=GITHUB_PROBE_SECONDS,
+                           env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+            return True
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+            return False
+
+    def refresh_source(self):
+        """The trusted clone brought up to date, for the builder (through the fixer's prepare) and the planner
+        alike: fetch_source."""
+        self.fetch_source()
+
     def fetch_source(self):
-        """The fixer's refresh_source, with its network step told apart by which step failed, not by the kind of
-        error. Local steps first: Git itself runs, and an existing clone is a sound Git clone (an occupied folder
-        that isn't one is a local fault). Then the network step, `git clone` from GitHub into an empty place or
-        `git fetch` into that sound clone; only its failure raises GitHubUnreachable."""
+        """The fixer's refresh_source, with GitHub's part established positively. Local steps first: Git itself
+        runs, and an existing clone is a sound Git clone (an occupied folder that isn't one is a local fault). Then
+        `git clone` from GitHub into an empty place or `git fetch` into that sound clone. When that fails, it is
+        GitHub's fault (GitHubUnreachable) only if GitHub also fails to answer a write-free call (github_answers);
+        if GitHub answers, the failure was this machine's (a full disk, a ref lock, a broken remote) and is raised
+        as the local fault it is."""
         source = self.folder / "source"
         subprocess.run(["git", "--version"], capture_output=True, check=True)
         if (source / ".git").is_dir():
@@ -614,8 +638,10 @@ class Builder(gizmo_fix.Fixer):
             step, network = "clone", ["git", "clone", "-q", f"https://github.com/{REPOSITORY}.git", str(source)]
         try:
             subprocess.run(network, capture_output=True, text=True, check=True)
-        except (subprocess.CalledProcessError, OSError) as exc:
-            raise GitHubUnreachable(f"git {step} failed: {type(exc).__name__}") from exc
+        except subprocess.CalledProcessError as exc:
+            if self.github_answers():
+                raise  # GitHub answers, so the failure was this machine's
+            raise GitHubUnreachable(f"git {step} failed and GitHub did not answer") from exc
 
     def planner_command(self):
         prompt = PLANNER_PROMPT.format(turns=PLANNER["max_turns"], minutes=PLANNER["timeout_seconds"] // 60,
@@ -685,11 +711,7 @@ def pr_text(request, outcome, commits, run_id, brief, hold):
 def attempt(builder, request, at, publish=True):
     """One builder session for one request, then publish if it holds up. Returns the run ID and result."""
     feature = request["feature"]
-    run_id, folder = ledger_folder(builder, "ledger", "ft", feature, at)
-    record = {"run_id": run_id, "feature": feature, "started_at": at.isoformat(), "model": BUILDER["model"],
-              "effort": BUILDER["effort"], "max_turns": BUILDER["max_turns"],
-              "timeout_seconds": BUILDER["timeout_seconds"], "published": publish}
-    (folder / "run.json").write_text(json.dumps(record, indent=2) + "\n")
+    run_id = ledger_id(builder, "ledger", "ft", feature, at)
     workdir = builder.workdir(run_id)
     branch, ref = f"{BRANCH_PREFIX}{feature}-{run_id[3:]}", f"refs/feature/{run_id}"
     result = {"outcome": "failed"}
@@ -697,9 +719,25 @@ def attempt(builder, request, at, publish=True):
         try:
             brief = builder.brief(request)
             base = builder.prepare(request, workdir, branch)
-            code, stream = builder.run_builder(request, workdir)
-        except (subprocess.CalledProcessError, OSError) as exc:
-            brief, base, code, stream = "", None, f"prepare_failed: {type(exc).__name__}", ""
+            failure = None
+        except GitHubUnreachable as exc:
+            # GitHub didn't answer: no session started, so no ledger record and nothing used up; the request
+            # stays approved and the run waits like any other unreadable-GitHub case.
+            return None, {"outcome": "github_unreachable", "reason": str(exc)}
+        except (subprocess.CalledProcessError, OSError) as exc:  # a local fault: a failed session, as always
+            brief, base, failure = "", None, f"prepare_failed: {type(exc).__name__}"
+        run_id, folder = ledger_folder(builder, "ledger", "ft", feature, at, run_id)
+        record = {"run_id": run_id, "feature": feature, "started_at": at.isoformat(), "model": BUILDER["model"],
+                  "effort": BUILDER["effort"], "max_turns": BUILDER["max_turns"],
+                  "timeout_seconds": BUILDER["timeout_seconds"], "published": publish}
+        (folder / "run.json").write_text(json.dumps(record, indent=2) + "\n")
+        if failure:
+            code, stream = failure, ""
+        else:
+            try:
+                code, stream = builder.run_builder(request, workdir)
+            except (subprocess.CalledProcessError, OSError) as exc:
+                code, stream = f"prepare_failed: {type(exc).__name__}", ""
         (folder / "stream.jsonl").write_text(stream)
         summary = gizmo_fix.summarize(stream, BUILDER["model"], valid=valid_outcome)
         record.update(summary, exit_code=code)
@@ -893,15 +931,21 @@ def settle(builder, state, pulls, at, publish=True):
     return changed or moved, unknown
 
 
+GITHUB_NOTE = ("Feature lane: a call to GitHub from this Mac failed (`gh auth status` shows the sign-in); no "
+               "planner or builder session starts until GitHub can be read")
+
+
 def note_github(builder, state, unreadable, at):
     """Tell the owner once per stretch of unreadable GitHub, not once per run: the first run that can't read it
-    records when the stretch began and notifies; the first run that reads it again ends the stretch. Carries no
-    record content. Returns whether the state changed."""
+    records when the stretch began and notifies; the first run that reads it again ends the stretch. A run that
+    read nothing from GitHub (`unreadable` None) neither starts nor ends one. Carries no record content. Returns
+    whether the state changed."""
+    if unreadable is None:
+        return False
     mark = state.get("github_unreadable")
     if unreadable and not mark:
         state["github_unreadable"] = {"since": at.isoformat()}
-        builder.notify("Feature lane: GitHub can't be read (check `gh auth status`); nothing is planned or built "
-                       "until it can")
+        builder.notify(GITHUB_NOTE)
         builder.log("github_unreadable", since=at.isoformat())
         return True
     if mark and not unreadable:
@@ -921,12 +965,14 @@ def run(builder, publish=True):
         if not locked:
             return builder.log("busy")
         state = builder.state()
-        pulls = read_github(builder.pull_requests) if state["requests"] or state["bets"] else []
+        asked = bool(state["requests"] or state["bets"])  # with nothing tracked, GitHub isn't read at all
+        pulls = read_github(builder.pull_requests) if asked else []
         at = builder.clock()
         changed, unknown = settle(builder, state, pulls, at, publish)
         if changed and publish:
             builder.save(state)
-        reads = {"unreadable": pulls is None or bool(unknown)}
+        # True: a call to GitHub failed; False: GitHub was read; None: nothing was read, so no stretch starts or ends
+        reads = {"unreadable": (pulls is None or bool(unknown)) if asked else None}
         try:
             return lane(builder, state, pulls, unknown, at, publish, reads)
         finally:
@@ -938,13 +984,16 @@ def run(builder, publish=True):
 
 
 def lane(builder, state, pulls, unknown, at, publish, reads):
-    """run's one session, under its lock. Sets reads["unreadable"] when the planner's clone or fetch from GitHub
-    failed."""
+    """run's one session, under its lock. No session starts while GitHub can't be read: neither a planner nor
+    a builder session when the pull request list or a step's pull request couldn't be read, and reads["unreadable"]
+    is set when a session's clone or fetch found GitHub not answering (GitHubUnreachable)."""
     caps = builder.caps()
     unplanned = sorted((b for b in state["bets"].values() if b.get("status") == "approved"),
                        key=lambda b: (b["approved_at"], b["bet"]))
     if unplanned and not publish:
         builder.log("planner_skipped", bet=unplanned[0]["bet"], reason="--no-publish runs no planner session")
+    elif unplanned and reads["unreadable"]:  # what the note promises: no planner session while GitHub is unread
+        return builder.log("waiting_github", bet=unplanned[0]["bet"])
     elif unplanned:
         used = builder.planner_sessions_today()
         if used < caps["planner_daily_cap"]:
@@ -964,6 +1013,9 @@ def lane(builder, state, pulls, unknown, at, publish, reads):
     if used >= caps["builder_daily_cap"]:
         return builder.log("waiting_daily_cap", feature=request["feature"], used=used)
     run_id, result = attempt(builder, request, at, publish=publish)
+    if result["outcome"] == "github_unreachable":  # the request stays approved; nothing is used up
+        reads["unreadable"] = True
+        return builder.log("waiting_github", feature=request["feature"], reason=result["reason"])
     if publish:
         stored = state["requests"][request["feature"]]
         stored["attempts"] = stored.get("attempts", []) + [{"at": at.isoformat(), "run": run_id, **result}]
