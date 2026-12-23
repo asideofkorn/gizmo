@@ -5,6 +5,7 @@ import json
 import os
 import re
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import request_metrics
@@ -41,6 +42,43 @@ def _document(raw, path, revision):
         raise Conflict(f"{path} at {revision} uses storage format {found}; this Core supports storage "
                        f"format {STORAGE_FORMAT}. Install a Core release that supports it. Nothing was changed.")
     return doc
+
+
+_COMMIT_ID = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+
+
+class _BlobReader:
+    """One `git cat-file --batch` serving a read session's file reads in turn; the session closes it."""
+
+    def __init__(self, process):
+        self.process, self.broken = process, False
+
+    def read(self, name):
+        """(type, body) for name, (None, None) when it is missing, or (b"error", None) once the process fails."""
+        try:
+            self.process.stdin.write(name.encode() + b"\n")
+            self.process.stdin.flush()
+            header = self.process.stdout.readline().rstrip(b"\n").split(b" ")
+            if len(header) != 3 or not _COMMIT_ID.fullmatch(header[0].decode("ascii", "replace")):
+                if header[-1] in (b"missing", b"ambiguous"):
+                    return None, None  # "<name> missing": no content follows
+                raise OSError("Unexpected cat-file output.")
+            body = self.process.stdout.read(int(header[2]) + 1)
+            if len(body) != int(header[2]) + 1:
+                raise OSError("cat-file ended early.")
+            return header[1], body[:-1]
+        except (OSError, ValueError):
+            self.broken = True  # The stream may be out of step, so later reads use their own Git call.
+            return b"error", None
+
+    def close(self):
+        try:
+            self.process.stdin.close()
+            self.process.wait(timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            self.process.kill()
+        finally:
+            self.process.stdout.close()
 
 
 def _encode(value):
@@ -165,7 +203,15 @@ class Store:
 
     @request_metrics.measured("blob", "blob_reads")
     def _read_blob(self, rev, path):
-        blob = self._git("show", f"{rev}:{path}", check=False)
+        # In a read session every file read goes through one cat-file process instead of one Git call each.
+        reader = self._session_reader()
+        if reader is not None and "\n" not in rev + path:
+            kind, body = reader.read(f"{rev}:{path}")
+            if kind is None:
+                raise FileNotFoundError(path)
+            if kind == b"blob":
+                return body
+        blob = self._git("show", f"{rev}:{path}", check=False)  # a tree, or a reader that failed
         if blob.returncode:
             raise FileNotFoundError(path)
         return blob.stdout
@@ -202,9 +248,33 @@ class Store:
     def _initial_revision(self):
         return self._git("rev-parse", "HEAD").stdout.decode().strip()
 
+    def _session_reader(self):
+        """The read session's cat-file process for this workspace, started on first use; None outside a session."""
+        session = read_session.CURRENT.get()
+        if session is None:
+            return None
+        reader = session.snapshot(("git-cat-file", str(self.root)), lambda: (self._start_reader(), None))[0]
+        return None if reader.broken else reader
+
+    @request_metrics.measured("git", "git_calls")
+    def _start_reader(self):
+        return _BlobReader(subprocess.Popen(["git", "-C", str(self.root), "cat-file", "--batch"],
+                                            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                            stderr=subprocess.DEVNULL, env=git_env()))
+
     def _ancestor(self, older, newer):
-        return read_session.memo('ancestry', (str(self.root), older, newer),
-            lambda: self._git("merge-base", "--is-ancestor", older, newer, check=False).returncode == 0)
+        return read_session.memo('ancestry', (str(self.root), older, newer), lambda: self._check_ancestor(older, newer))
+
+    def _check_ancestor(self, older, newer):
+        # In a read session, answer from one listing of newer's history instead of one Git call per question.
+        if read_session.CURRENT.get() is not None and _COMMIT_ID.fullmatch(older) and _COMMIT_ID.fullmatch(newer):
+            return older in read_session.memo('lineage', (str(self.root), newer), lambda: self._lineage(newer))
+        return self._git("merge-base", "--is-ancestor", older, newer, check=False).returncode == 0
+
+    def _lineage(self, revision):
+        """Every commit revision descends from, itself included, as merge-base --is-ancestor counts them."""
+        listed = self._git("rev-list", revision, "--", check=False)
+        return frozenset(listed.stdout.decode().split()) if listed.returncode == 0 else frozenset()
 
     def knows_revision(self, revision):
         """False when revision can be shown not to be in this workspace's history: a PostgreSQL revision, or
