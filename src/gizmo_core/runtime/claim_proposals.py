@@ -10,6 +10,8 @@ for the same value and as superseded otherwise.
 """
 import copy
 
+import provenance
+
 import evolution_approval as approval_levels
 
 WAITING, ACCEPTED, DECLINED, SUPERSEDED = 'waiting', 'accepted', 'declined', 'superseded'
@@ -65,7 +67,7 @@ def propose_update(engine, state, proposal_id, claim_id, sources, reason, change
         'base_version': claim['version'], 'subject': claim['subject'], 'predicate': claim['predicate'], 'fields': fields,
         **({'changes': copy.deepcopy(changes)} if changes is not None else {'value': copy.deepcopy(value)}),
         'reason': reason, 'as_of': as_of, 'sources': copy.deepcopy(sources), 'status': WAITING,
-        'proposed_by': engine.worker_id or 'local-client', 'recorded_at': recorded_at})
+        'proposed_by': engine.worker_id or 'local-client', 'recorded_at': recorded_at, 'writer': provenance.current()})
 
 
 def propose_capture(engine, state, proposal_id, claim, recorded_at):
@@ -74,7 +76,7 @@ def propose_capture(engine, state, proposal_id, claim, recorded_at):
     if any(found['availability'] != 'available' for found in engine._sources(claim['sources'])):
         raise ValueError('Cite a saved input or record that is still available; a link alone cannot be checked.')
     return _save(state, {'proposal_id': proposal_id, 'action': 'capture_claim', **copy.deepcopy(claim), 'status': WAITING,
-                         'proposed_by': engine.worker_id or 'local-client', 'recorded_at': recorded_at})
+                         'proposed_by': engine.worker_id or 'local-client', 'recorded_at': recorded_at, 'writer': provenance.current()})
 
 
 def _stale(state, row):

@@ -169,8 +169,14 @@ class OriginalImageTests(unittest.TestCase):
         transact = self.core.store.transact
 
         def interrupt_before_commit(_operation, _payload, _expected, apply):
-            revision, state = self.core.store.read()
-            apply(state, revision)
+            # Stands in for transact up to publication, so it sets the write's writer as transact does.
+            import provenance
+            token = provenance.WRITE.set(provenance.writer())
+            try:
+                revision, state = self.core.store.read()
+                apply(state, revision)
+            finally:
+                provenance.WRITE.reset(token)
             raise InterruptedError("synthetic interruption before Git publication")
 
         with patch.object(self.core.store, "transact", side_effect=interrupt_before_commit):
