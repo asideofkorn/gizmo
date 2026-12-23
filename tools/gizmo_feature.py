@@ -83,7 +83,7 @@ import gizmo_review  # noqa: E402
 import privacy_check  # noqa: E402
 
 ROOT = gizmo_fix.ROOT
-REPOSITORY, LABEL, HELD = gizmo_review.REPOSITORY, gizmo_review.LABEL, gizmo_review.HELD
+REPOSITORY, LABEL, HELD = gizmo_review.REPOSITORY, gizmo_review.LABEL, gizmo_review.UNATTENDED_HELD
 HOLD_LABEL, BRANCH_PREFIX = gizmo_review.HOLD_LABEL, gizmo_review.FEATURE_PREFIX
 BUILDER = {"model": "claude-opus-5-5", "effort": "medium", "max_turns": 250, "timeout_seconds": 9000,
            "claude": str(Path("~/.local/bin/claude").expanduser())}

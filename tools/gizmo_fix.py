@@ -58,13 +58,16 @@ import gizmo_review  # noqa: E402
 import privacy_check  # noqa: E402
 
 ROOT = Path(os.environ.get("GIZMO_LOCAL_ROOT", "~/.gizmo/local-postgres")).expanduser()
-REPOSITORY, OWNER, LABEL, HELD = gizmo_review.REPOSITORY, gizmo_review.OWNER, gizmo_review.LABEL, gizmo_review.HELD
+REPOSITORY, OWNER, LABEL = gizmo_review.REPOSITORY, gizmo_review.OWNER, gizmo_review.LABEL
+HELD = gizmo_review.UNATTENDED_HELD  # the gate's HELD: the gates and the permission and approval code
 PYTHON = gizmo_review.PYTHON
 FIXER = {"model": "claude-opus-5-5", "effort": "medium", "max_turns": 120, "timeout_seconds": 3600,
          "claude": str(Path("~/.local/bin/claude").expanduser())}
 DAILY_CAP = 8
 WINDOW_DAYS = 14
-BRANCH_PREFIX = "fix/problem-"
+# What the fixer reads of each open pull request; `files` lets gizmo_review.owner_hold see path holds.
+PR_FIELDS = "number,headRefName,headRefOid,body,author,isCrossRepository,labels,mergeable,createdAt,files"
+BRANCH_PREFIX = gizmo_review.FIX_PREFIX
 OWN_BRANCH = re.compile(re.escape(BRANCH_PREFIX) + r"([0-9a-f]+)-[0-9A-Za-z-]+\Z")  # group 1: the problem's signature
 # One or two failed or slow calls in the window are not worth a session yet; the problem is picked once it keeps
 # happening. Other sources (server, deploy, backup, dispatch, coordinator, review) count from the first occurrence.
@@ -266,6 +269,8 @@ def retryable_conflict(problem):
 
 def not_worth(problem):
     """Why a problem isn't worth a fixer session whatever was tried before, or None."""
+    if problem.get("source") == "review" and problem.get("error_category") == "state_damaged":
+        return "owner_repair"  # the owner repairs or removes the gate's state file; no code change fixes it
     if retryable_conflict(problem):
         return "retryable_conflict"
     few = problem.get("source", "call") in THRESHOLD_SOURCES and problem.get("count", 0) < MIN_OCCURRENCES
@@ -318,6 +323,8 @@ def next_step(pr, problem, review, attempts, at, conflict=False):
     status = (problem or {}).get("status")
     if status in CLOSED_STATUSES:
         return "close", f"its problem is marked {status}"
+    if review and review.get("held"):
+        return None, "the review gate held it for the owner"
     # Stale counts from the fixer's last push to it, so a pull request just revised gets its new review.
     pushed = [_parse(a.get("at")) for a in mine if a.get("outcome") in {"pr", "revised"}]
     active = max([t for t in [_parse(pr.get("createdAt")), *pushed] if t], default=None)
@@ -518,9 +525,8 @@ class Fixer:
         return subprocess.run(["gh", *args], capture_output=True, text=True, check=True).stdout
 
     def pull_requests(self):
-        fields = "number,headRefName,headRefOid,body,author,isCrossRepository,labels,mergeable,createdAt"
         return json.loads(self.gh("pr", "list", "--repo", REPOSITORY, "--state", "open", "--limit", "100",
-                                  "--json", fields))
+                                  "--json", PR_FIELDS))
 
     def close(self, number, note):
         """Close a pull request with a comment. The branch stays, so reopening it brings everything back."""
@@ -534,21 +540,25 @@ class Fixer:
         gate's files on this machine, never from the pull request's comments, which anyone can write."""
         gate = self.root / "review"
         try:
-            stored = json.loads((gate / "state.json").read_text()).get("reviews") or {}
-        except (OSError, ValueError):
-            return None
+            gate_state = gizmo_review.load_state(gate)
+        except gizmo_review.StateDamaged:  # the gate merges nothing until it is repaired, and neither does this act
+            return {"verdict": None, "review_id": None, "summary": "", "findings": [], "held": True}
+        stored = gate_state["reviews"]
         head = pr.get("headRefOid")
         found = sorted((r for r in stored.values() if head and head in (r.get("head"), r.get("status_head"))),
                        key=lambda r: str(r.get("at")))
+        # Whether the gate holds it for the owner is the gate's own answer, from the same state.
+        held = bool(gizmo_review.owner_hold(gate_state, pr, found[-1] if found else None))
         if not found:
-            return None
+            return {"verdict": None, "review_id": None, "summary": "", "findings": [], "held": True} if held else None
         try:
             verdict = json.loads((gate / "ledger" / str(found[-1].get("review_id")) / "review.json").read_text())
             verdict = verdict.get("verdict") or {}
         except (OSError, ValueError):
             verdict = {}
         return {"verdict": found[-1].get("verdict"), "review_id": found[-1].get("review_id"),
-                "summary": verdict.get("summary") or "", "findings": verdict.get("findings") or []}
+                "summary": verdict.get("summary") or "", "findings": verdict.get("findings") or [],
+                **({"held": True} if held else {})}
 
     def identity(self):
         def get(key):

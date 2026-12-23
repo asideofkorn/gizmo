@@ -130,6 +130,12 @@ class BriefTest(unittest.TestCase):
         self.review(tgr.FAIL)  # nothing new to review: the gate keeps its pass, on the new head (status_head)
         self.assertEqual(next(i for i in self.brief()["items"] if i["id"] == "pr-15")["kind"], "pr_held")
 
+    def test_a_pr_held_only_by_a_risk_flag_is_listed_for_the_owner(self):
+        self.push(13)
+        self.review({**tgr.PASS, "risk": tgr.risk(exposes_network="binds to every interface")})
+        item = next(i for i in self.brief()["items"] if i["id"] == "pr-13")
+        self.assertEqual((item["kind"], item["reason"]), ("pr_held", "passed review; the reviewer raised a risk flag"))
+
     def test_a_new_head_the_gate_has_not_reviewed_waits_for_the_gate(self):
         self.push(15)
         self.assertNotIn("pr-15", [i["id"] for i in self.brief()["items"]])

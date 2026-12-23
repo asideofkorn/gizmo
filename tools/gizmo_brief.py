@@ -155,7 +155,8 @@ def bet_items(feature_state, unknown=None, at=None):
 def pr_items(pulls, review_of, listed=()):
     """The owner's open pull requests that wait for the owner, judged by the review gate's own record of the
     current head (review_of, which is gizmo_fix.Fixer.review_of) and the gate's own hold rule:
-    - pr_held: the gate passed the current head and holds it (hold-for-owner, or a held path), so the owner merges;
+    - pr_held: the gate passed the current head and holds it (hold-for-owner, a held path or a risk flag), so the
+      owner merges;
     - pr_failed: a feature branch whose current head failed review. Nothing revises a feature pull request, so it
       waits for the owner; it also keeps the feature lane from building. Left out when a bet item names it.
     - pr_unlabelled: no agent-ready label, so the gate never reviews it.
@@ -165,8 +166,10 @@ def pr_items(pulls, review_of, listed=()):
     for pr in pulls:
         if not gizmo_review.eligible(pr):
             continue
-        verdict = (review_of(pr) or {}).get("verdict")
-        if verdict == "pass" and (gizmo_review.hold_labelled(pr) or gizmo_review.held_paths(pr)):
+        review = review_of(pr) or {}
+        verdict = review.get("verdict")
+        # review_of carries the gate's own answer (owner_hold): a risk hold counts, not only a path or the label
+        if verdict == "pass" and (review.get("held") or gizmo_review.hold_labelled(pr) or gizmo_review.held_paths(pr)):
             kinds[pr["number"]] = "pr_held"
         elif verdict == "fail" and (pr.get("headRefName") or "").startswith(gizmo_feature.BRANCH_PREFIX) \
                 and pr["number"] not in listed:
@@ -180,6 +183,7 @@ def pr_items(pulls, review_of, listed=()):
             paths = gizmo_review.held_paths(pr)
             parts = ([f"touches {len(paths)} held path(s)"] if paths else []) + \
                     (["labelled hold-for-owner"] if gizmo_review.hold_labelled(pr) else [])
+            parts = parts or ["the reviewer raised a risk flag"]
             reason = "passed review; " + " and ".join(parts)
             computer = any(p.startswith(AT_COMPUTER_PATHS) for p in paths)
             action = f"merge or close #{number}" + (" (a deploy then waits for you at the computer)"

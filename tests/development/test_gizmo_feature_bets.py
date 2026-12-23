@@ -85,7 +85,7 @@ class BetBuilder(FakeBuilder):
         self.pulls.append({"number": self.next_pr, "headRefName": branch, "title": title, "body": body,
                            "author": {"login": gr.OWNER}, "isCrossRepository": False, "baseRefName": "main",
                            "labels": [{"name": n} for n in labels], "createdAt": self.clock().isoformat(),
-                           "headRefOid": self.new_head()})
+                           "headRefOid": self.new_head(), "files": [{"path": "src/x.py"}]})
         return self.next_pr, f"https://github.com/example/gizmo/pull/{self.next_pr}"
 
     def new_head(self):
