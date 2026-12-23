@@ -49,12 +49,11 @@ def input_body(state, row):
     return body.decode("utf-8")
 
 
-def describe(row, content, requested=None):
+def describe(row, content, requested=None, state=None):
     actual = kind(row, content)
     import source_trust
-    result = {**{k: v for k, v in row.items() if k not in ("trust", "trust_recorded", "provenance")},
-              "capture_kind": actual,
-              **source_trust.shown(row)}
+    result = {**{k: v for k, v in row.items() if k not in ("trust", "trust_recorded", "provenance", "trust_raises")},
+              "capture_kind": actual, **source_trust.shown(row, state)}
     if requested is not None:
         result["requested_capture"] = requested
         result["satisfies_requested_capture"] = actual == requested

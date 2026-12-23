@@ -200,7 +200,8 @@ class RaiseTable(Fixture, unittest.TestCase):
         self.assertEqual(result['raised'], [{'source_id': target['source_id'], 'from': 'untrusted', 'to': 'trusted'}])
         passage = self.core.get_input_passage(target['source_id'], target['revision'], 1, 1)
         self.assertEqual(passage['trust'], 'trusted')
-        self.assertEqual(passage['trust_history'][0]['approval_sources'], [good['approval_sources'][0]['source_id']])
+        raised, = passage['trust_raises']
+        self.assertEqual((raised['words'], raised['in_effect']), ([good['approval_sources'][0]['source_id']], True))
         with self.subTest('levels only go up'):
             again = self.words('trusted')
             self.unchanged(lambda: self.raise_([target], 'trusted', again))
@@ -278,24 +279,35 @@ class ApprovalTable(Fixture, unittest.TestCase):
         yield 'raise_input_trust', (lambda: self.save(trust='untrusted')), lambda target, a: self.attended.raise_input_trust(
             self.op(), [target['source_id']], 'semi_trusted', expected_revision=self.head(), **self.ids(a))
 
-    def test_every_approval_path_refuses_words_below_trusted(self):
+    PATHS = ('capture_claim', 'update_claim', 'correct_claim', 'answer_claim_proposal', 'relabel_claims',
+             'retire_claims', 'undo_claim_change', 'create_standing_rule', 'remove_standing_rule',
+             'confirm_standing_rule', 'record_decision', 'correct_record', 'confirm_identity', 'execute_operation',
+             'raise_input_trust')
+
+    def path(self, wanted):
+        """One approval path × every level of words, in a workspace of its own (claims accumulate otherwise)."""
         preview = {'item': 'atlas', 'destination': 'shelf'}
         with patch('core.inventory_domain.preview', return_value=preview), \
                 patch('core.inventory_domain.apply_operation', return_value=preview):
             # The words exist before any preview: saving inputs leaves a preview current, a new handle would not.
             words = {variant: self.words(variant) for variant in (*self.REFUSED, 'trusted')}
-            seen = []
-            for name, setup, act in self.paths():
-                seen.append(name)
-                # A refusal changes nothing, so one target serves every refused level and then the accepted one.
-                target = setup()
-                for variant in self.REFUSED:
-                    with self.subTest(name, words=variant):
-                        message = self.unchanged(lambda: act(target, words[variant]))
-                        self.assertRegex(message, 'trusted')
-                with self.subTest(name, words='trusted'):
-                    act(target, words['trusted'])
-        self.assertEqual(len(seen), 15)
+            # A raise later withdrawn: those words carried approval once and must not any more.
+            revoked = self.words('trusted'); lifted = self.unrecord(self.save(trust='trusted'))
+            self.attended.raise_input_trust(self.op(), [lifted['source_id']], 'trusted', expected_revision=self.head(),
+                                            **self.ids(revoked))
+            self.withdraw(revoked['approval_sources'][0])
+            words['raise withdrawn'] = {'approved_by': self.principal(), 'approval_sources': [lifted]}
+            (name, setup, act), = [path for path in self.paths() if path[0] == wanted]
+            # A refusal changes nothing, so one target serves every refused level and then the accepted one.
+            target = setup()
+            for variant in (*self.REFUSED, 'raise withdrawn'):
+                with self.subTest(name, words=variant):
+                    message = self.unchanged(lambda: act(target, words[variant]))
+                    self.assertRegex(message, 'trusted')
+            act(target, words['trusted'])
+
+    def test_the_table_names_every_approval_path(self):
+        self.assertEqual(tuple(name for name, _, _ in self.paths()), self.PATHS)
 
     def test_trusted_words_not_written_by_a_principal_are_refused(self):
         # Capture cannot produce this; a stored row edited by hand, or a future import, could.
@@ -315,6 +327,10 @@ class ApprovalTable(Fixture, unittest.TestCase):
         self.unchanged(lambda: self.attended.raise_input_trust(self.op(), [planted['source_id']], 'trusted',
                                                                expected_revision=self.head(), approved_by=self.principal(),
                                                                approval_sources=[planted['source_id']]))
+
+
+for _name in ApprovalTable.PATHS:
+    setattr(ApprovalTable, f'test_{_name}_refuses_words_below_trusted', lambda self, _name=_name: self.path(_name))
 
 
 class StandingEvidenceTable(Fixture, unittest.TestCase):
@@ -339,18 +355,27 @@ class StandingEvidenceTable(Fixture, unittest.TestCase):
         for record in (False, True):
             kind = 'record' if record else 'input'
             evidence = {level: self.evidence(level, kind) for level in LEVELS}
-            for minimum in (None, *LEVELS):
+            # A record is an agent's text: an item that accepts records must accept untrusted, or it is refused.
+            for minimum in ((None, *LEVELS) if not record else ('untrusted',)):
                 # One claim per rule: a claim a rule moved changes only under that rule afterwards.
                 claim, rule = self.loan(), self.rule_with(minimum, record)
                 for step, level in enumerate(LEVELS):
                     with self.subTest(kind, minimum=minimum, level=level):
                         stage = f'{kind}-{minimum}-{step}'
-                        if source_trust.at_least(level, minimum or 'trusted'):
+                        if source_trust.at_least('untrusted' if record else level, minimum or 'trusted'):
                             self.assertEqual(self.move(claim, rule, stage, evidence[level])['approval'], 'standing')
                         else:
                             message = self.unchanged(lambda: self.move(claim, rule, stage, evidence[level]))
                             self.assertIn(rule, message)
                             self.assertIn('confirm_standing_rule', message)
+
+    def test_an_item_accepting_records_must_accept_untrusted(self):
+        self.loan(); approval = self.owner()
+        for minimum in (None, 'semi_trusted', 'trusted'):
+            item = {'name': 'notice', 'description': 'A record', 'record_kinds': ['observation'],
+                    **({'min_trust': minimum} if minimum else {})}
+            with self.subTest(minimum=minimum):
+                self.assertIn('untrusted', self.unchanged(lambda: self.rule(approval=approval, evidence=[item])))
 
     def test_a_rule_saved_before_levels_needs_confirmation_and_says_what_restores_it(self):
         claim = self.loan(); words = self.owner(); rule = self.rule(approval=words)
@@ -383,7 +408,8 @@ class StandingEvidenceTable(Fixture, unittest.TestCase):
         moved = self.move(claim, rule, source=self.evidence('untrusted'))
         self.assertEqual(moved['approval'], 'standing')
         current = self.read(claim)
-        self.assertEqual(current['approval_sources'], fresh['approval_sources'])
+        # The claim rests on every set of words behind the rule: its creation and the confirmation.
+        self.assertEqual(current['approval_sources'], words['approval_sources'] + fresh['approval_sources'])
         self.assertEqual(current['standing_rule']['status'], 'in_force')
 
     def test_an_unattended_run_still_applies_a_rule_and_cannot_lower_its_minimum(self):
@@ -397,45 +423,45 @@ class StandingEvidenceTable(Fixture, unittest.TestCase):
 class ReadTable(Fixture, unittest.TestCase):
     """Records and claims carry the lowest level they cite, computed at read."""
 
-    def test_a_claim_shows_the_lowest_level_it_depends_on_and_follows_a_raise(self):
+    def test_a_claim_shows_the_lowest_level_it_cites_and_follows_a_raise(self):
         self.loan()
         mine = self.save('Fictional owner: the atlas is on B2.', trust='trusted')
         claim = self.agent.capture_claim(self.op(), 'library', 'Second atlas', 'loan', VALUE, [mine], self.rev())['result']['claim_id']
-        self.assertEqual(self.read(claim)['trust'], 'trusted')
+        self.assertEqual(self.read(claim)['cited_trust'], 'trusted')
         self.assertEqual([s['trust'] for s in self.read(claim)['evidence']], ['trusted'])
+        # The claim's own text is an agent's: it never reads as trusted itself.
+        self.assertNotIn('trust', self.read(claim))
         email = self.save('The desk: it is on C3.', trust='untrusted', author='Library desk')
         self.update(claim, {'stage': 'ready'}, email)
-        self.assertEqual(self.read(claim)['trust'], 'untrusted')
-        words = self.ids(self.words('trusted'))
-        self.attended.raise_input_trust(self.op(), [email['source_id']], 'semi_trusted', expected_revision=self.head(), **words)
-        self.assertEqual(self.read(claim)['trust'], 'semi_trusted')
-        # get_context shows the same computed level.
+        self.assertEqual(self.read(claim)['cited_trust'], 'untrusted')
+        words = self.words('trusted')
+        self.attended.raise_input_trust(self.op(), [email['source_id']], 'semi_trusted', expected_revision=self.head(),
+                                        **self.ids(words))
+        self.assertEqual(self.read(claim)['cited_trust'], 'semi_trusted')
         found = [m for m in self.core.get_context('Second atlas')['matches'] if m.get('claim_id') == claim]
-        self.assertEqual(found[0]['trust'], 'semi_trusted')
-        # Nothing about trust is stored on the claim.
+        self.assertEqual(found[0]['cited_trust'], 'semi_trusted')
+        # Withdrawing the words behind the raise ends it, on every read, at once.
+        self.withdraw(words['approval_sources'][0])
+        self.assertEqual(self.read(claim)['cited_trust'], 'untrusted')
         self.assertNotIn('trust', json.dumps(self.row(claim)))
 
-    def test_a_record_shows_the_lowest_level_it_cites(self):
+    def test_a_record_cites_a_level_but_is_never_trusted_itself(self):
         mine, email = self.save(trust='trusted'), self.save(trust='untrusted')
         cases = {'trusted': [mine['source_id']], 'untrusted': [mine['source_id'], email['source_id']]}
         made = {}
         for level, sources in cases.items():
             made[level] = self.core.capture_observation(self.op(), 'library', f'Atlas {level}', 'Fictional note.',
                                                         sources, self.head())['result']['source_id']
-            self.assertEqual(self.core.get_context(made[level])['matches'][0]['trust'], level)
+            shown = self.core.get_context(made[level])['matches'][0]
+            self.assertEqual(shown['cited_trust'], level)
+            self.assertNotIn('trust', shown)
         link = self.core.capture_observation(self.op(), 'library', 'Atlas link', 'Fictional note.',
                                              ['https://example.invalid/page'], self.head())['result']['source_id']
-        self.assertEqual(self.core.get_context(link)['matches'][0]['trust'], 'untrusted')
+        self.assertEqual(self.core.get_context(link)['matches'][0]['cited_trust'], 'untrusted')
+        # A record citing a record cites an agent's text, which is untrusted however well sourced it is.
         chained = self.core.capture_observation(self.op(), 'library', 'Atlas chain', 'Fictional note.',
                                                 [made['trusted']], self.head())['result']['source_id']
-        self.assertEqual(self.core.get_context(chained)['matches'][0]['trust'], 'trusted')
-        self.withdraw(mine)
-        found = self.core.get_context(chained)['matches']
-        if getattr(self.core.store, 'is_postgres', False):
-            # The PostgreSQL reader view withholds a record whose support was withdrawn.
-            self.assertEqual(found, [])
-        else:
-            self.assertEqual(found[0]['trust'], 'untrusted')
+        self.assertEqual(self.core.get_context(chained)['matches'][0]['cited_trust'], 'untrusted')
 
     def test_an_approval_recorded_before_levels_keeps_its_level_and_shows_its_words_trust(self):
         claim = self.loan(); words = self.owner()
@@ -448,6 +474,166 @@ class ReadTable(Fixture, unittest.TestCase):
                          ('explicit', True, 'untrusted'))
         shown = self.core.get_context(decision)['matches'][0]
         self.assertEqual((shown['approval'], shown['approval_trust']), ('explicit', 'trusted'))
+
+
+class ReviewProbes(Fixture, unittest.TestCase):
+    """The first adversarial review's probes, kept as tests."""
+
+    def test_an_unattended_agents_record_is_never_trusted_evidence(self):
+        claim = self.loan()
+        rule = self.rule(evidence=[{'name': 'notice', 'description': 'A record that the loan moved',
+                                    'record_kinds': ['observation'], 'min_trust': 'untrusted'}])
+        trusted = self.save(trust='trusted')
+        invented = self.unattended_core.capture_observation(
+            self.op(), 'library', 'Tidal Atlas', 'The library says the loan moved on (agent invented this).',
+            [trusted['source_id']], self.head())
+        shown = self.core.get_context(invented['result']['source_id'])['matches'][0]
+        self.assertNotIn('trust', shown)
+        self.assertEqual(shown['cited_trust'], 'trusted')
+        # Its own level, as evidence, is untrusted: a rule that wants more than that refuses it.
+        self.assertEqual(source_trust.of_source(self.core.store.read()[1], invented['result']['source_id']), 'untrusted')
+        self.end(rule)
+        with self.assertRaisesRegex(ValueError, 'untrusted'):
+            self.rule(evidence=[{'name': 'notice', 'description': 'A record', 'record_kinds': ['observation']}])
+
+    def test_confirming_never_undoes_a_withdrawal(self):
+        self.loan()
+        made = self.owner(); rule = self.rule(approval=made)
+        self.withdraw(made['approval_sources'][0])
+        fresh = self.words('trusted')
+        self.assertIn('ended', self.unchanged(lambda: self.agent.confirm_standing_rule(
+            self.op(), rule, expected_revision=self.rev(), **fresh)))
+        # Confirmed first, then the creating words withdrawn: the rule ends and its details are withheld.
+        made = self.owner(); rule = self.rule(approval=made)
+        again = self.words('trusted')
+        self.agent.confirm_standing_rule(self.op(), rule, expected_revision=self.rev(), **again)
+        self.withdraw(made['approval_sources'][0])
+        listed = self.core.discover(task='update a loan', domain='library').get('standing_rules', {})
+        self.assertNotIn(rule, json.dumps(listed))
+        rows = self.e.discover_evolution(domain='library')['standing_rules']
+        self.assertEqual([(r['status'], r.get('details_withheld')) for r in rows if r['rule_id'] == rule],
+                         [('unavailable', True)])
+
+    def test_withdrawing_the_confirmation_ends_the_rule_and_the_claims_it_moved_lose_support(self):
+        claim = self.loan(); rule = self.rule_with_untrusted_notice()
+        confirmation = self.words('trusted')
+        self.agent.confirm_standing_rule(self.op(), rule, expected_revision=self.rev(), **confirmation)
+        self.move(claim, rule, 'ready', self.save('Your copy is ready.', author='Library desk'))
+        self.withdraw(confirmation['approval_sources'][0])
+        self.assertEqual(self.e.discover_evolution(domain='library')['standing_rules'][0]['status'], 'unavailable')
+        self.assertNotIn(claim, [m['claim_id'] for m in self.view()['matches']])
+
+    def rule_with_untrusted_notice(self):
+        return self.rule(evidence=[{'name': 'notice', 'description': "The library's notice", 'input_types': ['observation'],
+                                    'author': 'Library desk', 'min_trust': 'untrusted'}])
+
+    def test_fingerprints_do_not_move_with_trust(self):
+        import evolution_repair
+        claim = self.loan()
+        source = self.save('Fictional note.', trust='untrusted')
+        state = self.e.store.read()[1]
+        before = evolution_repair.fingerprint(self.e, state, claim, [source])
+        found, = self.e._sources([source])
+        self.assertNotIn('trust', found)
+        words = self.ids(self.words('trusted'))
+        self.attended.raise_input_trust(self.op(), [source['source_id']], 'semi_trusted', expected_revision=self.head(),
+                                        **words)
+        self.assertEqual(evolution_repair.fingerprint(self.e, self.e.store.read()[1], claim, [source]), before)
+        repair = self.e.request_claim_repair(self.op(), claim, 'Fictional repair', self.rev(), [self.source])['result']
+        words = self.ids(self.words('trusted'))
+        self.attended.raise_input_trust(self.op(), [self.source['source_id']], 'semi_trusted', expected_revision=self.head(),
+                                        **words)
+        again = self.e.request_claim_repair(self.op(), claim, 'Fictional repair', self.rev(), [self.source])['result']
+        self.assertEqual(again['case_id'] if 'case_id' in again else again, repair['case_id'] if 'case_id' in repair else repair)
+
+    def test_a_raise_ends_when_its_words_are_withdrawn_and_never_hides_the_input(self):
+        target = self.unrecord(self.save('Fictional owner: my note.', trust='trusted'))
+        words = self.words('trusted')
+        self.attended.raise_input_trust(self.op(), [target['source_id']], 'trusted', expected_revision=self.head(),
+                                        **self.ids(words))
+        row = self.core.store.read()[1]['inputs'][target['source_id']]
+        self.assertNotIn('approval_sources', json.dumps(row))
+        self.assertEqual(row.get('trust', 'absent'), 'absent')
+        self.withdraw(words['approval_sources'][0])
+        shown = self.core.get_context(target['source_id'], domain='inputs')['matches']
+        self.assertEqual(len(shown), 1)
+        self.assertEqual((shown[0]['trust'], shown[0]['trust_raises'][0]['in_effect']), ('untrusted', False))
+        claim = self.loan()
+        approval = {'approved_by': self.principal(), 'approval_sources': [target]}
+        self.unchanged(lambda: self.approve(claim, {'shelf': 'B2'}, approval=approval))
+
+    def test_a_retry_with_the_arguments_sent_before_trust_levels_matches_its_receipt(self):
+        arguments = dict(operation_id='retry-1', title='Fictional note', input_type='observation', content='Retry me.',
+                         author='Fictional', captured=None, coverage='full', tags=['fixture'])
+        first = self.core.capture_input(expected_revision=self.head(), **arguments)
+        self.assertEqual(self.core.capture_input(expected_revision=self.head(), **arguments)['result']['source_id'],
+                         first['result']['source_id'])
+        # The payload is what the caller sent: before trust levels it had no trust or provenance, and it still
+        # has none when the caller sends none, so a retry across the upgrade matches the earlier receipt.
+        from core import _request
+        self.assertEqual(_request({'title': 't', 'trust': 'untrusted', 'provenance': {}}, trust=None), {'title': 't'})
+        self.assertEqual(_request({'title': 't'}, trust='trusted'), {'title': 't', 'trust': 'trusted'})
+
+
+class NextRound(Fixture, unittest.TestCase):
+    """What a second hostile review would try next."""
+
+    def raise_(self, target, level, words):
+        return self.attended.raise_input_trust(self.op(), [target['source_id']], level, expected_revision=self.head(),
+                                               **self.ids(words))
+
+    def level(self, source):
+        return self.core.get_context(source['source_id'], domain='inputs')['matches'][0]['trust']
+
+    def test_a_chain_of_raises_falls_with_its_root(self):
+        root = self.words('trusted')
+        middle = self.unrecord(self.save('Fictional owner: middle.', trust='trusted'))
+        leaf = self.unrecord(self.save('Fictional owner: leaf.', trust='trusted'))
+        self.raise_(middle, 'trusted', root)
+        self.raise_(leaf, 'trusted', {'approved_by': self.principal(), 'approval_sources': [middle]})
+        self.assertEqual((self.level(middle), self.level(leaf)), ('trusted', 'trusted'))
+        self.withdraw(root['approval_sources'][0])
+        self.assertEqual((self.level(middle), self.level(leaf)), ('untrusted', 'untrusted'))
+
+    def test_raises_that_cite_each_other_never_carry_approval(self):
+        first = self.unrecord(self.save('Fictional owner: one.', trust='trusted'))
+        second = self.unrecord(self.save('Fictional owner: two.', trust='trusted'))
+        anchor = self.words('trusted')
+        self.raise_(first, 'trusted', anchor)
+        self.raise_(second, 'trusted', {'approved_by': self.principal(), 'approval_sources': [first]})
+        # first now also rests on second, and second on first. Remove the anchor: neither holds the other up.
+        def add(state, _):
+            state['inputs'][first['source_id']]['trust_raises'].append(
+                {'from': 'untrusted', 'to': 'trusted', 'words': [second['source_id']]})
+            return {}
+        self.core.store.transact(self.op(), {'fixture': 'cycle'}, self.head(), add)
+        self.withdraw(anchor['approval_sources'][0])
+        self.assertEqual((self.level(first), self.level(second)), ('untrusted', 'untrusted'))
+
+    def test_a_raise_never_rewrites_the_captured_level_or_provenance(self):
+        target = self.save('Fictional owner: plain.')
+        before = copy.deepcopy(self.core.store.read()[1]['inputs'][target['source_id']])
+        self.raise_(target, 'trusted', self.words('trusted'))
+        after = self.core.store.read()[1]['inputs'][target['source_id']]
+        self.assertEqual({k: v for k, v in after.items() if k != 'trust_raises'}, before)
+        shown = self.core.get_context(target['source_id'], domain='inputs')['matches'][0]
+        self.assertEqual((shown['trust'], shown['provenance']['author_kind']), ('trusted', 'principal'))
+
+    def test_a_rule_is_confirmed_at_most_three_times(self):
+        self.loan(); rule = self.rule()
+        for _ in range(3):
+            again = self.words('trusted')
+            self.agent.confirm_standing_rule(self.op(), rule, expected_revision=self.rev(), **again)
+        fourth = self.words('trusted')
+        self.unchanged(lambda: self.agent.confirm_standing_rule(self.op(), rule, expected_revision=self.rev(), **fourth))
+
+    def test_confirming_cannot_let_records_count_above_untrusted(self):
+        self.loan()
+        rule = self.rule(evidence=[{'name': 'notice', 'description': 'A record', 'record_kinds': ['observation'],
+                                    'min_trust': 'untrusted'}])
+        fresh = self.words('trusted')
+        self.unchanged(lambda: self.agent.confirm_standing_rule(self.op(), rule, expected_revision=self.rev(),
+                                                                evidence_minimums={'notice': 'trusted'}, **fresh))
 
 
 class ClientTextTests(unittest.TestCase):

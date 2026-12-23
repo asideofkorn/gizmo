@@ -554,7 +554,6 @@ class Evolution:
                     item['content'] = selected
                 else: item.pop('content', None)
             # External references stay unresolved until a source adapter can establish access.
-            item['trust'] = source_trust.of_source(state, source_id)
             result.append(item)
         return result
 
@@ -634,11 +633,13 @@ class Evolution:
     def _read_claim(self, state, claim, contract, evidence, rule_status):
         """A claim as readers see it, and why it doesn't fit the contract, if it doesn't."""
         item, issue = projected(claim, contract)
-        item['evidence'] = evidence
-        # The lowest level among what the claim depends on, computed now from the sources themselves.
-        item['trust'] = source_trust.lowest(source.get('trust') for source in evidence)
+        # Trust is a read-time annotation, added here and never in _sources, whose output is hashed into stored
+        # fingerprints (repairs, candidates, reconciliation): a raise or a withdrawal must not change those.
+        _, core = self._core_read()
+        item['evidence'] = [{**source, 'trust': source_trust.of_source(core, source['source_id'])} for source in evidence]
+        # The lowest level among what the claim depends on. The claim's own text is an agent's: never trusted itself.
+        item['cited_trust'] = source_trust.lowest(source['trust'] for source in item['evidence'])
         if claim.get('approval_sources'):
-            _, core = self._core_read()
             item['approval_trust'] = source_trust.of_bindings(core, claim['approval_sources'])
         item['verification'] = 'agent_reported'
         item['approval'] = evolution_approval.level(claim)

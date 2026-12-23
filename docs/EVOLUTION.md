@@ -29,11 +29,12 @@ evidence and its domain contract. The names and their order live in one place, `
   `support-ticket`, `research`, `call-transcript`, `file`) and for whole files and images (`capture_file`,
   `capture_image`); those are `semi_trusted` at most. Worker connections have no capture tools.
 - **Reads.** `get_context`, `get_input_passage` and capture receipts show each input's `trust` and
-  `provenance`. Records and claims have no stored level: an observation, decision or other record shows the
-  lowest level among the sources it cites, and a claim in `query_domain` and `get_context` shows the lowest
-  level among the sources it depends on, each source with its own `trust`. A link, an external reference, a
-  withdrawn source or an unknown one counts as `untrusted`. Because it is computed at read, a raise or a
-  withdrawal shows at once.
+  `provenance`. A record or a claim is text an agent wrote, so it has no level of its own and, cited as a
+  source, counts as `untrusted`: an observation citing the user's words is not the user's words. Readers see
+  `cited_trust`, the lowest level among what it cites (a claim in `query_domain` and `get_context`, with each
+  source's own `trust`). A link, an external reference, a withdrawn source or an unknown one counts as
+  `untrusted`. Everything is computed at read, so a raise or a withdrawal shows at once, and none of it enters
+  the fingerprints that pin repairs, candidates and reconciliation work.
 - **Approval.** Only `trusted` content authored by a principal with authority over the record can carry
   approval: explicit approval on a claim, an answer to a proposed change, relabelling, retiring and undoing
   at `explicit`, creating, confirming or removing a standing rule, an `explicit` decision, executing an
@@ -43,9 +44,12 @@ evidence and its domain contract. The names and their order live in one place, `
   and membership are not built.
 - **Raising a level.** `raise_input_trust` raises up to 16 inputs when the user says, in their own saved
   `trusted` words, who wrote them. The cited words cannot be among the inputs raised, the connection must be
-  attended, levels only go up, and an input never exceeds what its capture could hold. Raising to `trusted`
-  records the user as the author, and refuses an input recorded as written by someone else. Each input keeps
-  `trust_history`. An agent or a connection alone cannot raise a level.
+  attended, levels only go up, and an input never exceeds what its capture could hold. A raise is kept beside
+  the captured level in `trust_raises`, never over it, and counts only while every input it cites still carries
+  approval, checked at each read and each use: withdrawing those words, or the words behind them, ends it
+  everywhere at once and the input reads at its captured level again (`in_effect: false`). A raise to `trusted`
+  reads the user as the author while in effect, and is refused for an input recorded as written by someone
+  else. An agent or a connection alone cannot raise a level.
 - **Inputs saved before levels** are not rewritten. With no recorded level they read as `untrusted`, show
   `trust_recorded: false`, and their provenance reads `unspecified`. So their words no longer count as new
   approval until the user raises them. Approvals already recorded keep their level and protection
@@ -183,9 +187,13 @@ moved on, update its stage" approves every such update, each with the notice tha
   user would have to say. A rule whose words are below `trusted` (saved before trust levels, for example)
   is not in force: `discover` lists it under `standing_rules.needs_confirmation` with what restores it, and
   using it is refused. An evidence item saved before trust levels has no `min_trust` and reads as `trusted`
-  (fail closed); `standing_rules.evidence_minimum` is the one place that decides it. `confirm_standing_rule`
-  records the user's fresh `trusted` words for an existing rule, and optionally `evidence_minimums`, without
-  recreating it; claims it then moves cite those words. It needs an attended connection.
+  (fail closed); `standing_rules.evidence_minimum` is the one place that decides it. A record cited as evidence
+  is an agent's text and counts as `untrusted`, so an item that accepts `record_kinds` must say
+  `min_trust: untrusted`. `confirm_standing_rule` records the user's fresh `trusted` words for an existing rule,
+  and optionally `evidence_minimums`, without recreating it (at most three times; then replace the rule). The
+  rule then rests on every set of words behind it, its creation's and each confirmation's: withdrawing any of
+  them ends it, a rule that has ended cannot be confirmed back, and claims it moves cite them all. It needs an
+  attended connection.
 - **Unattended runs may apply a rule**, under exactly the same checks. The user approved the routine while
   present, and nothing in applying it records a new approval.
 - **Changing a `standing` claim.** A later event under the same rule (or its replacement) may change it, and so

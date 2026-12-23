@@ -83,7 +83,7 @@ def shown(row, level, state):
 
 
 def read_event(row, state):
-    """A Core record as readers see it: its trust level (the lowest it cites, computed now) and, for a decision,
-    its approval."""
-    row = {**row, 'trust': source_trust.of_record(state, row)}
+    """A Core record as readers see it: cited_trust (the lowest level among what it cites, computed now; the record's
+    own text is an agent's and never trusted) and, for a decision, its approval."""
+    row = {**row, 'cited_trust': source_trust.of_record(state, row)}
     return {**row, **shown(row, decision_level(row), state)} if row.get('kind') == 'decision' else row

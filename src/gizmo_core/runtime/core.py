@@ -172,6 +172,14 @@ def _put_input(state, operation_id, metadata, body, fields):
     return row
 
 
+def _request(fields, **given):
+    """A capture's operation payload: what the caller sent. The level and provenance Core derives from it are left
+    out and the arguments are added only when given, so a retry with the same arguments as before trust levels
+    existed matches its receipt."""
+    return {**{k: v for k, v in fields.items() if k not in ("trust", "provenance")},
+            **{k: v for k, v in given.items() if v is not None}}
+
+
 def _source_ref(value):
     """A stable ID for where a file came from, such as opencarry:33FA8C, drive:<file ID> or granola:<note ID>."""
     if value is None:
@@ -706,7 +714,9 @@ class Core:
                     raise ValueError("This version retains the same input. Report the existing capture.")
             same = _same_as(state, source_id, fields["content_sha256"], source_ref)
             return {**_put_input(state, operation_id, metadata, body, fields), **same}
-        receipt = self._write(operation_id, {"tool": "capture_input", **fields}, expected_revision, apply, additive=True)
+        receipt = self._write(operation_id, {"tool": "capture_input", **_request(fields, trust=trust, author_kind=author_kind,
+                                                                           channel=channel)},
+                              expected_revision, apply, additive=True)
         if receipt["result"]["status"] == "captured":
             receipt["result"] = input_capture.describe(receipt["result"], content)
         return receipt
@@ -798,7 +808,7 @@ class Core:
 
     def _verified_capture(self, state, row, requested):
         content = input_capture.input_body(state, row)
-        capture = input_capture.describe(row, content, requested)
+        capture = input_capture.describe(row, content, requested, state)
         if capture["capture_kind"] == "original_media":
             try:
                 image_capture.Originals(self.store).read(row["source_id"], input_capture.original(row))
@@ -942,7 +952,7 @@ class Core:
             row = _put_input(state, operation_id, {**metadata, "captured": capture_date}, b"", fields)
             return {**{key: value for key, value in row.items() if key != "path"}, **same}
 
-        payload = {"tool": "capture_image", **metadata, "captured": captured}
+        payload = {"tool": "capture_image", **_request(metadata, trust=trust, channel=channel), "captured": captured}
         with vault.write_lock():
             receipt = self._write(operation_id, payload, expected_revision, apply, additive=True)
             if receipt["result"]["status"] == "captured":
@@ -1131,10 +1141,10 @@ class Core:
                 "were saved and how many look like duplicates.")
             return result
         if vault is None:
-            return self._write(operation_id, {"tool": "capture_file", **fields}, expected_revision, apply,
+            return self._write(operation_id, {"tool": "capture_file", **_request(fields, trust=trust, author_kind=author_kind, channel=channel)}, expected_revision, apply,
                                additive=True)
         with vault.write_lock():
-            receipt = self._write(operation_id, {"tool": "capture_file", **fields}, expected_revision, apply,
+            receipt = self._write(operation_id, {"tool": "capture_file", **_request(fields, trust=trust, author_kind=author_kind, channel=channel)}, expected_revision, apply,
                                   additive=True)
             if receipt["result"].get("status") == "captured":
                 vault.read(source_id, original)
@@ -1192,7 +1202,7 @@ class Core:
             if content is None:
                 content = input_capture.input_body(state, row)
             receipt = published.get(row["operation_id"]) or self.store.receipt(row["operation_id"])
-            result = input_capture.describe({**row, "revision": receipt["revision"]}, content)
+            result = input_capture.describe({**row, "revision": receipt["revision"]}, content, state=state)
             if exact:
                 if result["capture_kind"] == "original_media":
                     result = self._verified_capture(state, result, None)
@@ -1268,9 +1278,8 @@ class Core:
         metadata = input_capture.describe({**row, "revision": revision}, content)
         # The level is what it is now, also for a historical read: a raise since then applies.
         current = state.get("inputs", {}).get(source_id)
-        metadata = {**{k: v for k, v in metadata.items() if k not in ("trust", "trust_recorded", "trust_history")},
-                    **source_trust.shown(current), **({"trust_history": current["trust_history"]}
-                                                      if current.get("trust_history") else {})}
+        metadata = {**{k: v for k, v in metadata.items() if k not in ("trust", "trust_recorded", "trust_raises")},
+                    **source_trust.shown(current, state)}
         if metadata["capture_kind"] == "original_media" and not content:
             raise ValueError("Use get_image_original for original media; this one keeps no text to expand.")
         lines = content.splitlines()
@@ -1359,8 +1368,8 @@ class Core:
         """Raise saved inputs to a higher trust level on the user's own word. approval_sources are saved trusted
         inputs holding what the user said about who wrote these inputs; they cannot be among the inputs raised.
         Levels only go up, and an input never exceeds what its capture could hold (a link, a whole file, an image
-        or another person's writing never becomes trusted). Raising to trusted records the user as its author.
-        Each input keeps the history of its raises."""
+        or another person's writing never becomes trusted). A raise is kept beside the captured level, never over
+        it, and counts only while the cited words still carry approval: withdrawing them ends it at once."""
         record_approval.refuse_unattended(self.unattended, "Raising a trust level")
         source_trust.checked(trust)
         if (not isinstance(source_ids, list) or not 1 <= len(source_ids) <= source_trust.MAX_RAISED
@@ -1379,21 +1388,20 @@ class Core:
                 row = inputs.get(source_id)
                 if row is None:
                     raise ValueError(f"{source_id} is not a saved, unwithdrawn input in this workspace.")
-                current, origin = source_trust.of_input(row), source_trust.provenance_of(row)
+                current = source_trust.of_input(state, row)
                 if source_trust.at_least(current, trust):
                     raise ValueError(f"{source_id} is already {current}. A level only goes up.")
                 top = source_trust.ceiling(row.get("type"), row.get("coverage"), row.get("capture_kind") == "original_media")
                 if not source_trust.at_least(top, trust):
                     raise ValueError(f"{source_id} is {top} at most: it holds other people's content.")
-                if trust == source_trust.APPROVAL:
-                    if origin["author_kind"] not in (source_trust.PRINCIPAL, source_trust.UNSPECIFIED):
-                        raise ValueError(f"{source_id} was recorded as written by {origin['author_kind']}, so it "
-                                         "cannot become trusted.")
-                    row["provenance"] = {**origin, "author_kind": source_trust.PRINCIPAL}
-                row["trust"] = trust
-                row.setdefault("trust_history", []).append({
-                    "from": current, "to": trust, "operation_id": operation_id, "raised_at": _today(),
-                    "approved_by": approval["approved_by"], "approval_sources": approval["approval_sources"]})
+                recorded = source_trust.captured_author_kind(row)
+                if trust == source_trust.APPROVAL and recorded not in (source_trust.PRINCIPAL, source_trust.UNSPECIFIED):
+                    raise ValueError(f"{source_id} was recorded as written by {recorded}, so it cannot become trusted.")
+                # Kept beside the captured level, never over it. "words", not approval_sources: the input does not
+                # depend on these words, only the raise does (source_trust reads it at each use).
+                row.setdefault("trust_raises", []).append({
+                    "from": current, "to": trust, "words": list(approval_sources), "approved_by": approved_by,
+                    "operation_id": operation_id, "raised_at": _today()})
                 raised.append({"source_id": source_id, "from": current, "to": trust})
             return {"status": "raised", "raised": raised, **approval}
         return self._write(operation_id, payload, expected_revision, apply)

@@ -111,6 +111,7 @@ def checked(domain, predicates, trigger, evidence, fields=None, subjects=None, v
                 raise ValueError('Only saved inputs have an author; leave out record_kinds or author.')
         item = copy.deepcopy(item)
         item['min_trust'] = source_trust.checked(item.get('min_trust', source_trust.APPROVAL), 'min_trust')
+        _record_minimum(item)
         required.append(item)
     if len({item['name'] for item in required}) != len(required):
         raise ValueError('Each evidence item needs its own name.')
@@ -118,6 +119,17 @@ def checked(domain, predicates, trigger, evidence, fields=None, subjects=None, v
     if len(json.dumps(rule, allow_nan=False)) > 12000:
         raise ValueError('The rule is too large.')
     return rule
+
+
+MAX_CONFIRMATIONS = 3
+
+
+def _record_minimum(item):
+    """A record is an agent's text, so as evidence it is untrusted (source_trust.of_source); an item that accepts
+    records must say so, or no record could ever satisfy it."""
+    if item.get('record_kinds') and item['min_trust'] != source_trust.UNTRUSTED:
+        raise ValueError(f"Evidence '{item['name']}' accepts records, which an agent writes, so its min_trust must be "
+                         "untrusted. To require the user's or a known source's own words, name input_types instead.")
 
 
 def reference_checked(reference):
@@ -144,10 +156,21 @@ def unrecorded_minimums(rule):
 
 
 def words(rule):
-    """Who approved the rule and the saved words it rests on now: the latest confirmation, else its creation."""
+    """Who approved the rule last and with which words: the latest confirmation, else its creation. These must
+    carry approval now for the rule to be in force."""
     latest = (rule.get('confirmations') or [None])[-1]
     source = latest or rule
     return source['approved_by'], source['approval_sources']
+
+
+def all_words(rule):
+    """Every set of the user's words that ever established the rule: its creation and each confirmation. The rule
+    rests on all of them, so withdrawing any one ends it, and claims it moves cite them all."""
+    found = []
+    for source in [*rule['approval_sources'], *(s for c in rule.get('confirmations', []) for s in c['approval_sources'])]:
+        if source not in found:
+            found.append(source)
+    return found
 
 
 def recorded(reference):
@@ -207,12 +230,20 @@ def confirm(engine, state, rule_id, minimums, approved_by, approval_sources, rec
     Every evidence item comes out with a recorded min_trust: the one given, else the one it had, else trusted."""
     approval_levels.verified(engine, approval_levels.EXPLICIT, approved_by, approval_sources)
     rule = _active(state.get('standing_rules', {}), rule_id)
+    # Confirming never undoes a withdrawal: a rule whose words are gone has ended; create a new one.
+    if status(engine, state, rule_id) not in ('in_force', NEEDS_CONFIRMATION):
+        raise ValueError(f"Standing rule {rule_id} has ended: words it rests on were withdrawn or changed. It cannot be "
+                         "confirmed back; read the rule to the user and create a new one if they want it.")
+    if len(rule.get('confirmations', [])) >= MAX_CONFIRMATIONS:
+        raise ValueError(f"Standing rule {rule_id} was confirmed {MAX_CONFIRMATIONS} times; replace it with "
+                         "create_standing_rule(replaces=...) instead.")
     names = {item['name'] for item in rule['evidence']}
     if set(minimums) - names:
         raise ValueError(f"evidence_minimums names evidence this rule does not have; it has: {', '.join(sorted(names))}.")
     for item in rule['evidence']:
         item['min_trust'] = minimums.get(item['name'], item.get('min_trust') if source_trust.known(item.get('min_trust'))
                                          else source_trust.APPROVAL)
+        _record_minimum(item)
     settled = {item['name']: item['min_trust'] for item in rule['evidence']}
     rule.setdefault('confirmations', []).append({'recorded_at': recorded_at, 'approved_by': approved_by,
                                                  'approval_sources': copy.deepcopy(approval_sources),
@@ -231,7 +262,9 @@ def _active(rules, rule_id):
 
 
 def _words_available(engine, rule):
-    return all(found['availability'] == 'available' for found in engine._sources(words(rule)[1]))
+    bindings = all_words(rule)
+    return all(found['availability'] == 'available' for start in range(0, len(bindings), 16)
+               for found in engine._sources(bindings[start:start + 16]))
 
 
 def _words_approve(engine, rule):
@@ -314,8 +347,7 @@ def applied(engine, state, reference, action, claim, after, fields, sources):
                                   f'the user, may change it.{ask}')
     _evidence(engine, core, rule, reference['evidence'], sources)
     _unused(engine, state, core, rule, reference['evidence'], claim)
-    approved_by, approval_sources = words(rule)
-    return {**rule, 'approved_by': approved_by, 'approval_sources': approval_sources}
+    return {**rule, 'approved_by': words(rule)[0], 'approval_sources': all_words(rule)}
 
 
 def _evidence(engine, core, rule, given, sources):
