@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import re
 import subprocess
@@ -36,16 +37,28 @@ def write_conflict(message, per_record=False):
     return error
 
 
+REVISION_CHANGED = "Workspace revision changed"
+
+
 def counted(transact):
     """Count one write attempt per transact call, and its write conflict once if it ends in one.
-    Counts only: no operation ID, argument or writer reaches the metrics."""
-    def call(self, *args, **kwargs):
+
+    A stale-revision refusal (strict or per-record) whose expected revision this store can show is not in its history
+    (knows_revision is False, such as a revision from another Gizmo workspace) is not a conflict: nothing
+    moved under the write. It counts write_unknown_revision instead and is marked unknown_revision, which
+    Core turns into its "not a revision of this workspace" refusal. Counts only: no operation ID, argument
+    or writer reaches the metrics."""
+    def call(self, operation_id, payload, expected_revision, *args, **kwargs):
         request_metrics.count("write_attempts")
         try:
-            return transact(self, *args, **kwargs)
+            return transact(self, operation_id, payload, expected_revision, *args, **kwargs)
         except Conflict as error:
             kind = getattr(error, "write_conflict", None)
-            if kind:
+            if (kind and str(error).startswith(REVISION_CHANGED)
+                    and getattr(self, "knows_revision", lambda _: None)(expected_revision) is False):
+                error.write_conflict, error.unknown_revision = None, True
+                request_metrics.count("write_unknown_revision")
+            elif kind:
                 request_metrics.count("write_conflicts")
                 if kind == "per_record":
                     request_metrics.count("write_conflicts_per_record")
@@ -308,6 +321,22 @@ class Store:
         """Every commit revision descends from, itself included, as merge-base --is-ancestor counts them."""
         listed = self._git("rev-list", revision, "--", check=False)
         return frozenset(listed.stdout.decode().split()) if listed.returncode == 0 else frozenset()
+
+    def knows_revision(self, revision):
+        """False when revision can be shown not to be in this workspace's history: a PostgreSQL revision, or
+        a full commit ID this repository doesn't have. True when it is a commit here. None when it can't
+        tell (anything else), so callers keep their usual message."""
+        if not isinstance(revision, str):
+            return None
+        if revision.startswith("pg:"):
+            return False
+        if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", revision):
+            return None
+        try:
+            found = self._git("cat-file", "-e", f"{revision}^{{commit}}", check=False).returncode == 0
+        except Exception:
+            return None
+        return found
 
     def historical_state(self, revision):
         """The state published at an earlier revision of this workspace."""

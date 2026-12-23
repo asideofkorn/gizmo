@@ -99,6 +99,19 @@ def same_writer(test, found, expected):
     test.assertRegex(found["at"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
 
 
+def write_counts(call):
+    """The write_ counts one call leaves in its metrics, whether or not it ends in a conflict."""
+    attempt = request_metrics.Attempt("fixture")
+    token = request_metrics.CURRENT.set(attempt)
+    try:
+        call()
+    except Conflict:
+        pass
+    finally:
+        request_metrics.CURRENT.reset(token)
+    return {k: v for k, v in attempt.counts.items() if k.startswith("write_")}
+
+
 class WriterTable:
     """Write operation × identity source, against one store kind (make_workspace)."""
 
@@ -383,6 +396,36 @@ class WriterTable:
                 shown += text.count('"writer"')
         self.assertGreater(shown, 0, "reads did show writers, none of them the reader's")
 
+    def test_a_revision_from_another_workspace_is_refused_once_and_not_counted_as_a_conflict(self):
+        """The refusal naming another workspace's revision is decided where the store counts the write: one
+        attempt and one write_unknown_revision, never a write conflict. A stale revision of this workspace is
+        still one conflict."""
+        task = self.task()
+        foreign = "f" * 40  # a commit ID neither store has published
+        with self.assertRaisesRegex(Conflict, "not a revision of this workspace"):
+            self.core.set_task_status(self.op(), task, "completed", foreign)
+        self.assertEqual(write_counts(lambda: self.core.set_task_status(self.op(), task, "completed", foreign)),
+                         {"write_attempts": 1, "write_unknown_revision": 1})
+        stale = self.rev()
+        with As(SETUP):
+            self.core.update_task(self.op(), task, "fixture rename", self.rev(), title="Tidy shelf 4")
+        found = write_counts(lambda: self.core.update_task(self.op(), task, "fixture rename", stale, title="Tidy shelf 5"))
+        self.assertEqual((found.get("write_attempts"), found.get("write_conflicts"), found.get("write_unknown_revision")),
+                         (1, 1, None))
+
+    def test_a_labelled_workspace_still_records_the_writer_and_keeps_the_label_out_of_it(self):
+        labelled = Core(self.root, writable=True, label="Work")
+        with As(SOURCES["caller_client_info"][0]):
+            answer = labelled.capture_input(operation_id="op-labelled", title="Fictional note", input_type="observation",
+                                            content="A fictional labelled fact.", author="Fixture author",
+                                            captured="2026-12-01", coverage="full", tags=["fixture"],
+                                            expected_revision=self.rev())
+        self.assertEqual(answer["workspace"], "Work")
+        same_writer(self, labelled.store.writer_of("op-labelled"), SOURCES["caller_client_info"][1])
+        stored = labelled.store.read()[1]["inputs"][answer["result"]["source_id"]]
+        same_writer(self, stored["writer"], SOURCES["caller_client_info"][1])
+        self.assertNotIn("Work", json.dumps(stored["writer"]))
+
     def test_the_writer_is_read_only_inside_a_write(self):
         with As(SOURCES["caller_client_info"][0]):
             with self.assertRaises(provenance.OutsideWrite):
@@ -646,16 +689,7 @@ class WriteConflictCountTests(unittest.TestCase):
         self.root = git_workspace(temp.name)
         self.core = Core(self.root, writable=True)
 
-    def counted(self, call):
-        attempt = request_metrics.Attempt("fixture")
-        token = request_metrics.CURRENT.set(attempt)
-        try:
-            call()
-        except Conflict:
-            pass
-        finally:
-            request_metrics.CURRENT.reset(token)
-        return {k: v for k, v in attempt.counts.items() if k.startswith("write_")}
+    counted = staticmethod(write_counts)
 
     def test_a_stale_write_counts_one_attempt_and_one_conflict_and_a_reused_id_none(self):
         saved = self.core.capture_input(operation_id="op-a", title="Fictional", input_type="observation",

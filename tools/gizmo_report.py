@@ -23,7 +23,8 @@ Invariants: the violation count from the latest `gizmo_invariants.py check --sav
 
 Writes: writes attempted and write conflicts (writes the store refused because the workspace moved under
 them, counted once per write; of those, the ones the PostgreSQL per-record check refused), from the
-per-call metric counts, and the conflict rate. Also the number of distinct agents and sessions that wrote
+per-call metric counts, and the conflict rate. A write refused because its expected revision is not in this
+workspace's history (one from another Gizmo workspace) is counted apart, not as a conflict. Also the number of distinct agents and sessions that wrote
 in the period, counted from the writer each write stored, read through the reader profile (WORKSPACE).
 Counts only: no agent or session value, operation ID or record content is shown.
 """
@@ -42,7 +43,7 @@ DAILY = "metrics-daily.jsonl"
 REPOSITORY = "asideofkorn/gizmo"
 LABEL = "agent-ready"
 WORKSPACE = ROOT / "runtime" / "profiles" / "reader"
-WRITE_COUNTS = ("write_attempts", "write_conflicts", "write_conflicts_per_record")
+WRITE_COUNTS = ("write_attempts", "write_conflicts", "write_conflicts_per_record", "write_unknown_revision")
 
 
 def _lines(path):
@@ -359,6 +360,7 @@ def report(root=ROOT, days=7, today=None, pulls=None, workspace=None):
         "invariants": invariants(root),
         "writes": {"attempted": writes["write_attempts"], "conflicts": writes["write_conflicts"],
                    "per_record_conflicts": writes["write_conflicts_per_record"],
+                   "unknown_revision": writes["write_unknown_revision"],
                    "conflict_rate": round(writes["write_conflicts"] / writes["write_attempts"], 4)
                    if writes["write_attempts"] else None,
                    "writers": writers(workspace or (WORKSPACE if root == ROOT else root / "runtime" / "profiles" / "reader"),
@@ -398,6 +400,8 @@ def writes_text(w):
         return []
     lines = ["", f"## Writes: {w['attempted']} attempted, {w['conflicts']} conflicts (rate {w['conflict_rate']}); "
                  f"{w['per_record_conflicts']} refused by the per-record check"]
+    if w.get("unknown_revision"):
+        lines.append(f"Refused as not a revision of this workspace (not conflicts): {w['unknown_revision']}.")
     who = w.get("writers")
     if who is None or "unread" in who:
         lines.append(f"Writers: the workspace wasn't read ({(who or {}).get('unread', 'not attempted')}).")

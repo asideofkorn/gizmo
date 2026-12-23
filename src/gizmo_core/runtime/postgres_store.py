@@ -8,6 +8,7 @@ from contextlib import contextmanager
 import copy
 import hashlib
 import json
+import re
 import os
 import random
 import time
@@ -664,6 +665,24 @@ class PostgresStore:
 
     def _file(self, path, revision):
         return read_session.memo('blob',(str(self.root),self.workspace,self.role,revision,path),lambda:self._file_uncached(path,revision))
+
+    def knows_revision(self, revision):
+        """False when revision can be shown not to be in this workspace's history (PostgreSQL keeps every
+        revision it published, in every scope): a Git commit ID, or a pg: revision this workspace never
+        published. True when it published it. None when it can't tell, so callers keep their usual message."""
+        if not isinstance(revision, str):
+            return None
+        if re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', revision):
+            return False
+        if not re.fullmatch(r'pg:[0-9a-f]{32}', revision):
+            return None
+        try:
+            with self._connect() as conn:
+                row = conn.execute('SELECT 1 FROM gizmo_pg_revisions WHERE workspace=%s AND revision=%s',
+                                   (self.workspace, revision)).fetchone()
+        except Exception:
+            return None
+        return row is not None
 
     def _file_uncached(self, path, revision):
         with self._connect() as conn:

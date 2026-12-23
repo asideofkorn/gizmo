@@ -598,11 +598,13 @@ class _OtherPaths:
         await self.app(scope, receive, send)
 
 
-def build_servers(root):
-    """The read and write profiles keyed by scope, without file roots or withheld tools."""
+def build_servers(root, *, label=None, server_name=None):
+    """The read and write profiles keyed by scope, without file roots or withheld tools. label and
+    server_name are the operator's --label and --server-name, the same for every token."""
+    naming = dict(label=label, server_name=server_name)
     servers = {
-        READ_SCOPE: gateway.build_server(root, False, False, client_label="remote-http"),
-        WRITE_SCOPE: gateway.build_server(root, True, True, client_label="remote-http", can_review=False),
+        READ_SCOPE: gateway.build_server(root, False, False, client_label="remote-http", **naming),
+        WRITE_SCOPE: gateway.build_server(root, True, True, client_label="remote-http", can_review=False, **naming),
     }
     for server in servers.values():
         tools = server._tool_manager._tools
@@ -691,7 +693,7 @@ def _jsonrpc(message_id, **fields):
 
 def build_app(root, *, resource_url, issuer, verifier, servers=None, limiter=None, introspections=None,
               unverified_log=None, log=None, audit=None, proxy_header=None, other_log=None, identity_log=None,
-              heartbeat_seconds=HEARTBEAT_SECONDS):
+              heartbeat_seconds=HEARTBEAT_SECONDS, label=None, server_name=None):
     """The Starlette app: metadata, the authenticated /mcp endpoint and 404 for anything else.
 
     limiter counts requests per verified token; introspections is the budget shared by tokens not
@@ -700,7 +702,7 @@ def build_app(root, *, resource_url, issuer, verifier, servers=None, limiter=Non
     proxy_header names the header that carries the caller's address."""
     resource_url = _check_url(resource_url, "--resource-url", path=MCP_PATH)
     proxy_header = check_proxy_header(proxy_header)
-    servers = servers or build_servers(root)
+    servers = servers or build_servers(root, label=label, server_name=server_name)
     limiter = limiter or RateLimiter()
     introspections = introspections or RateLimiter(limit=INTROSPECTION_LIMIT)
     unverified_log = unverified_log or RateLimiter(limit=UNVERIFIED_LOG_LIMIT)
@@ -928,7 +930,8 @@ def serve(args):
         raise ValueError("--audit-log must be a file in an existing folder the watcher's group can read.")
     app = build_app(args.workspace, resource_url=args.resource_url, issuer=args.issuer, verifier=verifier,
                     audit=AuditFile(audit_log) if audit_log else None,
-                    proxy_header=getattr(args, "trusted_proxy_header", None))
+                    proxy_header=getattr(args, "trusted_proxy_header", None),
+                    label=getattr(args, "label", None), server_name=getattr(args, "server_name", None))
     app.state.call_log.write({"event": "start", "mode": "serve-http"})
     gateway._emit({"event": "start", "workspace": gateway.workspace_id(args.workspace), "profile": "remote-http",
                    "version": gateway.DESCRIPTION, "mode": "serve-http"})
