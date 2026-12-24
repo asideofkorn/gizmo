@@ -23,7 +23,7 @@ MAX_TEXT = 4000
 RETURNED_LIMIT = 25
 REDACTED = "[REDACTED]"
 READ_TOOLS = {"get_context", "find_tasks", "list_tasks"}
-WRITE_TOOLS = {"capture_entity", "correct_entity", "confirm_identity", "capture_file", "capture_task", "set_task_status", "update_task", "capture_input", "withdraw_input",
+WRITE_TOOLS = {"capture_entity", "correct_entity", "confirm_identity", "capture_file", "capture_task", "set_task_status", "update_task", "capture_input", "raise_input_trust", "withdraw_input",
                "withdraw_record", "correct_record", "capture_observation", "record_decision", "record_feedback",
                "propose_operation", "execute_operation", "report_outcome", "propose_improvement"}
 ID_KEYS = ("task_id", "source_id", "item_id", "recipe_id", "proposal_id", "id")

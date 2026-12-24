@@ -95,9 +95,12 @@ class RetrievalIntegrityTests(unittest.TestCase):
         claim=self.e.capture_claim('entity-claim','people',second,'employer','Example Labs',[self.source],self.rev())['result']['claim_id']
         before=self.read(query=second)
         self.assertIn(claim,[x['claim_id'] for x in before['matches']])
+        yes=self.core.capture_input(operation_id='yes',title='Fictional answer',input_type='observation',
+            content='Fixture agent: Same person? Fictional owner: Yes.',coverage='full',author='Fictional owner',captured=None,
+            tags=['fixture'],expected_revision=self.core.store.read()[0],trust='trusted')['result']['source_id']
         self.core.confirm_identity('merge',[{'entity_id':first,'other_id':second,'answer':'same'}],
                                    expected_revision=self.core.store.read()[0], basis='Fictional explicit confirmation',
-                                   approved_by=first, approval_sources=[source])
+                                   approved_by=first, approval_sources=[yes])
         after=self.read(subject='Avery Example')
         self.assertEqual(after['subject_scope']['entity_id'],first)
         self.assertIn(claim,[x['claim_id'] for x in after['matches']])
