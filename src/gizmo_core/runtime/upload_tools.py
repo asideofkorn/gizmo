@@ -174,7 +174,7 @@ class UploadTools:
                 waited = {"seconds": round(time.monotonic() - started, 1),
                           "ended": ("not_allowed" if not allowed else
                                     "finished" if link is None or link["status"] in uploads.FINISHED else "wait_ended")}
-        _, state = self.store.read()
+        _, state = self._read()
         record = state.get("uploads", {}).get(upload_id)
         link = links.get(upload_id)
         if record is not None:
@@ -196,7 +196,7 @@ class UploadTools:
         return view
 
     def _recent_uploads(self):
-        _, state = self.store.read()
+        _, state = self._read()
         records = state.get("uploads", {})
         rows = {}
         for link in uploads.Links(self.store, create=False).recent():

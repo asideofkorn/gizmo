@@ -19,6 +19,7 @@ import provenance
 import read_session
 import request_metrics
 import search_terms
+import withdrawn_support
 from store import Conflict, Snapshot, _encode, _path, counted, since_filter, write_conflict
 
 SCOPES = ('core', 'evolution', 'work')
@@ -90,20 +91,10 @@ def _json(value):
     return Jsonb(json.loads(_encode(value)))
 
 
-def _refs(value):
-    """Source dependencies used by the supported Core/Evolution payload schemas."""
-    found = set()
-    if isinstance(value, dict):
-        for key, item in value.items():
-            if key in ('source_id', 'input_id') and isinstance(item, str):
-                found.add(item)
-            elif key in ('sources', 'source_ids', 'approval_sources') and isinstance(item, list):
-                found.update(v for v in item if isinstance(v, str))
-            found.update(_refs(item))
-    elif isinstance(value, list):
-        for item in value:
-            found.update(_refs(item))
-    return found
+# One definition of what a payload cites, shared with withdrawn_support so both stores judge a record by the
+# same edges: the reader's view (_filter) and the stubs of withheld records (_withheld) use it.
+_refs = withdrawn_support.refs
+_dependencies = withdrawn_support.dependencies
 
 
 def _redact(value,denied):
@@ -392,6 +383,50 @@ class PostgresStore:
                 return frozenset(denied)
             denied=following
 
+    def restricted_ids(self):
+        """What this role may not read whatever its withdrawal (see _restricted_uncached). Readers outside the
+        store use it before they reveal anything about a record, including its ID."""
+        with self._connect() as conn:
+            return self._restricted(conn)
+
+    def _restricted(self, conn):
+        return read_session.memo('restricted', (str(self.root),self.workspace,self.role), lambda: self._restricted_uncached(conn))
+
+    def _restricted_uncached(self, conn):
+        """Sources this role may not read whatever their withdrawal, and what references them. A source the role
+        could never read stays restricted after it is withdrawn: withdrawal never widens what a role sees."""
+        rows=conn.execute('SELECT source_id,withdrawn,allowed_roles,metadata FROM gizmo_pg_sources WHERE workspace=%s', (self.workspace,)).fetchall()
+        restricted={key for key,withdrawn,roles,metadata in rows if self.role not in (roles or ())}
+        references={key:_refs(metadata) for key,_,_,metadata in rows}
+        while True:
+            following=restricted | {key for key,refs in references.items() if refs & restricted}
+            if following==restricted:
+                return frozenset(restricted)
+            restricted=following
+
+    @staticmethod
+    def _withheld(raw, filtered, restricted):
+        """Derived Core records (withdrawn_support.DERIVED) the reader's view left out: their identity and
+        citations, never their content, so readers can list them as affected. withdrawn_support.reader_view lists
+        only those whose support a withdrawal reached. A record that also rests on a source this role may not read
+        stays out entirely."""
+        if all(len(raw.get(c) or {}) == len(filtered.get(c) or {}) for c in withdrawn_support.DERIVED):
+            return {}
+        # The same dependency walk and fixed point as the reader's view, over every collection, seeded with what
+        # this role may not read: anything that reaches a restricted source, by any edge, stays out entirely.
+        deps = {key: _dependencies(row) - {key} for collection in COLLECTIONS if not collection.startswith('withdrawn_')
+                and isinstance(raw.get(collection), dict) for key, row in raw[collection].items()}
+        blocked = set(restricted)
+        while True:
+            following = blocked | {key for key, found in deps.items() if found & blocked}
+            if following == blocked:
+                break
+            blocked = following
+        return {key: withdrawn_support.stub(collection, key, row)
+                for collection in withdrawn_support.DERIVED
+                for key, row in (raw.get(collection) or {}).items()
+                if key not in (filtered.get(collection) or {}) and key not in blocked}
+
     def _path_bindings(self, conn):
         return read_session.memo('path_bindings', (str(self.root),self.workspace), lambda: self._path_bindings_uncached(conn))
 
@@ -419,16 +454,7 @@ class PostgresStore:
         return not any(source_id in denied for source_id in bindings.get(path,()))
 
     def _filter(self, state, denied):
-        def dependencies(value):
-            found=_refs(value)
-            if isinstance(value,dict):
-                for key,item in value.items():
-                    if key in ('work_id','candidate_id','claim_id','repair_id') and isinstance(item,str):found.add(item)
-                    if key in ('claim_ids','pair') and isinstance(item,list):found.update(v for v in item if isinstance(v,str))
-                    found.update(dependencies(item))
-            elif isinstance(value,list):
-                for item in value:found.update(dependencies(item))
-            return found
+        dependencies=_dependencies
         denied=set(denied)
         if not denied:
             # Nothing is withdrawn or role-restricted, so every payload is returned
@@ -515,6 +541,7 @@ class PostgresStore:
             # the candidate which supplies the authorization dependency. Public
             # Evolution reads revalidate every binding against current Core.
             state = raw_state if self.scope == 'evolution' else self._filter(raw_state, self._denied(conn))
+            withheld = {} if self.scope == 'evolution' else self._withheld(raw_state, state, self._restricted(conn))
             receipt_rows = conn.execute('SELECT operation_id,fingerprint,revision,parent,result,withdrawn_by FROM gizmo_pg_receipts '
                                        'WHERE workspace=%s AND scope=%s', (self.workspace,self.scope)).fetchall()
             receipts = {key:{'fingerprint':fp,'revision':rev,'parent':parent,'result':result,
@@ -525,7 +552,10 @@ class PostgresStore:
                 raise _raced('Workspace changed while loading; retry.')
         if self.scope == 'evolution' and (type(state.get('evolution_format',1)) is not int or state.get('evolution_format',1) not in range(1,6)):
             raise Conflict('Unsupported evolution workspace format.')
-        return revision, revision, PostgresSnapshot(self,revision,state,seq), receipts
+        snapshot = PostgresSnapshot(self,revision,state,seq)
+        # Never a state key: it is not a collection and must never be written back.
+        snapshot.withheld_records = withheld
+        return revision, revision, snapshot, receipts
 
     @staticmethod
     def _input_terms_entry(state, row):

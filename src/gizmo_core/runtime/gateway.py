@@ -131,7 +131,10 @@ DESCRIPTIONS = {
     ),
     "withdraw_input": (
         "Withdraw a captured input when the user asks to remove it. Its content disappears from "
-        "the workspace and all reads; the result lists dependent tasks and records. Set "
+        "the workspace and all reads; the result lists dependent tasks and records. Records, tasks and claims "
+        "that cite it, directly or through other records, are not changed: reads list them as affected by the "
+        "withdrawal, with which support is gone and which is left, and withhold their content. get_context with "
+        "its source ID lists what it reached. Set "
         "include_dependents=true when the user wants those removed too. Tell the user that erasing "
         "it from history needs the operator purge."
     ),
