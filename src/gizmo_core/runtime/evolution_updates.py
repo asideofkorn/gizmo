@@ -83,6 +83,15 @@ def prepared(engine, state, claim, sources, changes, value, as_of, correction=Fa
             raise ValueError('This claim has named fields: supply changes={field: new value}.' if isinstance(before, dict)
                              else 'This claim is a single value: supply value.')
         after = {**before, **copy.deepcopy(changes)} if changes is not None else copy.deepcopy(value)
+        if changes is not None:
+            # Setting a field the owner rolled back to null removes it, so the claim can leave rolled_back_field.
+            import evolution_additions
+            active = engine._active(state, claim['domain'])
+            if active:
+                predicate = projected(claim, active['contract'])[0]['predicate']
+                for field in active.get('rolled_back_fields', {}).get(predicate, []):
+                    if field in changes and changes[field] is None:
+                        after.pop(field, None)
     fields = changed_fields(before, after)
     if not fields:
         raise ValueError('The claim already holds these values.')
@@ -96,7 +105,8 @@ def prepared(engine, state, claim, sources, changes, value, as_of, correction=Fa
     if not correction and isinstance(after, dict):
         import evolution_additions
         retired = evolution_additions.retired_change(active, claim['domain'],
-                                                     projected(claim, contract)[0]['predicate'], fields)
+                                                     projected(claim, contract)[0]['predicate'],
+                                                     [field for field in fields if field in after])
         if retired:
             raise ValueError(retired)
     # A correction may not fit the contract; it asks for a model review of the contract instead.

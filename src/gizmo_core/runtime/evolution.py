@@ -579,15 +579,15 @@ class Evolution:
         return Withdrawn(core)
 
     def _worker_contract(self, state, domain):
-        """What a worker drafts from: the reviewed contract, with provisional additions listed beside it rather than
-        declared in it, so a draft doesn't carry them into a version an operator promotes."""
+        """What a worker drafts from: the reviewed contract, with the owner's rollbacks listed beside it. Provisional
+        additions are not shown: drafting reads owner-only (see _view), so an addition never changes an assignment."""
         reviewed, active = self._reviewed(state, domain), self._active(state, domain)
         if reviewed is None or active is reviewed:
             return reviewed
         import evolution_additions
         shown = copy.deepcopy(reviewed)
         # The owner's rollback is a decision too: drafting is told, so it doesn't propose undoing it.
-        listed = {key: copy.deepcopy(active[key]) for key in ('provisional_fields', 'rolled_back_fields') if key in active}
+        listed = {key: copy.deepcopy(active[key]) for key in ('rolled_back_fields',) if key in active}
         if listed:
             shown.update(listed, provisional_note=evolution_additions.WORKER_NOTE)
         return shown
@@ -686,7 +686,7 @@ class Evolution:
                      'fingerprint':digest(current.get('entities',{}).get(ref))} for ref in sorted(references)}
 
     @request_metrics.measured('retrieval', None)
-    def _view(self, state, domain, contract=None, overlay=None):
+    def _view(self, state, domain, contract=None, overlay=None, owner_only=False):
         """Claims read against the contract in force (or contract, with overlay: the version it comes from).
 
         Provisional additions are kept out of authority entirely, and this is where that is enforced: a claim that
@@ -695,12 +695,23 @@ class Evolution:
         one holding a rolled-back field with reason rolled_back_field. Neither is ever in matches or in a
         cardinality group, so adding, confirming nothing, rolling back, superseding or withdrawing an addition never
         changes the standing of any other claim. Only the owner's confirmation, which writes a reviewed version, brings
-        such a claim into matches."""
-        active = self._active(state, domain)
-        if contract is None:
-            contract, overlay = (active or {}).get('contract'), active
+        such a claim into matches.
+
+        owner_only=True reads against the reviewed version (or contract) with only the owner's rollbacks laid over
+        it, as if no provisional addition existed: drafting, evaluation and promotion use it, so an agent's addition
+        can neither block nor change them. A claim holding a provisional field reads there as it would without the
+        addition (object_fields, a model gap a draft may resolve)."""
         import evolution_additions
-        unconfirmed = evolution_additions.unsettled(state, domain)
+        if owner_only:
+            base = self._reviewed(state, domain) if contract is None else {'version': None, 'contract': contract}
+            overlay = evolution_additions.owner_only(state, domain, base)
+            contract = (overlay or {}).get('contract')
+            unconfirmed = {key: row['addition_id'] for key, row in evolution_additions.retired(state, domain).items()}
+        else:
+            active = self._active(state, domain)
+            if contract is None:
+                contract, overlay = (active or {}).get('contract'), active
+            unconfirmed = evolution_additions.unsettled(state, domain)
         matches, provisional, gaps = [], [], []
         rule_status, restricted = {}, None
         for claim in self._claims(state, domain):
@@ -722,7 +733,8 @@ class Evolution:
                 item.update(evolution_additions.marked(overlay, item))
                 issue = evolution_additions.rolled_back(overlay, item, issue) or issue
                 if not issue and evolution_additions.unreviewed(unconfirmed, overlay, claim, item):
-                    issue = evolution_additions.PROVISIONAL_FIELD
+                    # In the owner-only view the only unsettled names are rolled back (reached through a rename).
+                    issue = 'rolled_back_field' if owner_only else evolution_additions.PROVISIONAL_FIELD
             if any(row['canonical'] is None for row in self._entity_status(claim).values()):
                 issue = 'unknown_entity'
             if issue:
@@ -988,7 +1000,7 @@ class Evolution:
         return None
 
     def _nominate(self, state, domain, reason):
-        matches, provisional, gaps = self._view(state, domain)
+        matches, provisional, gaps = self._view(state, domain, owner_only=True)
         fingerprint = self._fingerprint(state, domain)
         draft_version = self._draft_version(state, domain)
         legacy_predecessor = None
@@ -1151,8 +1163,9 @@ class Evolution:
         pass approved_by (their entity handle) and approval_sources=[{source_id, revision, locator}]. Confirming
         writes a new contract version declaring the fields. Rolling back retires the name for good and changes no
         claim: claims holding a value in it keep it and stay readable, listed under provisional with reason
-        rolled_back_field. All decisions apply or none. Refused while the contract in force is withheld. Needs an
-        attended local connection."""
+        rolled_back_field. Confirming is refused if a claim holding the field would take a claim out of matches;
+        the refusal names them. All decisions apply or none. Refused while the contract in force is withheld. Needs
+        an attended local connection."""
         import evolution_additions
         if self.worker_id: raise PermissionError('Workers contribute through their fenced assignments.')
         if not self.writable: raise PermissionError('Read-only evolution connection.')
@@ -1909,7 +1922,7 @@ class Evolution:
             if job['type']=='domain-draft' and job['spec'].get('context_format')=='claim_evidence_refs_v3':
                 return self._sampled_draft(state,job,claims)
             raise ValueError('Domain exceeds the bounded 128-claim drafting slice; narrow the evidence before retrying.')
-        matches,provisional,gaps=self._view(state,domain)
+        matches,provisional,gaps=self._view(state,domain,owner_only=True)
         sources=inputs.get('sources') or [s for c in claims for s in c['sources']]
         evidence=[]
         for source in sources:
@@ -1980,7 +1993,7 @@ class Evolution:
     def _sampled_draft(self, state, job, claims):
         """A drafting assignment for a domain too large to send whole: see evolution_sample."""
         domain = job['domain']
-        matches, provisional, gaps = self._view(state, domain)
+        matches, provisional, gaps = self._view(state, domain, owner_only=True)
         # Never send retained values whose support has since been withdrawn.
         safe = {claim['claim_id'] for claim in matches + provisional}
         usable = [claim | {'approval': evolution_approval.level(claim)} for claim in claims if claim['claim_id'] in safe]
@@ -2011,12 +2024,12 @@ class Evolution:
         domain=candidate['domain']
         if candidate['base_fingerprint']!=self._fingerprint(state,domain):raise ValueError('Candidate evidence or active contract changed; nominate again.')
         import evolution_additions
-        # The candidate is judged as it would be read once promoted: with the provisional additions still laid
-        # over it, so it needn't (and may not) declare them. The diff is against the reviewed contract, so
-        # everything a promotion would make reviewed shows as a change.
-        before,old_missing,old_gaps=self._view(state,domain)
-        drafted=evolution_additions.over_candidate(self,state,domain,candidate['contract'])
-        after,new_missing,new_gaps=self._view(state,domain,drafted['contract'],drafted)
+        # Both sides are read owner-only: the reviewed version and the draft, each with the owner's rollbacks and
+        # no provisional addition. So evaluation, the promotion-time re-check and the lost-claims report are what
+        # they would be without any addition, and promotion supersedes the provisional fields the draft declares,
+        # leaving claims read exactly as evaluated (see evolution_additions.supersede_declared).
+        before,old_missing,old_gaps=self._view(state,domain,owner_only=True)
+        after,new_missing,new_gaps=self._view(state,domain,candidate['contract'],owner_only=True)
         new_missing=evolution_additions.model_gaps(new_missing)
         old_ids={c['claim_id'] for c in before};new_ids={c['claim_id'] for c in after}
         lost=sorted(old_ids-new_ids);resolved=sorted(new_ids-old_ids)

@@ -120,9 +120,9 @@ class ContractAdditionTests(unittest.TestCase):
                                          [self.source], self.rev())['result']['claim_id']
         self.assertNotIn('provisional_fields', self.read(plain))
         self.assertTrue(self.matched(plain))
-        # Claims waiting on the field are not a model gap: nothing to draft.
+        # Drafting never sees the addition: a claim holding the field is a model gap, as it would be without it.
         self.assertEqual(self.agent.nominate_domain(self.op(), 'library', 'Check', self.rev())['result']['status'],
-                         'no_model_gap')
+                         'nominated')
 
     def test_a_retry_with_the_same_operation_id_is_idempotent(self):
         first = self.add(operation_id='op-addition-retry')
@@ -361,17 +361,17 @@ class ContractAdditionTests(unittest.TestCase):
         branch = {'value_type': 'string', 'cardinality': 'one', 'temporal': False}
         return addition, {'predicates': {**LOAN['predicates'], 'branch': branch}}
 
-    def test_workers_draft_from_the_reviewed_contract_with_provisional_additions_listed_beside_it(self):
+    def test_workers_draft_from_the_reviewed_contract_and_never_see_provisional_additions(self):
         self.branch_drafting()
         job = self.w.list_evolution_work()['eligible'][0]
         attempt = self.w.claim_evolution_work(self.op(), job['work_id'])['result']['attempt']
-        shown = self.w.get_evolution_work(job['work_id'], attempt)['inputs']['active_contract']
+        inputs = self.w.get_evolution_work(job['work_id'], attempt)['inputs']
+        shown = inputs['active_contract']
         self.assertNotIn('desk_note', shown['contract']['predicates']['loan']['fields'])
-        self.assertEqual(list(shown['provisional_fields']['loan']), ['desk_note'])
-        self.assertIn('Never declare a rolled-back field', shown['provisional_note'])
-        # Workers get no trust level, so a raise or a withdrawal never changes an assignment; readers do get one.
-        self.assertNotIn('cited_trust', shown['provisional_fields']['loan']['desk_note'])
-        self.assertFalse(shown['provisional_fields']['loan']['desk_note']['reviewed'])
+        # Drafting reads owner-only: the addition is not listed, and the claim holding it is a model gap, as it would
+        # be without the addition. Workers get no trust level either.
+        self.assertNotIn('provisional_fields', shown)
+        self.assertIn(self.claim, {gap['claim_id'] for gap in inputs['model_gaps']})
         read = self.agent.discover_evolution('library')['contracts']['library']['provisional_fields']['loan']['desk_note']
         self.assertEqual(read['cited_trust'], 'untrusted')
 
@@ -1035,6 +1035,29 @@ class ContractAdditionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "desk_note on 'loan', which the owner rolled back"):
             self.update({'desk_note': 'hold'})
 
+    def test_setting_a_rolled_back_field_to_null_removes_it_from_the_claim(self):
+        addition = self.add({'desk_note': NOTE})['added'][0]['addition_id']
+        self.update({'desk_note': 'hold'})
+        self.review([{'addition_id': addition, 'decision': 'roll_back'}])
+        self.assertEqual(self.read()['reason'], 'rolled_back_field')
+        self.update({'desk_note': None})
+        self.assertEqual(self.read()['value'], VALUE)
+        self.assertTrue(self.matched())
+
+    def test_confirming_refuses_to_take_a_matched_claim_out_of_matches(self):
+        addition = self.add({'desk_note': NOTE})['added'][0]['addition_id']
+        rival = self.agent.capture_claim(self.op(), 'library', 'Tidal Atlas', 'loan',
+                                         {'title': 'Tidal Atlas', 'stage': 'returned', 'desk_note': 'late'},
+                                         [self.note('Desk: returned.')], self.rev())['result']['claim_id']
+        self.assertTrue(self.matched())  # the rival holds a provisional field: outside every cardinality group
+        # Once desk_note is reviewed the rival would conflict with the matched claim, so the confirm is refused whole.
+        with self.assertRaisesRegex(ValueError, f'out of matches: {self.claim}.*Nothing was saved'):
+            self.review([{'addition_id': addition, 'decision': 'confirm'}])
+        self.assertEqual((self.contract()['version'], self.matched()), (1, True))
+        self.agent.retire_claims(self.op(), [{'claim_id': rival}], 'Fictional duplicate', self.rev())
+        self.review([{'addition_id': addition, 'decision': 'confirm'}])
+        self.assertEqual((self.contract()['version'], self.matched()), (2, True))
+
     def test_review_records_its_writer_and_needs_trusted_words(self):
         addition = self.add({'desk_note': NOTE})['added'][0]['addition_id']
         # Words saved without a trust level are untrusted: they never approve, whatever they say.
@@ -1144,6 +1167,84 @@ for (_addition, _source) in STATES:
 
 
 
+# The promise: an agent's addition can neither block nor change a promotion. For each draft (one that fails
+# preservation, two that declare the added field, one unrelated to it), with and without a rival claim holding the
+# field in the matched claim's cardinality group, and for each time the addition can happen, the nomination, the
+# evaluation, the promotion and what matches afterwards are the same as in the same workspace with no addition.
+# Claims are compared by role, since IDs differ between workspaces.
+PROMOTION_DRAFTS = {
+    'fails_preservation': {'predicates': {**LOAN['predicates'], 'loan': {
+        'value_type': 'object', 'cardinality': 'one', 'temporal': False, 'fields': {'title': 'string'}, 'required': ['title']}}},
+    # It also declares branch, so it resolves a claim that doesn't hold the field: evaluation can't pass or fail on
+    # the field's holders alone.
+    'declares_the_field': {'predicates': {**LOAN['predicates'], 'loan': {
+        **LOAN['predicates']['loan'], 'fields': {**LOAN['predicates']['loan']['fields'], 'desk_note': NOTE}},
+        'branch': {'value_type': 'string', 'cardinality': 'one', 'temporal': False}}},
+    # Resolves only the field's holders: the draft nominate_domain would make for them.
+    'declares_only_the_field': {'predicates': {**LOAN['predicates'], 'loan': {
+        **LOAN['predicates']['loan'], 'fields': {**LOAN['predicates']['loan']['fields'], 'desk_note': NOTE}}}},
+    'unrelated': {'predicates': {**LOAN['predicates'],
+                                 'branch': {'value_type': 'string', 'cardinality': 'one', 'temporal': False}}},
+}
+# none is the baseline. before_drafting adds before the domain is nominated; after_evaluation adds once the draft is
+# evaluated and waits for the operator; out_of_force adds before drafting and withdraws what the addition cites
+# before promotion, so a provisional field out of force is in the state the operator promotes.
+PROMOTION_TIMINGS = ('none', 'before_drafting', 'after_evaluation', 'out_of_force')
+_PROMOTION_BASELINES = {}
+
+
+def _promotion_outcome(test, draft, rival, timing):
+    test.setUp()  # a fresh workspace each run; cleanups stack
+    roles = {test.claim: 'matched'}
+    def capture(role, subject, predicate, value):
+        roles[test.agent.capture_claim(test.op(), 'library', subject, predicate, value, [test.note(f'Desk: {role}.')],
+                                       test.rev())['result']['claim_id']] = role
+    capture('holder', 'Quiet Harbor', 'loan', {'title': 'Quiet Harbor', 'stage': 'ready', 'desk_note': 'hold'})
+    capture('branch', 'Tidal Atlas', 'branch', 'North')
+    if rival:  # the matched claim's subject, another stage, and the field: it would conflict once the field is reviewed
+        capture('rival', 'Tidal Atlas', 'loan', {'title': 'Tidal Atlas', 'stage': 'returned', 'desk_note': 'late'})
+    unattended = Evolution(test.root, writable=True, unattended=True)
+    add = lambda: test.add({'desk_note': NOTE}, engine=unattended)
+    if timing in ('before_drafting', 'out_of_force'):
+        add()
+    nominated = test.agent.nominate_domain(test.op(), 'library', 'Fictional gaps', test.rev())['result']['status']
+    candidate, validation = test.draft(PROMOTION_DRAFTS[draft])
+    if timing == 'after_evaluation':
+        add()
+    if timing == 'out_of_force':
+        test.core.withdraw_input(test.op(), test.why['source_id'], 'Fictional withdrawal', test.core.discover()['revision'])
+    try:
+        result = test.e.review_domain_change(test.op(), candidate, True, 'Fictional operator review', test.rev())['result']
+        promotion = (result['status'], sorted(roles[c] for c in (result.get('validation') or {}).get('lost_claim_ids', [])))
+    except (ValueError, PermissionError) as error:
+        promotion = (type(error).__name__, str(error))
+    view = test.agent.query_domain('library')
+    return {'nominated': nominated, 'passed': validation['passed'],
+            'lost': sorted(roles[c] for c in validation['lost_claim_ids']),
+            'resolved': sorted(roles[c] for c in validation['resolved_claim_ids']),
+            'promotion': promotion, 'matches': sorted(roles[c['claim_id']] for c in view['matches'])}
+
+
+def _promotion_cell(draft, rival, timing):
+    def test(self):
+        key = (type(self).__name__, draft, rival)
+        if key not in _PROMOTION_BASELINES:
+            _PROMOTION_BASELINES[key] = _promotion_outcome(self, draft, rival, 'none')
+        baseline = _PROMOTION_BASELINES[key]
+        # The baseline is what the operator's checks decide with no addition at all.
+        expected_pass = draft == 'unrelated' or (draft.startswith('declares') and not rival)
+        self.assertEqual((baseline['passed'], baseline['promotion'][0] == 'promoted'), (expected_pass, expected_pass), baseline)
+        self.assertEqual(_promotion_outcome(self, draft, rival, timing), baseline)
+    return test
+
+
+for _draft in PROMOTION_DRAFTS:
+    for _rival in (False, True):
+        for _timing in PROMOTION_TIMINGS[1:]:
+            setattr(ContractAdditionTests, f'test_promotion_ignores_an_addition_{_draft}_{"rival" if _rival else "alone"}_{_timing}',
+                    _promotion_cell(_draft, _rival, _timing))
+
+
 # PostgreSQL runs a slice, to keep its CI job inside its time limit: every cell where its behaviour differs from the
 # Git store's (a purged source, whose records the PostgreSQL purge deletes; the purge column, which scrubs withheld
 # versions to stubs; and the exits from a scrubbed contract), one representative row with every operation, and two
@@ -1152,6 +1253,8 @@ POSTGRES_ORDERS = ('JFWCDRUMKAN', 'NFKADUWCJMR')
 
 
 def on_postgres(name):
+    if name.startswith('test_promotion_ignores_an_addition_'):
+        return name.endswith('declares_the_field_rival_after_evaluation') or name.endswith('declares_the_field_alone_before_drafting')
     if name.startswith('test_the_invariant_holds_in_order_'):
         return name.rsplit('_', 1)[1] in POSTGRES_ORDERS
     if not name.startswith('test_table_'):
