@@ -24,8 +24,10 @@ from core import Core
 from evolution import Evolution
 from postgres_store import PostgresStore
 import evolution_identity
+import read_session
 from test_evolution_batch import SealedBatchTests
 from test_evolution_repair import RepairTests
+import test_claim_evidence_work
 import test_claim_history
 import test_claim_updates
 import test_standing_approval
@@ -273,6 +275,103 @@ class PostgresWithdrawalRoleTests(PostgreSQLFixture, test_withdrawn_support.Fixt
         self.restrict(private)
         self.withdraw(private)
         self.assertNotIn(second, json.dumps(Core(self.root).get_context(second)))
+
+
+class PostgresClaimEvidenceWorkTests(PostgreSQLFixture, test_claim_evidence_work.EvidenceWork):
+    restrict = PostgresWithdrawalRoleTests.restrict
+
+    def work(self):
+        """What one query_domain request costs: SQL queries, and Core states loaded from history."""
+        import request_metrics
+        attempt, loads = request_metrics.Attempt('query_domain'), []
+        original = PostgresStore.historical_state
+        def counting(store, revision):
+            loads.append(revision)
+            return original(store, revision)
+        token = request_metrics.CURRENT.set(attempt)
+        try:
+            with patch.object(PostgresStore, 'historical_state', counting):
+                view = self.request()
+        finally:
+            request_metrics.CURRENT.reset(token)
+        self.assertEqual(view['gaps'], [])
+        return attempt.counts['postgres_queries'], loads
+
+    def test_queries_and_historical_loads_do_not_grow_with_the_claims(self):
+        self.loan()
+        shared, events = self.save('Fictional shared note.'), [self.event() for _ in range(2)]
+        costs = []
+        for names in (range(2), range(2, 10)):
+            for n in names:
+                self.cite(n, [shared, *events, self.save(f'Fictional note {n}.')])
+            queries, loads = self.work()
+            costs.append(queries)
+            self.assertEqual(sorted(loads), sorted({event['revision'] for event in events}))
+        self.assertEqual(costs[0], costs[1])
+
+    def test_a_claim_save_reads_the_cited_files_together(self):
+        import request_metrics
+        self.loan()
+        costs = []
+        for names in (range(2), range(2, 10)):
+            for n in names:
+                self.cite(n, [self.save(f'Fictional note {n}.')])
+            source, attempt = self.save('Fictional last note.'), request_metrics.Attempt('capture_claim')
+            token = request_metrics.CURRENT.set(attempt)
+            try:
+                self.cite(f'last {len(costs)}', [source])
+            finally:
+                request_metrics.CURRENT.reset(token)
+            costs.append(attempt.counts['blob_cache_misses'])
+        self.assertEqual(costs[0], costs[1])
+
+    def test_what_a_role_may_not_read_stays_unavailable(self):
+        self.loan()
+        kept, private = self.save('Fictional public note.'), self.save('Fictional private note.')
+        link = self.record('observation', [private['source_id']])
+        event = self.event([link])  # reaches the private note only through link's version at this revision
+        for name, sources in (('kept', [kept]), ('private', [kept, private]), ('event', [event])):
+            self.cite(name, sources)
+        self.restrict(private)
+        def relink(state, _):
+            state['events'][link]['sources'] = [kept['source_id']]
+            return {}
+        self.core.store.transact(self.op(), {'fixture': 'relink'}, self.head(), relink)
+        reader = Evolution(self.root)
+        view = self.same_as_separate_checks(reader)
+        self.assertIn(event['source_id'], reader.core_store.read()[1]['events'])
+        for source, expected in ((kept, 'available'), (private, 'unavailable'), (event, 'unavailable')):
+            self.assertEqual(self.availability(view, source), {expected})
+        self.assertEqual(self.availability(self.same_as_separate_checks(), private), {'available'})
+
+    def test_a_batch_keeps_every_single_file_outcome(self):
+        self.loan()
+        kept, damaged, private = (self.save(f'Fictional note {n}.') for n in range(3))
+        evolution_revision, store = self.rev(), self.core.store
+        inputs = store.read()[1]['inputs']
+        path = lambda source: inputs[source['source_id']]['path']
+        with store._connect() as conn:
+            conn.execute("UPDATE gizmo_pg_files SET content='edited' WHERE workspace=%s AND path=%s",
+                         (store.workspace, path(damaged)))
+        self.restrict(private)
+        reader = Core(self.root).store
+        wanted = [(path(kept), kept['revision']), (path(damaged), damaged['revision']), (path(private), private['revision']),
+                  ('inputs/none.md', kept['revision']), (path(kept), 'pg:' + '0' * 32), (path(kept), evolution_revision)]
+        def outcome(state, pair):
+            try:
+                return state.source_bytes(*pair)
+            except (ValueError, OSError) as error:
+                return type(error), str(error)
+        with read_session.scope():
+            alone = [outcome(reader.read()[1], pair) for pair in wanted]
+        with read_session.scope():
+            state = reader.read()[1]
+            state.prefetch_sources(wanted)
+            self.assertEqual({pair[0] for pair in state._source_files}, {path(kept)})
+            self.assertEqual([outcome(state, pair) for pair in wanted], alone)
+        self.assertIsInstance(alone[0], bytes)
+        self.assertEqual([found[0] for found in alone[1:]],
+                         [ValueError, PermissionError, FileNotFoundError, ValueError, ValueError])
 
 
 class RestrictedAfterWithdrawalTests(unittest.TestCase):

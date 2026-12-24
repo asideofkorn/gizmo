@@ -69,6 +69,8 @@ evidence and its domain contract. The names and their order live in one place, `
 Withdrawing an input (`withdraw_input`) or a record (`withdraw_record`) changes no record that cites it.
 Every read instead works out, from the citations as they are now, whether each derived record still rests on
 what it cited, on both stores. Nothing is stored, so a withdrawal shows at once and nothing goes stale.
+Within one read or one save, each cited source is checked once and the result is shared by the claims that cite it;
+the next request checks again.
 
 | `support.status` | Meaning |
 | --- | --- |

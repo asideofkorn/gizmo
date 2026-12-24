@@ -133,6 +133,8 @@ class PostgresSnapshot(Snapshot):
         # authorization and integrity checks; never treated as a complete listing.
         self._partial_files = {}
         self._partial_prefixes = {}
+        # The latest prefetch_sources batch: {(path, revision): (file revision, bytes)}.
+        self._source_files = {}
 
     def source_revision(self, path):
         row = self._store._file(_path(path), self._revision)
@@ -141,7 +143,15 @@ class PostgresSnapshot(Snapshot):
     def source_bytes(self, path, revision):
         if not self._store._ancestor(revision, self._revision):
             raise ValueError('Source revision is outside this workspace history.')
-        return self._store._file(_path(path), revision)[1]
+        return (self._source_files.get((_path(path), revision)) or self._store._file(path, revision))[1]
+
+    def prefetch_sources(self, wanted):
+        """Fetch together the files that source_bytes(path, revision) and read_bytes(path) are about to ask for.
+
+        Each call replaces the last batch, so a long run of checks holds one batch at a time. A file left out
+        (denied, missing, damaged, or at a revision outside this history) keeps its single-file outcome."""
+        if read_session.CURRENT.get() is not None:  # only one request's shared snapshot makes a batch safe to reuse
+            self._source_files = self._store._files_at(wanted, self._revision)
 
     def read_bytes(self, path):
         _path(path)
@@ -160,7 +170,7 @@ class PostgresSnapshot(Snapshot):
             self._assert_cache_current()
             return self._partial_files[path][1]
         # Paths not fetched (absent or unauthorized) keep the single-file errors.
-        return self._store._file(path, self._revision)[1]
+        return (self._source_files.get((path, self._revision)) or self._store._file(path, self._revision))[1]
 
     def _assert_cache_current(self):
         token=read_session.memo('postgres_permission_epoch',(str(self._store.root),self._store.workspace),self._store.guard_token)
@@ -687,8 +697,9 @@ class PostgresStore:
             return {path for path, in conn.execute('SELECT DISTINCT path FROM gizmo_pg_files WHERE workspace=%s AND seq>%s '
                                                    'AND seq<=%s', (self.workspace,seqs[older],seqs[newer])).fetchall()}
 
-    def _ancestor(self, older, newer):
-        return read_session.memo('ancestry',(str(self.root),self.workspace,self.scope,older,newer),lambda:self._ancestor_uncached(older,newer))
+    def _ancestor(self, older, newer, check=None):
+        return read_session.memo('ancestry',(str(self.root),self.workspace,self.scope,older,newer),
+                                 check or (lambda:self._ancestor_uncached(older,newer)))
 
     def _ancestor_uncached(self, older, newer):
         with self._connect() as conn:
@@ -698,6 +709,34 @@ class PostgresStore:
 
     def _file(self, path, revision):
         return read_session.memo('blob',(str(self.root),self.workspace,self.role,revision,path),lambda:self._file_uncached(path,revision))
+
+    def _files_at(self, wanted, newest):
+        """{(path, revision): (file revision, bytes)} for the wanted pairs, and for each path at newest too, with
+        the same authorization, history and integrity checks as _file. Pairs that fail one are left out."""
+        with self._connect() as conn:
+            seqs = dict(conn.execute('SELECT revision,seq FROM gizmo_pg_revisions WHERE workspace=%s AND scope=%s '
+                                     'AND revision=ANY(%s)',
+                                     (self.workspace,self.scope,sorted({newest,*(rev for _,rev in wanted)}))).fetchall())
+            within = {rev:self._ancestor(rev,newest,lambda rev=rev:rev in seqs and newest in seqs and seqs[rev]<=seqs[newest])
+                      for rev in {rev for _,rev in wanted}}
+            denied,bindings = self._denied(conn),self._path_bindings(conn)
+            pairs = sorted({pair for path,rev in wanted if within[rev] and self._path_allowed(conn,path,denied,bindings)
+                            for pair in ((path,rev),(path,newest))})
+            # A path usually has the same bytes at both revisions; each stored file is sent once.
+            rows = conn.execute(
+                'SELECT f.path,array_agg(w.revision),f.revision,f.content,f.sha256 '
+                'FROM unnest(%s::text[],%s::text[],%s::bigint[]) AS w(path,revision,seq) '
+                'JOIN gizmo_pg_files f ON f.workspace=%s AND f.path=w.path AND f.seq=(SELECT max(seq) FROM gizmo_pg_files '
+                '  WHERE workspace=%s AND path=w.path AND seq<=w.seq) '
+                'WHERE f.content IS NOT NULL GROUP BY f.workspace,f.path,f.seq',
+                ([path for path,_ in pairs],[rev for _,rev in pairs],[seqs[rev] for _,rev in pairs],
+                 self.workspace,self.workspace)).fetchall() if pairs else []
+        found = {}
+        for path,revisions,file_revision,content,digest in rows:
+            raw = bytes(content)
+            if hashlib.sha256(raw).hexdigest() == digest:
+                found.update({(path,rev):(file_revision,raw) for rev in revisions})
+        return found
 
     def knows_revision(self, revision):
         """False when revision can be shown not to be in this workspace's history (PostgreSQL keeps every

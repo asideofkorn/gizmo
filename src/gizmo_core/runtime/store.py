@@ -167,6 +167,9 @@ class Snapshot(dict):
             raise ValueError("Source revision is outside this workspace history.")
         return self._store._blob(revision, _path(path))
 
+    def prefetch_sources(self, wanted):
+        """PostgreSQL fetches these (path, revision) files together. Here one cat-file process already serves them."""
+
     def paths(self, prefix=""):
         if prefix:
             _path(prefix.rstrip("/"))
