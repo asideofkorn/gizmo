@@ -19,6 +19,7 @@ import provenance
 import read_session
 import request_metrics
 import search_terms
+import withdrawn_support
 from store import Conflict, Snapshot, _encode, _path, counted, since_filter, write_conflict
 
 SCOPES = ('core', 'evolution', 'work')
@@ -87,34 +88,10 @@ def _json(value):
     return Jsonb(json.loads(_encode(value)))
 
 
-def _refs(value):
-    """Source dependencies used by the supported Core/Evolution payload schemas."""
-    found = set()
-    if isinstance(value, dict):
-        for key, item in value.items():
-            if key in ('source_id', 'input_id') and isinstance(item, str):
-                found.add(item)
-            elif key in ('sources', 'source_ids', 'approval_sources') and isinstance(item, list):
-                found.update(v for v in item if isinstance(v, str))
-            found.update(_refs(item))
-    elif isinstance(value, list):
-        for item in value:
-            found.update(_refs(item))
-    return found
-
-
-def _dependencies(value):
-    """Everything a payload depends on: its source references and its typed identity edges. The reader's view
-    (PostgresStore._filter) and the stubs of withheld records (_withheld) both use this one walk."""
-    found=_refs(value)
-    if isinstance(value,dict):
-        for key,item in value.items():
-            if key in ('work_id','candidate_id','claim_id','repair_id') and isinstance(item,str):found.add(item)
-            if key in ('claim_ids','pair') and isinstance(item,list):found.update(v for v in item if isinstance(v,str))
-            found.update(_dependencies(item))
-    elif isinstance(value,list):
-        for item in value:found.update(_dependencies(item))
-    return found
+# One definition of what a payload cites, shared with withdrawn_support so both stores judge a record by the
+# same edges: the reader's view (_filter) and the stubs of withheld records (_withheld) use it.
+_refs = withdrawn_support.refs
+_dependencies = withdrawn_support.dependencies
 
 
 def _redact(value,denied):
@@ -426,11 +403,11 @@ class PostgresStore:
 
     @staticmethod
     def _withheld(raw, filtered, restricted):
-        """Core records the reader's view leaves out only because they rest on withdrawn sources: their identity
-        and citations, never their content, so readers can list them as affected (see withdrawn_support). A record
-        that also rests on a source this role may not read stays out entirely."""
-        events, kept = raw.get('events') or {}, filtered.get('events') or {}
-        if len(events) == len(kept):
+        """Derived Core records (withdrawn_support.DERIVED) the reader's view left out: their identity and
+        citations, never their content, so readers can list them as affected. withdrawn_support.reader_view lists
+        only those whose support a withdrawal reached. A record that also rests on a source this role may not read
+        stays out entirely."""
+        if all(len(raw.get(c) or {}) == len(filtered.get(c) or {}) for c in withdrawn_support.DERIVED):
             return {}
         # The same dependency walk and fixed point as the reader's view, over every collection, seeded with what
         # this role may not read: anything that reaches a restricted source, by any edge, stays out entirely.
@@ -442,10 +419,10 @@ class PostgresStore:
             if following == blocked:
                 break
             blocked = following
-        return {key: {**{field: row[field] for field in ('source_id', 'domain', 'kind', 'superseded_by', 'supersedes')
-                         if field in row},
-                      'sources': [source for source in row.get('sources') or [] if isinstance(source, str)]}
-                for key, row in events.items() if key not in kept and key not in blocked}
+        return {key: withdrawn_support.stub(collection, key, row)
+                for collection in withdrawn_support.DERIVED
+                for key, row in (raw.get(collection) or {}).items()
+                if key not in (filtered.get(collection) or {}) and key not in blocked}
 
     def _path_bindings(self, conn):
         return read_session.memo('path_bindings', (str(self.root),self.workspace), lambda: self._path_bindings_uncached(conn))

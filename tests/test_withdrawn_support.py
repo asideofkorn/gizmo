@@ -1,7 +1,10 @@
 """What a withdrawal reaches: every derived record that cites a withdrawn source is listed as affected, computed
 at read. Fictional data only. The tables run on the Git store; test_postgres_runtime runs them on PostgreSQL."""
 import json
+import pathlib
+import re
 import unittest
+import uuid
 
 import test_source_trust
 from test_claim_updates import VALUE
@@ -14,6 +17,15 @@ KINDS = {
     'improvement_proposal': lambda core, *a: core.propose_improvement(*a),
 }
 SECRET = 'Fictional detail that only the withdrawn note held'
+TASK = 'Fictional errand that only the withdrawn note held'
+KEPT = 'Fictional detail the kept note still supports'
+# Operation IDs as clients make them: an exact ID query takes a different path for the hex-shaped ones.
+ID_SHAPES = {
+    'short': lambda n: f'op-{n}',
+    'hex': lambda n: uuid.uuid4().hex,
+    'uuid': lambda n: str(uuid.uuid4()),
+    'dated': lambda n: f'op-2026-11-30-{uuid.uuid4().hex[:12]}',
+}
 
 
 class Fixture(test_source_trust.Fixture):
@@ -190,6 +202,132 @@ class ReachTable(Fixture, unittest.TestCase):
                                                          text='New fictional text.'))
         for row in self.found(partly):
             self.assertNotIn(SECRET, json.dumps(row))
+
+
+class ReadPathMatrix(Fixture):
+    """Every read path that can return a Core record's content or existence × each operation ID shape, on both
+    stores: a record a withdrawal reached (directly, through a chain, or through its approval words), a task on the
+    withdrawn note and a claim on the chain never show their content on any path; each is listed by its exact ID and
+    under the withdrawn source's ID; a record the withdrawal did not reach still reads in full."""
+    shape = None
+
+    def op(self):
+        self.n += 1
+        return ID_SHAPES[self.shape](self.n)
+
+    def build(self):
+        self.loan()
+        gone, kept = self.save('Fictional note A.', trust='untrusted'), self.save('Fictional note B.', trust='untrusted')
+        label = f'Robin Fixture {self.shape}'
+        handle = lambda: self.core.capture_entity(self.op(), label, [kept['source_id']], self.head(),
+                                                  kind='person')['result']['entity_id']
+        first, second = handle(), handle()
+        observe = lambda sources, text: self.core.capture_observation(
+            self.op(), 'library', 'Atlas observation', text, sources, self.head(), entities=[first, second]
+        )['result']['source_id']
+        ids = {'only': observe([gone['source_id']], SECRET), 'partly': observe([gone['source_id'], kept['source_id']], SECRET)}
+        ids['chain'] = observe([ids['only']], SECRET)
+        ids['untouched'] = observe([kept['source_id']], KEPT)
+        words = self.ids(self.owner())
+        ids['decision'] = self.core.record_decision(self.op(), 'library', 'Atlas decision', SECRET, [kept['source_id']],
+                                                    self.head(), approval='explicit', **words)['result']['source_id']
+        ids['task'] = self.core.capture_task(self.op(), gone['source_id'], gone['revision'], TASK,
+                                             self.head())['result']['task_id']
+        binding = {'source_id': ids['chain'], 'revision': self.head(), 'locator': 'line 1'}
+        claim = self.agent.capture_claim(self.op(), 'library', 'Atlas chain', 'loan', VALUE, [binding],
+                                         self.rev())['result']['claim_id']
+        return gone['source_id'], words['approval_sources'][0], ids, claim, label
+
+    def reads(self, gone, words, ids, claim, label):
+        """(path, result) for every read path. Exact IDs are read for every record and the task."""
+        core, agent = self.core, self.agent
+        for name, key in ids.items():
+            yield f'get_context exact ID ({name})', core.get_context(key)
+            yield f'get_context exact ID in its domain ({name})', core.get_context(
+                key, domain='tasks' if name == 'task' else 'library')
+        yield 'get_context withdrawn source', core.get_context(gone)
+        yield 'get_context withdrawn words', core.get_context(words)
+        yield 'get_context text', core.get_context('Atlas fictional detail withdrawn note')
+        yield 'get_context task text', core.get_context('fictional errand withdrawn note')
+        yield 'get_context entities', core.get_context(label, domain='entities')
+        yield 'get_context claim', core.get_context(claim)
+        yield 'resolve_entity', core.resolve_entity(label)
+        yield 'identity_questions', core.identity_questions(status='all')
+        yield 'pending_identity', core.pending_identity('rules')
+        yield 'discover', core.discover('Atlas fictional detail')
+        yield 'list_tasks', core.list_tasks()
+        yield 'list_tasks completed', core.list_tasks('completed')
+        yield 'find_tasks text', core.find_tasks('fictional errand')
+        yield 'find_tasks source', core.find_tasks(gone)
+        yield 'get_input_passage', core.get_input_passage(gone, self.head(), 1, 1)
+        yield 'query_domain', agent.query_domain('library')
+        yield 'query_domain text', agent.query_domain('library', query='Atlas chain')
+        yield 'get_claim_history', agent.get_claim_history(claim)
+        yield 'discover_evolution', agent.discover_evolution('library')
+
+    def check(self, shape):
+        self.shape = shape
+        gone, words, ids, claim, label = self.build()
+        for name, key in ids.items():
+            match = self.found(key)[0]
+            self.assertEqual(match.get('task_id', match.get('source_id')), key)
+            self.assertNotIn('affected_by_withdrawal', match)
+        # Before withdrawal entity facts carry the text, so the identity paths below are a real test.
+        self.assertIn(SECRET, json.dumps(self.core.identity_questions(status='all')))
+        self.withdraw({'source_id': gone})
+        self.core.withdraw_input(self.op(), words, 'Fictional withdrawal', self.head())
+        affected = {name: key for name, key in ids.items() if name != 'untouched'}
+        for path, result in self.reads(gone, words, ids, claim, label):
+            with self.subTest(shape=shape, path=path):
+                shown = json.dumps(result)
+                self.assertNotIn(SECRET, shown)
+                self.assertNotIn(TASK, shown)
+        for name, key in affected.items():
+            with self.subTest(shape=shape, exact=name):
+                for domain in ('all', 'tasks' if name == 'task' else 'library'):
+                    result = self.core.get_context(key, domain=domain)
+                    self.assertEqual(result['status'], 'candidates')
+                    match = result['matches'][0]
+                    self.assertEqual((match.get('task_id', match.get('source_id')), match['affected_by_withdrawal'],
+                                      match['content_withheld']), (key, True, True))
+        listed = {row.get('task_id', row.get('source_id')) for row in self.found(gone)
+                  if row.get('affected_by_withdrawal') and 'claim_id' not in row}
+        self.assertEqual(listed, {ids['only'], ids['partly'], ids['chain'], ids['task']})
+        self.assertIn(claim, {row.get('claim_id') for row in self.found(gone)})
+        self.assertEqual({row.get('source_id') for row in self.found(words) if row.get('affected_by_withdrawal')},
+                         {ids['decision']})
+        # What the withdrawal did not reach reads in full on every path that shows content.
+        self.assertEqual(self.found(ids['untouched'])[0]['text'], KEPT)
+        self.assertIn(KEPT, json.dumps(self.core.identity_questions(status='all')))
+        self.assertIn(KEPT, json.dumps(self.core.get_context(label, domain='entities')))
+        self.assertNotIn(ids['task'], {row['task_id'] for row in self.core.list_tasks()['matches']})
+        self.assertNotIn(claim, [m['claim_id'] for m in self.view()['matches'] + self.view()['provisional']])
+        # A write on a withheld task or record is refused without serving it.
+        for refused in (lambda: self.core.set_task_status(self.op(), ids['task'], 'completed', self.head()),
+                        lambda: self.core.update_task(self.op(), ids['task'], 'Fictional reason', self.head(), title='New'),
+                        lambda: self.core.correct_record(self.op(), ids['decision'], 'Fictional reason', self.head(),
+                                                         text='New fictional text.')):
+            self.assertNotIn(TASK, self.unchanged(refused))
+
+
+for _shape in ID_SHAPES:
+    setattr(ReadPathMatrix, f'test_{_shape}_ids', lambda self, shape=_shape: self.check(shape))
+ReadPathMatrix = type('ReadPathMatrix', (ReadPathMatrix, unittest.TestCase), {'__module__': __name__})
+
+
+class OneReaderView(unittest.TestCase):
+    """The class, not the case: Core's read tools take their state from Core._read (the shared reader view) and
+    entity views read records only through it, so a read path added later cannot skip the filter."""
+    RUNTIME = pathlib.Path(__import__('core').__file__).parent
+
+    def test_core_reads_state_only_through_the_reader_view(self):
+        source = (self.RUNTIME / 'core.py').read_text()
+        self.assertEqual(len(re.findall(r'self\.store\.read\(\)', source)), 1)
+        self.assertIn('return revision, withdrawn_support.reader_view(state)', source)
+
+    def test_entity_views_read_records_only_through_the_reader_view(self):
+        source = (self.RUNTIME / 'entity_domain.py').read_text()
+        self.assertEqual(re.findall(r'state\.get\("events"\)', source), [])
 
 
 class SupportCost(unittest.TestCase):

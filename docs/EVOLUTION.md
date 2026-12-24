@@ -76,14 +76,25 @@ what it cited, on both stores. Nothing is stored, so a withdrawal shows at once 
 | `partly_withdrawn` | Some support is gone and some is left: `withdrawn_sources` names what is gone and `remaining_sources` what is left. |
 | `support_withdrawn` | Everything it cited is withdrawn. `remaining_sources` is empty. |
 
+- **What a record cites** is every source reference in it: its `sources`, and a decision's or other approved
+  record's `approval_sources` too, so withdrawing the user's words behind an approval reaches the record they
+  approved. Both stores use this one definition (`withdrawn_support.refs`).
 - **Chains.** A cited record counts as withdrawn when it was withdrawn itself or when everything it rests on is,
   and as partly withdrawn (`partly_withdrawn_sources`) when its own support is. So a record citing a record that
   cites a withdrawn input is reached too.
-- **Records** (observations, decisions, feedback, outcomes, improvement proposals). `get_context` lists an
-  affected record with `affected_by_withdrawal: true`, its `support`, its ID, kind, domain and citations, and
-  `content_withheld: true`: its text may quote what was withdrawn, so it is not served, and a topic search no
-  longer finds it. Ask for it by its ID, or ask for the withdrawn source's ID to list every record it reached.
-  If what remains still supports the fact, save it again as a new record citing only the remaining sources.
+- **Records** (observations, decisions, feedback, outcomes, improvement proposals) **and saved tasks.**
+  `get_context` lists an affected record or task with `affected_by_withdrawal: true`, its `support`, its ID, kind,
+  domain and citations, and `content_withheld: true`: its text may quote what was withdrawn, so it is not served,
+  and a topic search no longer finds it. Ask for it by its exact ID, whatever the ID's shape, or ask for the
+  withdrawn source's ID to list every record and task it reached, through chains too, and the claims resting on
+  them. An affected task leaves `list_tasks` and `find_tasks`. If what remains still supports the fact, save it
+  again as a new record citing only the remaining sources.
+- **One reader view.** Every Core read serves from the same filtered snapshot (`withdrawn_support.reader_view`):
+  `get_context` by ID, by text and by withdrawn source, entity facts in `get_context` and `resolve_entity`,
+  identity questions (`identity_questions` and the identity worker's assignments), `discover`, tasks,
+  `find_input_captures` and `get_input_passage`. Evolution judges every cited record the same way when it checks a
+  claim's sources, so `query_domain`, `get_claim_history`, worker assignments and batches withhold the same
+  claims. A test enforces that Core's read tools take their state only from this view.
 - **Claims.** A claim citing a record counts that record as `get_context` does: a record whose support was
   withdrawn, or partly withdrawn, makes the claim affected too. `query_domain` lists an affected claim under `gaps` with `affected_by_withdrawal`, its `support`
   and `content_withheld`, never its value. `get_context` returns that entry for the claim's ID or the withdrawn
@@ -101,8 +112,13 @@ what it cited, on both stores. Nothing is stored, so a withdrawal shows at once 
   same holds for affected claims and proposed changes in `query_domain`: none is described through a source the
   role may not read. The operator purge (`purge_withdrawn`) still erases records and claims resting on withdrawn
   sources, as before.
-- **No write serves withheld content.** `correct_record` refuses an affected record on both stores, so it can
-  neither return its text nor carry it forward under the remaining sources; save a new record instead.
+- **No write serves withheld content.** `correct_record`, `update_task` and `set_task_status` refuse an
+  affected record or task on both stores, so they can neither return its text nor carry it forward under the
+  remaining sources; save a new one instead.
+- **Not covered: entity handles.** A handle is a name, not derived text, so it is not withheld: handles
+  extracted from a withdrawn file are removed with it, as before, and records linked to a handle simply drop out
+  of its facts. A handle whose own `sources` cite only a record a withdrawal reached still shows its label on Git,
+  while the PostgreSQL reader view leaves it out, as before this change.
 
 ## Evolution: claims, contracts and reviewed promotion
 

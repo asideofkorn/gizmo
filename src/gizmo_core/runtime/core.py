@@ -183,13 +183,12 @@ def _request(fields, **given):
             **{k: v for k, v in given.items() if v is not None}}
 
 
-def _with_events(state, events):
-    """The same snapshot with only these Core records, for reads. Never written back."""
-    if len(events) == len(state.get("events", {})):
-        return state
-    view = copy.copy(state)
-    view["events"] = events
-    return view
+def _refuse_affected(state, record_id, done):
+    """A write must neither return the content reads withhold nor carry it forward under the remaining sources, as
+    if those were what it rested on (withdrawn_support)."""
+    if withdrawn_support.record_status(state, record_id) != withdrawn_support.SUPPORTED:
+        raise ValueError(f"{record_id} rests on withdrawn evidence and its content is withheld, so it cannot be {done}. "
+                         "If what remains still supports it, save it again citing only the remaining sources.")
 
 
 def _source_ref(value):
@@ -279,7 +278,7 @@ class Core:
 
     def discover(self, task: str | None = None, domain: str | None = None) -> dict[str, Any]:
         """List workspace capabilities and return optional task- and domain-specific guidance."""
-        revision, state = self.store.read()
+        revision, state = self._read()
         evolution, approvals = (self._evolution().overview(domain) if self._has_evolution() else
                                 ({"revision": self.store._initial_revision(), "domains": [], "provisional_domains": []}, None))
         event_domains = {_domain(row["domain"]) for row in state.get("events", {}).values()}
@@ -386,17 +385,24 @@ class Core:
                 and "AGENTS.md" in state.paths("AGENTS.md")
                 and b"personal/inventory/AGENTS.md" in state.read_bytes("AGENTS.md"))
 
+    def _read(self):
+        """The snapshot every Core read serves from: records a withdrawal reached are withheld, listed by ID only
+        (withdrawn_support.reader_view). A read tool takes its state from here, never from store.read()."""
+        revision, state = self.store.read()
+        return revision, withdrawn_support.reader_view(state)
+
     def get_context(self, query: str, domain: str = "all", limit: int = 20, offset: int = 0) -> dict[str, Any]:
         """Find candidate records and linked observations inside the configured workspace."""
         _required(query, "query")
         if type(limit) is not int or not 1 <= limit <= 100 or type(offset) is not int or offset < 0:
             raise ValueError("Use limit 1–100 and a nonnegative offset.")
         domain = _domain(domain)
-        revision, state = self.store.read()
+        revision, state = self._read()
         # Records resting on withdrawn sources are listed as affected, never read: every reader below sees only
-        # the readable ones (withdrawn_support).
-        readable, affected = withdrawn_support.split(state)
-        state = _with_events(state, readable)
+        # the readable ones, and affected ones by ID.
+        affected = withdrawn_support.affected(state)
+        asked = query.strip()
+        reached = withdrawn_support.reached(state, asked) if asked in withdrawn_support.withdrawn_ids(state) else set()
         # Exact contract queries use query_domain. This bridge lets ordinary discovery/search
         # find those records without treating legacy notes as validated contract instances.
         evolution = self._evolution() if self._has_evolution() else None
@@ -420,14 +426,15 @@ class Core:
                                            for row in view.get("matches", []))
                     evolved_matches.extend({**row, "kind": "evolution_claim", "domain_status": "provisional"}
                                            for row in view.get("provisional", []))
-                    # A claim or proposed change a withdrawal reached, asked for by its ID or by the withdrawn source.
-                    asked = query.strip()
+                    # A claim or proposed change a withdrawal reached, asked for by its ID or by the withdrawn
+                    # source, including through records that cite it.
                     evolved_matches.extend(
                         {**row, "kind": "evolution_claim" if "proposal_id" not in row else "claim_proposal",
                          "domain": candidate, "domain_status": "affected_by_withdrawal"}
                         for row in [*view.get("gaps", []), *view.get("proposed_affected", [])] if page_offset == 0
-                        and row.get("affected_by_withdrawal") and asked in (
-                            row.get("claim_id"), row.get("proposal_id"), *row["support"]["withdrawn_sources"]))
+                        and row.get("affected_by_withdrawal") and (asked in (row.get("claim_id"), row.get("proposal_id"))
+                        or {asked, *reached} & {*row["support"]["withdrawn_sources"],
+                                                *row["support"].get("partly_withdrawn_sources", ())}))
                     following = view.get("next_offset")
                     if following is None:
                         break
@@ -509,12 +516,11 @@ class Core:
         tomb = state.get("withdrawn_records", {}).get(query.strip())
         if tomb:
             matches.append({k: v for k, v in tomb.items() if k not in ("operations",)})
-        if query.strip() in withdrawn_support.withdrawn_ids(state):
-            # What withdrawing it reached: every record that cites it, listed without its content.
-            matches.extend(row for _, row in sorted(affected.items())
-                           if domain in ("all", _domain(row.get("domain", "general")))
-                           and (query.strip() in row["support"].get("withdrawn_sources", ())
-                                or query.strip() in row.get("sources", ())))
+        if reached:
+            # What withdrawing it reached: every record that cites it, directly or through other records, listed
+            # without its content.
+            matches.extend(row for key, row in affected.items()
+                           if key in reached and domain in ("all", _domain(row.get("domain", "general"))))
         linked = {(row["domain"], row["source_id"]) for row in matches}
         query_terms = _terms(query)
         topic = query_terms - GENERIC_TERMS or query_terms
@@ -574,6 +580,8 @@ class Core:
             return True
         if query in state.get("withdrawn_records", {}) or query in state.get("entities", {}):
             return True
+        if query in withdrawn_support.stubs(state):
+            return True  # a record a withdrawal reached: listed by its ID, content withheld
         try:
             tasks = task_domain.rows(state, revision)
             return query in tasks or any(row["source_id"] == query for row in tasks.values())
@@ -582,13 +590,13 @@ class Core:
 
     def list_tasks(self, status: Literal["open", "completed"] = "open") -> dict[str, Any]:
         """List tasks in the selected workspace, open by default."""
-        revision, state = self.store.read()
+        revision, state = self._read()
         return task_domain.select(state, revision, status=status)
 
     def find_tasks(self, query: str, status: Literal["open", "completed"] | None = None) -> dict[str, Any]:
         """Find task candidates by terms, exact task ID, or source ID."""
         _required(query, "query")
-        revision, state = self.store.read()
+        revision, state = self._read()
         return task_domain.select(state, revision, query, status)
 
     def capture_task(self, operation_id: str, source_id: str, source_revision: str, title: str,
@@ -614,8 +622,8 @@ class Core:
                         expected_revision: str) -> dict[str, Any]:
         """Complete or reopen an exact task after checking its context and current status."""
         payload = {"tool": "set_task_status", "task_id": task_id, "status": status}
-        return self._write(operation_id, payload, expected_revision, lambda state, rev:
-                           task_domain.transition(state, rev, operation_id, task_id, status))
+        return self._write(operation_id, payload, expected_revision, lambda state, rev: (
+            _refuse_affected(state, task_id, "changed"), task_domain.transition(state, rev, operation_id, task_id, status))[1])
 
     def update_task(self, operation_id: str, task_id: str, reason: str, expected_revision: str,
                     title: str | None = None, context: str | None = None,
@@ -628,8 +636,9 @@ class Core:
                                      ("priority_evidence", priority_evidence), ("due_date", due_date),
                                      ("due_evidence", due_evidence)) if v is not None}
         payload = {"tool": "update_task", "task_id": task_id, "reason": reason, **changes, "clear": sorted(clear or [])}
-        return self._write(operation_id, payload, expected_revision, lambda state, rev:
-                           task_domain.update(self, state, rev, operation_id, task_id, reason, changes, clear or []))
+        return self._write(operation_id, payload, expected_revision, lambda state, rev: (
+            _refuse_affected(state, task_id, "changed"),
+            task_domain.update(self, state, rev, operation_id, task_id, reason, changes, clear or []))[1])
 
     def _write(self, op, payload, revision, apply, *, additive=False):
         """additive: the operation only adds a new record (a capture), so a stale expected_revision
@@ -774,7 +783,7 @@ class Core:
                                                                            channel=channel)},
                               expected_revision, apply, additive=True)
         if receipt["result"]["status"] == "captured":
-            receipt["result"] = input_capture.describe(receipt["result"], content, state=self.store.read()[1])
+            receipt["result"] = input_capture.describe(receipt["result"], content, state=self._read()[1])
         return receipt
 
     def _level_now(self, receipt):
@@ -783,7 +792,7 @@ class Core:
         result = receipt.get("result") or {}
         if "trust" not in result:
             return receipt
-        state = self.store.read()[1]
+        state = self._read()[1]
         row = state.get("inputs", {}).get(result.get("source_id"))
         if row is None:
             return receipt
@@ -847,7 +856,7 @@ class Core:
             named.setdefault(fact["sha256"], {k: fact[k] for k in ("name", "folder") if k in fact})
         if len(hashes) > 500:
             raise ValueError("Look up at most 500 fingerprints at a time.")
-        revision, state = self.store.read()
+        revision, state = self._read()
         rows = state.get("inputs", {})
         result = {"revision": revision}
         found_any = False
@@ -1318,7 +1327,7 @@ class Core:
             raise ValueError("Source lines are 1-based: start_line must be 1 or more.")
         if end_line < start_line:
             raise ValueError("end_line must be at or after start_line; both are inclusive.")
-        workspace_revision, state = self.store.read()
+        workspace_revision, state = self._read()
         if source_id in state.get("withdrawn_inputs", {}):
             return {"source_id": source_id, "status": "withdrawn", "workspace_revision": workspace_revision}
         row = state.get("inputs", {}).get(source_id)
@@ -1640,7 +1649,7 @@ class Core:
         """Find existing entity handles by name, alias or identity key. Returns every plausible candidate
         with the reason it matched; never picks one."""
         _required(query, "query")
-        revision, state = self.store.read()
+        revision, state = self._read()
         return {"revision": revision, **entity_domain.resolve(state, query, kind)}
 
     def identity_questions(self, status: Literal["open", "unsure", "proposed", "all"] = "proposed",
@@ -1648,7 +1657,7 @@ class Core:
         """Open questions about whether two entity handles are the same, with what each side holds.
         proposed: a judge thinks they are the same and the user should confirm. unsure: a judge could not
         tell. open: not judged yet. Use entity_id for the questions about one handle."""
-        revision, state = self.store.read()
+        revision, state = self._read()
         limit = max(1, min(int(limit), 100))
         return {"revision": revision, **entity_domain.questions(state, status, limit, entity_id)}
 
@@ -1683,7 +1692,7 @@ class Core:
 
     def pending_identity(self, judge: str, repeats: int = entity_domain.REPEATS) -> dict[str, Any]:
         """Operator worker: the open identity questions this judge has yet to look at. Not a client tool."""
-        revision, state = self.store.read()
+        revision, state = self._read()
         return {"revision": revision, "pairs": entity_domain.pending(state, judge, repeats)}
 
     def record_identity_judgements(self, operation_id: str, judge: str, judgements: list[dict[str, Any]],
@@ -1837,10 +1846,7 @@ class Core:
                 raise ValueError(f"Record {record_id} was superseded by {old['superseded_by']}; correct the latest version.")
             # Reads withhold the content of a record a withdrawal reached; a write must neither return it nor carry
             # it forward under the remaining sources, as if those were what it rested on.
-            if withdrawn_support.of_record(state, old)["status"] != withdrawn_support.SUPPORTED:
-                raise ValueError(f"Record {record_id} rests on withdrawn evidence and its content is withheld, so it "
-                                 "cannot be corrected. If what remains still supports the fact, save it again as a new "
-                                 "record citing only the remaining sources.")
+            _refuse_affected(state, record_id, "corrected")
             new = {k: v for k, v in old.items() if k not in ("base_revision", "superseded_by", "supersedes",
                                                                "correction_reason")}
             new.update(changes)
