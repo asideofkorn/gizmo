@@ -60,12 +60,12 @@ depends on the agent following its instructions, and on you.
    ```
 
    The configuration it prints starts the server with `--label Work --server-name gizmo-work
-   --default-workspace` under an entry named `gizmo-work` (for Claude Code: `claude mcp add gizmo-work -- …`).
+   --default-workspace` under an entry named `gizmo-work` (for Claude Code: `claude mcp add --scope user gizmo-work -- …`).
    The work workspace stays on the laptop and is served over stdio. Nothing about it is published, and it opens
    no network port.
 
 2. On your own computer, start the personal workspace's remote server with a label of its own, as in the
-   README's [Remote access](../README.md#remote-access):
+   [remote access reference](REMOTE-ACCESS.md):
 
    ```sh
    gizmo-core --workspace /absolute/path/to/personal --label personal --server-name gizmo-personal \
