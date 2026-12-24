@@ -457,6 +457,7 @@ RECEIPT_ONLY = {
     "capture_file", "capture_image", "correct_entity", "confirm_identity", "propose_operation", "execute_operation",
     "enqueue_identity_reconciliation", "apply_identity_results", "correct_claim", "answer_claim_proposal",
     "relabel_claims", "retire_claims", "undo_claim_change", "create_standing_rule", "remove_standing_rule",
+    "confirm_standing_rule", "raise_input_trust",
     "nominate_domain", "review_domain_change", "rollback_domain", "request_claim_repair", "rollback_claim_repair",
     "enqueue_evolution_batch", "close_evolution_batch", "enqueue_evolution_work", "requeue_evolution_work",
     "claim_evolution_work", "checkpoint_evolution_work", "submit_evolution_result", "block_evolution_work",
@@ -546,6 +547,8 @@ class WriterCallSiteTests(unittest.TestCase):
         ("task_domain.py", "_history", "current"),  # capture/update/set_status; derived rows pass unknown()
         ("evolution.py", "_put_claim", "current"), ("evolution_updates.py", "apply", "current"),
         ("evolution_repair.py", "rollback", "current"), ("standing_rules.py", "create", "current"),
+        ("core.py", "raise_input_trust", "current"),  # its nested apply, the raise's write
+        ("standing_rules.py", "confirm", "current"),  # confirm_standing_rule's write callback
         ("claim_proposals.py", "propose_update", "current"), ("claim_proposals.py", "propose_capture", "current"),
         ("claim_history.py", "_record", "current"), ("claim_history.py", "relabel", "current"),
         ("claim_history.py", "_split", "current"), ("claim_history.py", "undo", "current")}

@@ -21,6 +21,7 @@ import input_capture
 import evolution_approval
 import evolution_succession
 import standing_rules
+import source_trust
 import claim_proposals
 import evolution_batch
 import request_metrics
@@ -31,7 +32,7 @@ import evolution_sample
 READ_TOOLS = ('discover_evolution', 'query_domain', 'get_evolution_worker_skill', 'list_claim_repairs', 'get_evolution_batch',
               'get_extraction_coverage', 'get_claim_history')
 WRITE_TOOLS = ('capture_claim', 'update_claim', 'correct_claim', 'create_standing_rule',
-               'remove_standing_rule', 'answer_claim_proposal', 'relabel_claims', 'retire_claims',
+               'remove_standing_rule', 'confirm_standing_rule', 'answer_claim_proposal', 'relabel_claims', 'retire_claims',
                'undo_claim_change', 'nominate_domain', 'enqueue_evolution_work', 'enqueue_identity_reconciliation',
                'enqueue_evolution_batch')
 REVIEW_TOOLS = ('bootstrap_domain', 'review_domain_change', 'rollback_domain', 'requeue_evolution_work', 'request_claim_repair', 'rollback_claim_repair', 'close_evolution_batch')
@@ -633,7 +634,14 @@ class Evolution:
     def _read_claim(self, state, claim, contract, evidence, rule_status):
         """A claim as readers see it, and why it doesn't fit the contract, if it doesn't."""
         item, issue = projected(claim, contract)
-        item['evidence'] = evidence
+        # Trust is a read-time annotation, added here and never in _sources, whose output is hashed into stored
+        # fingerprints (repairs, candidates, reconciliation): a raise or a withdrawal must not change those.
+        _, core = self._core_read()
+        item['evidence'] = [{**source, 'trust': source_trust.of_source(core, source['source_id'])} for source in evidence]
+        # The lowest level among what the claim depends on. The claim's own text is an agent's: never trusted itself.
+        item['cited_trust'] = source_trust.lowest(source['trust'] for source in item['evidence'])
+        if claim.get('approval_sources'):
+            item['approval_trust'] = source_trust.of_bindings(core, claim['approval_sources'])
         item['verification'] = 'agent_reported'
         item['approval'] = evolution_approval.level(claim)
         item['authority'] = {evolution_approval.EXPLICIT: 'owner_approved', evolution_approval.STANDING: 'standing_rule'}.get(
@@ -1100,7 +1108,10 @@ class Evolution:
         single-value claim). actions limits it to update_claim or capture_claim (both by default). Keep the
         scope as narrow as what they said. trigger says in plain words what must have happened. evidence lists
         what each use must cite: [{name, description, input_types: [saved input types] and/or record_kinds:
-        ['observation', 'outcome', 'feedback'], author: <exact author of the input, optional>}].
+        ['observation', 'outcome', 'feedback'], author: <exact author of the input, optional>, min_trust:
+        <lowest trust level accepted, optional>}]. min_trust defaults to trusted; lower it to
+        semi_trusted or untrusted only when the user says the trigger's evidence is, for example, an email
+        or a document they receive. The user's words cited here must be trusted.
         A rule never covers anything irreversible or outside this workspace: sending, submitting, deleting or
         merging identities. replaces=<rule_id> ends an earlier rule in the same step, and claims made under it
         can then change under the new one. Uses the evolution revision.
@@ -1126,6 +1137,26 @@ class Evolution:
         return self._write(operation_id, {'method':'remove_rule','rule_id':rule_id,'reason':reason,
             'approved_by':approved_by,'approval_sources':approval_sources}, expected_revision,
             lambda state, _: standing_rules.remove(self, state, rule_id, reason, approved_by, approval_sources, now()))
+
+    def confirm_standing_rule(self, operation_id: str, rule_id: str, approved_by: str,
+                              approval_sources: list[dict[str, str]], expected_revision: str,
+                              evidence_minimums: dict[str, str] | None = None) -> dict[str, Any]:
+        """Record the user's fresh word that a standing rule still stands, without recreating it: for a rule discover
+        lists as needs_confirmation, or to set the lowest trust level each evidence item accepts. Read the rule
+        back to them, save their answer with capture_input(trust='trusted') and cite it here.
+        evidence_minimums maps an evidence name to untrusted, semi_trusted or trusted; items left out
+        keep their level, or trusted when none was recorded. Uses the evolution revision.
+        """
+        self._attended_write(); text(rule_id, 'rule', 64)
+        evolution_approval.checked(evolution_approval.EXPLICIT, approved_by, approval_sources)
+        minimums = evidence_minimums or {}
+        if not isinstance(minimums, dict) or len(minimums) > 8:
+            raise ValueError('evidence_minimums maps up to 8 evidence names to trust levels.')
+        for name_, level in minimums.items():
+            name(name_); source_trust.checked(level, 'evidence minimum')
+        return self._write(operation_id, {'method':'confirm_rule','rule_id':rule_id,'evidence_minimums':minimums,
+            'approved_by':approved_by,'approval_sources':approval_sources}, expected_revision,
+            lambda state, _: standing_rules.confirm(self, state, rule_id, minimums, approved_by, approval_sources, now()))
 
     def answer_claim_proposal(self, operation_id: str, proposal_id: str, answer: Literal['accept', 'decline'],
                               approved_by: str, approval_sources: list[dict[str, str]],

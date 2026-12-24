@@ -10,11 +10,16 @@ identity    only the user's explicit answer merges two handles. A background jud
 
 A standing rule covers claim changes only, so none of these can be standing.
 
+Only trusted inputs (see source_trust) can be the user's words; checked in verified, so every path that
+records approval here refuses a lower one. Readers see approval_trust, the lowest level among the words cited,
+computed at read: an approval recorded before trust levels shows the level its words have now.
+
 Records saved before levels existed are read as the level their own wording says, without a migration: a stated or
 confirmed decision, an executed operation and a user's identity answer read as explicit. Nobody recorded the words
 behind them, so they show approval_evidence not_recorded.
 """
 import entity_domain
+import source_trust
 from evolution_approval import EXPLICIT, MAX_SOURCES, NONE, PROPOSED
 
 CITE = ("Save your question and the user's answer with capture_input, then pass approved_by=<their entity handle from "
@@ -48,6 +53,7 @@ def verified(state, approved_by, approval_sources):
                              "note or a withdrawn input. " + CITE)
         if inputs[source].get('coverage') == 'reference':
             raise ValueError("A saved link alone is not the user's words. " + CITE)
+    source_trust.may_approve(state, approval_sources, 'This approval')
     return {'approval': EXPLICIT, 'approved_by': approved_by, 'approval_sources': list(approval_sources)}
 
 
@@ -70,9 +76,14 @@ def shown(row, level, state):
         sources = row.get('approval_sources')
         fields['approval_evidence'] = ('not_recorded' if not sources else 'available' if
                                        all(source in state.get('inputs', {}) for source in sources) else 'withdrawn')
+        if sources:
+            fields['approval_trust'] = source_trust.lowest(source_trust.of_source(state, s) for s in sources)
         fields.update({key: row[key] for key in ('approved_by', 'approval_sources') if key in row})
     return fields
 
 
 def read_event(row, state):
+    """A Core record as readers see it: cited_trust (the lowest level among what it cites, computed now; the record's
+    own text is an agent's and never trusted) and, for a decision, its approval."""
+    row = {**row, 'cited_trust': source_trust.of_record(state, row)}
     return {**row, **shown(row, decision_level(row), state)} if row.get('kind') == 'decision' else row

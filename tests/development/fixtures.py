@@ -101,7 +101,8 @@ def approval(core, person=None):
     saved = core.capture_input(
         operation_id=f"op-yes-{uuid.uuid4().hex[:12]}", title="Fictional exchange", input_type="observation",
         content="Fixture agent: Shall I? Fictional owner: Yes.", coverage="full", author="Fictional owner",
-        captured="2026-12-05", tags=["fixture"], expected_revision=core.store.read()[0])["result"]["source_id"]
+        captured="2026-12-05", tags=["fixture"], expected_revision=core.store.read()[0],
+        trust="trusted")["result"]["source_id"]
     if person is None:
         person = core.capture_entity(
             operation_id=f"op-owner-{uuid.uuid4().hex[:12]}", label="Workspace keeper", kind="person", sources=[saved],
