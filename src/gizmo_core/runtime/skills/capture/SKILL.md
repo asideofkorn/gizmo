@@ -84,6 +84,9 @@ also wants, save the article as its own input.
   with `capture_image`. In an article, record each figure where it appears with
   its alt text in quotes, its image URL and its caption.
 - A PDF: save the file itself with `capture_file` (its `path`, or `data_base64`).
+  When the connection has no `capture_file`, can't read the path, or the file is
+  too large to send in one request (the same goes for a large photo), give the
+  user a link with `create_upload_link` and they send the file themselves.
   Core keeps the original bytes but doesn't read its words, so when you can read
   the PDF, send its text as `content` in the same call and say in `media_note`
   how you got it (for example, read from the PDF, scanned pages not included).

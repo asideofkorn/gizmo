@@ -25,7 +25,8 @@ REDACTED = "[REDACTED]"
 READ_TOOLS = {"get_context", "find_tasks", "list_tasks"}
 WRITE_TOOLS = {"capture_entity", "correct_entity", "confirm_identity", "capture_file", "capture_task", "set_task_status", "update_task", "capture_input", "raise_input_trust", "withdraw_input",
                "withdraw_record", "correct_record", "capture_observation", "record_decision", "record_feedback",
-               "propose_operation", "execute_operation", "report_outcome", "propose_improvement"}
+               "propose_operation", "execute_operation", "report_outcome", "propose_improvement",
+               "create_upload_link", "update_upload"}
 ID_KEYS = ("task_id", "source_id", "item_id", "recipe_id", "proposal_id", "id")
 
 _SENSITIVE_KEY = re.compile(r"(?i)(?:authorization|cookie|password|passwd|passphrase|pwd$|secret|token|"

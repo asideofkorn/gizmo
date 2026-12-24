@@ -396,7 +396,7 @@ class WriterTable:
         reader = "fixture-reader-sweep"
         arguments = {
             "discover": {}, "discover_evolution": {}, "find_input_captures": {}, "get_capture_skill": {},
-            "get_backend_identity": {},
+            "get_backend_identity": {}, "get_upload": {},
             "get_evolution_worker_skill": {}, "identity_questions": {}, "list_claim_repairs": {},
             "list_evolution_work": {}, "list_tasks": {}, "list_work": {},
             "find_tasks": {"query": "shelf"}, "get_context": {"query": "Rowan shelf"},
@@ -490,10 +490,17 @@ RECEIPT_ONLY = {
     "enqueue_identity_reconciliation", "apply_identity_results", "correct_claim", "answer_claim_proposal",
     "relabel_claims", "retire_claims", "undo_claim_change", "create_standing_rule", "remove_standing_rule",
     "confirm_standing_rule", "raise_input_trust",
+    "update_upload",  # its record also shows why_writer; cancelling changes only the link table
     "nominate_domain", "review_domain_change", "rollback_domain", "request_claim_repair", "rollback_claim_repair",
     "enqueue_evolution_batch", "close_evolution_batch", "enqueue_evolution_work", "requeue_evolution_work",
     "claim_evolution_work", "checkpoint_evolution_work", "submit_evolution_result", "block_evolution_work",
     "claim_work", "checkpoint_work", "submit_result", "report_blocker"}
+
+
+# Annotated as mutating, but they never publish to the workspace, so there is no write to record a writer on.
+# create_upload_link adds a row to the private link table; the upload record, written when a file arrives, names
+# the app that made the link (requested_by) beside its own writer.
+NO_WORKSPACE_WRITE = {"create_upload_link"}
 
 
 class MutatingToolCoverageTests(unittest.TestCase):
@@ -513,8 +520,21 @@ class MutatingToolCoverageTests(unittest.TestCase):
                     registered.add(name)
         tabled = set(WriterTable.OPERATIONS.values())
         self.assertEqual(tabled & RECEIPT_ONLY, set())
-        self.assertEqual(sorted(registered - tabled - RECEIPT_ONLY), [], "a mutating tool has no writer coverage")
-        self.assertEqual(sorted((tabled | RECEIPT_ONLY) - registered), [], "a listed tool is no longer registered")
+        self.assertEqual(sorted(registered - tabled - RECEIPT_ONLY - NO_WORKSPACE_WRITE), [],
+                         "a mutating tool has no writer coverage")
+        self.assertEqual(sorted((tabled | RECEIPT_ONLY | NO_WORKSPACE_WRITE) - registered), [],
+                         "a listed tool is no longer registered")
+
+    def test_a_tool_listed_as_no_workspace_write_publishes_nothing(self):
+        import core as core_module
+        import uploads
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        core = core_module.Core(git_workspace(temp.name), writable=True)
+        uploads.Links(core.store).configure("public_url", "https://uploads.example")
+        before = core.store.read()[0]
+        self.assertEqual(core.create_upload_link(title="Fictional shelf")["status"], "waiting")
+        self.assertEqual(core.store.read()[0], before)
 
     def test_only_the_stores_publish(self):
         """The writer is recorded in transact; no other module publishes a revision or a receipt."""
@@ -584,6 +604,9 @@ class WriterCallSiteTests(unittest.TestCase):
         ("claim_proposals.py", "propose_update", "current"), ("claim_proposals.py", "propose_capture", "current"),
         ("claim_history.py", "_record", "current"), ("claim_history.py", "relabel", "current"),
         ("claim_history.py", "_split", "current"), ("claim_history.py", "undo", "current"),
+        # Upload links: the nested apply callbacks of update_upload's write and of each uploaded file's save.
+        ("upload_tools.py", "update_upload", "current"), ("upload_tools.py", "_save_one", "current"),
+        ("upload_tools.py", "apply", "current"),
         ("evolution_additions.py", "add", "current"), ("evolution_additions.py", "review", "current")}
 
     def test_every_writer_read_is_a_known_write_path(self):
