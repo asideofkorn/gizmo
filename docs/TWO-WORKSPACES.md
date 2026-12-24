@@ -65,7 +65,7 @@ depends on the agent following its instructions, and on you.
    no network port.
 
 2. On your own computer, start the personal workspace's remote server with a label of its own, as in the
-   README's [Remote access](../README.md#remote-access):
+   [remote access reference](REMOTE-ACCESS.md):
 
    ```sh
    gizmo-core --workspace /absolute/path/to/personal --label personal --server-name gizmo-personal \
