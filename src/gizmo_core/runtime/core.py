@@ -1820,6 +1820,12 @@ class Core:
                 raise ValueError(self._not_a_record(state, rev, record_id))
             if old.get("superseded_by"):
                 raise ValueError(f"Record {record_id} was superseded by {old['superseded_by']}; correct the latest version.")
+            # Reads withhold the content of a record a withdrawal reached; a write must neither return it nor carry
+            # it forward under the remaining sources, as if those were what it rested on.
+            if withdrawn_support.of_record(state, old)["status"] != withdrawn_support.SUPPORTED:
+                raise ValueError(f"Record {record_id} rests on withdrawn evidence and its content is withheld, so it "
+                                 "cannot be corrected. If what remains still supports the fact, save it again as a new "
+                                 "record citing only the remaining sources.")
             new = {k: v for k, v in old.items() if k not in ("base_revision", "superseded_by", "supersedes",
                                                                "correction_reason")}
             new.update(changes)

@@ -85,6 +85,31 @@ def _status(state, cited, withdrawn, own=None, solved=None):
     return (WITHDRAWN if not partly and not remaining else PARTLY), gone, partly, remaining
 
 
+def solved(state):
+    """Every record's support in this snapshot, computed once per snapshot (readers ask for it per citation)."""
+    withdrawn = withdrawn_ids(state)
+    key = (id(state.get('events')), len(state.get('events', {})), len(stubs(state)), len(withdrawn))
+    cached = getattr(state, '_withdrawn_support', None)
+    if cached is not None and cached[0] == key:
+        return cached[1]
+    found = _solve(_signature(state, withdrawn))
+    try:
+        state._withdrawn_support = (key, found)
+    except AttributeError:  # a plain dict: no place to keep it, recompute next time
+        pass
+    return found
+
+
+def record_status(state, source_id):
+    """The support status of one Core record by its ID (SUPPORTED when it is not a record at all)."""
+    if source_id in withdrawn_ids(state):
+        return SUPPORTED  # withdrawn itself: the caller's own withdrawn check covers it
+    record = state.get('events', {}).get(source_id) or stubs(state).get(source_id)
+    if record is None:
+        return SUPPORTED
+    return of_record(state, record, solved=solved(state))['status']
+
+
 def of_record(state, record, withdrawn=None, solved=None):
     """The support of a Core record (observation, decision, feedback, outcome, improvement proposal)."""
     withdrawn = withdrawn_ids(state) if withdrawn is None else withdrawn
@@ -104,11 +129,13 @@ def described(status, gone, partly, remaining):
 def of_evidence(evidence):
     """The support of a claim or a proposed change, from its checked source bindings (Evolution._sources)."""
     gone = [item['source_id'] for item in evidence if item.get('availability') == 'withdrawn']
+    partly = [item['source_id'] for item in evidence if item.get('availability') == 'partly_withdrawn']
     remaining = [item['source_id'] for item in evidence if item.get('availability') == 'available']
-    other = [item['source_id'] for item in evidence if item.get('availability') not in ('withdrawn', 'available')]
-    if not gone:
+    other = [item['source_id'] for item in evidence
+             if item.get('availability') not in ('withdrawn', 'partly_withdrawn', 'available')]
+    if not gone and not partly:
         return None
-    found = described(WITHDRAWN if not remaining else PARTLY, gone, [], remaining)
+    found = described(WITHDRAWN if not remaining and not partly else PARTLY, gone, partly, remaining)
     if other:
         found['unavailable_sources'] = other
     return found

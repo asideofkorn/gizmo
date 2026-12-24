@@ -531,6 +531,11 @@ class Evolution:
                     item.update({k: copy.deepcopy(record[k]) for k in ('title', 'coverage', 'capture_kind') if k in record})
                     item['capture_kind'] = input_capture.kind(record, body)
                     item['content'] = body
+            elif withdrawn_support.record_status(state, source_id) != withdrawn_support.SUPPORTED:
+                # A record a withdrawal reached, judged as get_context judges it (both stores): a claim citing it
+                # rests on withdrawn evidence too, so it is affected and never reads in full.
+                item['availability'] = ('withdrawn' if withdrawn_support.record_status(state, source_id)
+                                        == withdrawn_support.WITHDRAWN else 'partly_withdrawn')
             elif source_id in state.get('events', {}):
                 record = state['events'][source_id]
                 if record.get('superseded_by'):
@@ -594,7 +599,7 @@ class Evolution:
         active = self._active(state, domain)
         contract = contract if contract is not None else (active or {}).get('contract')
         matches, provisional, gaps = [], [], []
-        rule_status = {}
+        rule_status, restricted = {}, None
         for claim in self._claims(state, domain):
             evidence = self._evidence(claim)
             if any(s['availability'] != 'available' for s in evidence):
@@ -602,7 +607,10 @@ class Evolution:
                        'sources': [{k: v for k, v in x.items() if k != 'author'} for x in evidence]}
                 # Which support a withdrawal took and which is left, computed now; the value stays withheld.
                 support = withdrawn_support.of_evidence(evidence)
-                if support:
+                # Never say what a withdrawal reached through a source this role may not read.
+                if support and restricted is None:
+                    restricted = self._restricted()  # once per view, only when something was withdrawn
+                if support and not restricted & {x['source_id'] for x in evidence}:
                     gap.update(affected_by_withdrawal=True, support=support, content_withheld=True)
                 gaps.append(gap)
                 continue
@@ -636,6 +644,10 @@ class Evolution:
                             conflicted.update((left['claim_id'], right['claim_id']))
         provisional.extend(item | {'reason': 'cardinality_conflict'} for item in matches if item['claim_id'] in conflicted)
         return [item for item in matches if item['claim_id'] not in conflicted], provisional, gaps
+
+    def _restricted(self):
+        """Sources the Core reader's role may not read, withdrawn or not (empty on the Git store)."""
+        return getattr(self.core_store, 'restricted_ids', frozenset)()
 
     def _read_claim(self, state, claim, contract, evidence, rule_status):
         """A claim as readers see it, and why it doesn't fit the contract, if it doesn't."""

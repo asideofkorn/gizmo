@@ -114,7 +114,9 @@ def affected(engine, state, domain=None):
             support = withdrawn_support.of_evidence(engine._evidence(engine._latest(claim)))
             if support:
                 support['of_claim'] = row['claim_id']
-        if support:
+        cited = {source['source_id'] for source in row['sources']} | (
+            {source['source_id'] for source in engine._evidence(engine._latest(claim))} if claim else set())
+        if support and not engine._restricted() & cited:  # nothing about a source this role may not read
             rows.append({**{key: row[key] for key in ('proposal_id', 'claim_id', 'domain', 'action', 'fields') if key in row},
                          'approval': approval_levels.PROPOSED, 'in_force': False, 'can_accept': False,
                          'affected_by_withdrawal': True, 'support': support, 'content_withheld': True})

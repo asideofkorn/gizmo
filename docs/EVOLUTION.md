@@ -84,7 +84,8 @@ what it cited, on both stores. Nothing is stored, so a withdrawal shows at once 
   `content_withheld: true`: its text may quote what was withdrawn, so it is not served, and a topic search no
   longer finds it. Ask for it by its ID, or ask for the withdrawn source's ID to list every record it reached.
   If what remains still supports the fact, save it again as a new record citing only the remaining sources.
-- **Claims.** `query_domain` lists an affected claim under `gaps` with `affected_by_withdrawal`, its `support`
+- **Claims.** A claim citing a record counts that record as `get_context` does: a record whose support was
+  withdrawn, or partly withdrawn, makes the claim affected too. `query_domain` lists an affected claim under `gaps` with `affected_by_withdrawal`, its `support`
   and `content_withheld`, never its value. `get_context` returns that entry for the claim's ID or the withdrawn
   source's ID.
 - **Proposed claim changes.** One whose evidence, or whose claim's support, was withdrawn is listed under
@@ -95,9 +96,13 @@ what it cited, on both stores. Nothing is stored, so a withdrawal shows at once 
   sources each sentence came from.
 - **PostgreSQL.** The reader's view keeps leaving affected records out of its state; it now also keeps their ID,
   kind, domain and citations aside (never their content), so they are listed the same way as on Git. A record
-  that also cites a source the reader's role may not read stays out entirely. The write path does not reach an
-  affected record there, so `correct_record` and `withdraw_record` cannot change one; the operator purge
-  (`purge_withdrawn`) still erases records and claims resting on withdrawn sources, as before.
+  that reaches, by any edge, a source the reader's role may not read stays out entirely, and a source a role
+  could never read stays unreadable to it after it is withdrawn: withdrawal never widens what a role sees. The
+  same holds for affected claims and proposed changes in `query_domain`: none is described through a source the
+  role may not read. The operator purge (`purge_withdrawn`) still erases records and claims resting on withdrawn
+  sources, as before.
+- **No write serves withheld content.** `correct_record` refuses an affected record on both stores, so it can
+  neither return its text nor carry it forward under the remaining sources; save a new record instead.
 
 ## Evolution: claims, contracts and reviewed promotion
 

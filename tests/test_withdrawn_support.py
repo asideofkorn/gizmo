@@ -147,6 +147,51 @@ class ClaimTable(Fixture, unittest.TestCase):
         self.unchanged(lambda: self.reply(proposal, approval=words))
 
 
+class ReachTable(Fixture, unittest.TestCase):
+    """The review of this change: every reader of a citation judges it the same way, and no write serves what reads
+    withhold. Both stores."""
+
+    def test_a_claim_citing_an_affected_record_is_affected_too(self):
+        self.loan()
+        gone, kept = self.save('Fictional note A.'), self.save('Fictional note B.')
+        only = self.record('observation', [gone['source_id']])
+        partly = self.record('observation', [gone['source_id'], kept['source_id']])
+        binding = lambda record: {'source_id': record, 'revision': self.head(), 'locator': 'line 1'}
+        on_only = self.agent.capture_claim(self.op(), 'library', 'Atlas only', 'loan', VALUE, [binding(only)],
+                                           self.rev())['result']['claim_id']
+        on_partly = self.agent.capture_claim(self.op(), 'library', 'Atlas partly', 'loan', VALUE,
+                                             [binding(partly), kept], self.rev())['result']['claim_id']
+        self.withdraw(gone)
+        view = self.view()
+        readable = [m['claim_id'] for m in view['matches'] + view['provisional']]
+        self.assertNotIn(on_only, readable); self.assertNotIn(on_partly, readable)
+        gaps = {gap['claim_id']: gap for gap in view['gaps']}
+        self.assertEqual(gaps[on_only]['support'], {'status': 'support_withdrawn', 'withdrawn_sources': [only],
+                                                    'remaining_sources': []})
+        self.assertEqual(gaps[on_partly]['support'], {'status': 'partly_withdrawn', 'withdrawn_sources': [],
+                                                      'remaining_sources': [kept['source_id']],
+                                                      'partly_withdrawn_sources': [partly]})
+        # A claim saved later on the same record is judged the same way: affected, never read in full, as a claim
+        # citing a withdrawn input is.
+        again = self.agent.capture_claim(self.op(), 'library', 'Atlas again', 'loan', VALUE, [binding(only)],
+                                         self.rev())['result']['claim_id']
+        view = self.view()
+        self.assertNotIn(again, [m['claim_id'] for m in view['matches'] + view['provisional']])
+        self.assertEqual({g['claim_id']: g for g in view['gaps']}[again]['support']['status'], 'support_withdrawn')
+
+    def test_no_write_returns_or_carries_forward_withheld_content(self):
+        gone, kept = self.save('Fictional note A.'), self.save('Fictional note B.')
+        partly = self.record('observation', [gone['source_id'], kept['source_id']])
+        self.withdraw(gone)
+        message = self.unchanged(lambda: self.core.correct_record(self.op(), partly, 'Fictional reason', self.head(),
+                                                                   sources=[kept['source_id']]))
+        self.assertNotIn(SECRET, message)
+        self.unchanged(lambda: self.core.correct_record(self.op(), partly, 'Fictional reason', self.head(),
+                                                         text='New fictional text.'))
+        for row in self.found(partly):
+            self.assertNotIn(SECRET, json.dumps(row))
+
+
 class SupportCost(unittest.TestCase):
     """The support walk is one cached evaluation over all records: its cost does not grow with how they chain."""
 
