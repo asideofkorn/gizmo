@@ -1,6 +1,7 @@
 """Upload links as a way for outside bytes to enter a workspace: what they are trusted as, who is recorded as
 writing them, what a link holder can and cannot do to the server, and what withdrawal and purge leave behind.
 Every case is on a fictional workspace, and the store-level ones run on the Git and the PostgreSQL store."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -23,6 +24,7 @@ from test_upload_links import DEVICE_MAKE, PDF, UploadCase, exif_block, jpeg, mu
 
 core_module = gizmo_core.load("core")
 uploads = gizmo_core.load("uploads")
+image_capture = gizmo_core.load("image_capture")
 upload_server = gizmo_core.load("upload_server")
 upload_tools = gizmo_core.load("upload_tools")
 file_metadata = gizmo_core.load("file_metadata")
@@ -263,6 +265,10 @@ class MetadataTests(UploadCase):
         self.assertNotIn("latitude", json.dumps(shown))
 
 
+class Crash(BaseException):
+    """The process died here."""
+
+
 class StoreCases:
     """Lifecycle cases that depend on the store. make_core returns a writable Core on a fresh fictional workspace."""
 
@@ -388,16 +394,175 @@ class StoreCases:
 
     def test_a_file_withdrawn_between_attempts_is_saved_again_at_a_new_position(self):
         made, secret = self.link()
+        files = [("a.png", "image/png", png()), ("b.jpg", "image/jpeg", jpeg())]
         with mock.patch.object(uploads.Links, "finish", lambda *a, **k: None):  # the process stopped before finishing
-            self.core.save_submission(secret, [("a.png", "image/png", png())])
+            self.core.save_submission(secret, files)
         first = self.core.get_upload(made["upload_id"])["files"][0]["source_id"]
         self.core.withdraw_input("op-withdraw-1", first, "fictional request", self.revision())
         self.clock[0] += uploads.RECEIVING_STALE_SECONDS + 1
-        self.assertEqual(self.core.save_submission(secret, [("a.png", "image/png", png())])["status"], "partly_complete")
+        self.assertEqual(self.core.save_submission(secret, files)["status"], "partly_complete")
         record = self.core.get_upload(made["upload_id"])
         self.assertEqual([(entry["position"], entry["result"]) for entry in record["files"]],
-                         [(1, "withdrawn"), (2, "saved")])
-        self.assertNotEqual(record["files"][1]["source_id"], first)
+                         [(1, "withdrawn"), (2, "saved"), (3, "saved")])
+        self.assertNotEqual(record["files"][2]["source_id"], first)
+
+    def saved_inputs(self, upload_id):
+        return [row for row in self.core.store.read()[1]["inputs"].values() if row.get("upload_id") == upload_id]
+
+    def crash(self, target, name, when, nth, matches=lambda *a, **k: True):
+        """Stand in for the process dying before or after the nth matching call of target.name: that call raises,
+        and nothing the dying process would have done afterwards (its link table writes) happens."""
+        real, seen, dead = getattr(target, name), [0], [False]
+
+        def step(*args, **kwargs):
+            if dead[0]:
+                raise Crash()
+            if not matches(*args, **kwargs):
+                return real(*args, **kwargs)
+            seen[0] += 1
+            if seen[0] != nth:
+                return real(*args, **kwargs)
+            if when == "after":
+                real(*args, **kwargs)
+            dead[0] = True
+            raise Crash()
+
+        def unless_dead(method):
+            def call(*args, **kwargs):
+                if dead[0]:
+                    raise Crash()
+                return method(*args, **kwargs)
+            return call
+
+        patches = [mock.patch.object(target, name, step)]
+        patches += [mock.patch.object(uploads.Links, write, unless_dead(getattr(uploads.Links, write)))
+                    for write in ("progress", "finish") if (target, name) != (uploads.Links, write)]
+        return patches, dead
+
+    def test_a_submission_that_dies_between_any_two_steps_never_saves_a_file_twice_on_retry(self):
+        def is_file(_store, _operation, payload, *_a, **_k):
+            return payload.get("tool") in ("capture_image", "capture_file")
+
+        def is_finish(_store, _operation, payload, *_a, **_k):
+            return payload.get("tool") == "upload_finish"
+
+        store = type(self.core.store)
+        points = [(image_capture.Originals, "put", when, nth, None) for when in ("before", "after") for nth in (1, 2, 3)]
+        points += [(store, "transact", when, nth, is_file) for when in ("before", "after") for nth in (1, 2, 3)]
+        points += [(uploads.Links, "progress", when, nth, None) for when in ("before", "after") for nth in (1, 2, 3)]
+        points += [(store, "transact", when, 1, is_finish) for when in ("before", "after")]
+        points += [(uploads.Links, "finish", when, 1, None) for when in ("before", "after")]
+        files = [("a.png", "image/png", png()), ("b.jpg", "image/jpeg", jpeg()), ("c.pdf", "application/pdf", PDF)]
+        for target, name, when, nth, matches in points:
+            with self.subTest(step=f"{when} {target.__name__}.{name} call {nth}"):
+                made, secret = self.link(why=REASON)
+                patches, dead = self.crash(target, name, when, nth, *([matches] if matches else []))
+                for patch in patches:
+                    patch.start()
+                try:
+                    with self.assertRaises(Crash):
+                        self.core.save_submission(secret, files)
+                finally:
+                    for patch in patches:
+                        patch.stop()
+                self.assertTrue(dead[0])
+                self.clock[0] += uploads.RECEIVING_STALE_SECONDS + 1
+                if (target, name, when) == (uploads.Links, "finish", "after"):
+                    pass  # everything was done: the link is used up, as the last lines here check
+                else:
+                    self.assertEqual(self.core.save_submission(secret, files)["status"], "complete")
+                rows = self.saved_inputs(made["upload_id"])
+                self.assertEqual(len(rows), 3, "each file is saved exactly once")
+                self.assertEqual(sorted(row["upload_position"] for row in rows), [1, 2, 3])
+                record = self.core.get_upload(made["upload_id"])
+                self.assertEqual([(entry["position"], entry["result"]) for entry in record["files"]],
+                                 [(1, "saved"), (2, "saved"), (3, "saved")])
+                self.assertEqual({entry["source_id"] for entry in record["files"]}, {row["source_id"] for row in rows})
+                self.assertEqual((record["status"], record["why"]), ("complete", REASON))
+                for row in rows:
+                    self.assertEqual(self.core.get_image_original(row["source_id"])["source_id"], row["source_id"])
+                # The link is used up: one more submission is refused and saves nothing.
+                with self.assertRaises(upload_tools.LinkRefused):
+                    self.core.save_submission(secret, files)
+                self.assertEqual(len(self.saved_inputs(made["upload_id"])), 3)
+
+    def test_the_same_bytes_are_saved_once_per_link_however_often_they_are_sent(self):
+        made, secret = self.link()
+        result = self.core.save_submission(secret, [("a.png", "image/png", png()), ("copy.png", "image/png", png()),
+                                                    ("b.jpg", "image/jpeg", jpeg())])
+        self.assertEqual((result["status"], [entry["position"] for entry in result["files"]]), ("complete", [1, 2]))
+        self.assertEqual(len(self.saved_inputs(made["upload_id"])), 2)
+
+    def test_a_save_that_finds_the_bytes_already_saved_through_the_link_returns_that_file(self):
+        # Two submissions running at once (the first outlived the wait after which a link may be retried): the
+        # check inside the save, not what either read beforehand, keeps the bytes to one file.
+        made, secret = self.link()
+        with mock.patch.object(uploads.Links, "finish", lambda *a, **k: None):
+            self.core.save_submission(secret, [("a.png", "image/png", png())])
+        link = uploads.Links(self.core.store).get(made["upload_id"])
+        raw = png()
+        entry = self.core._save_one(link, dict(link["context"]), lambda: [], 2, "again.png", "image/png", raw,
+                                    hashlib.sha256(raw).hexdigest())
+        self.assertEqual((entry["position"], entry["result"]), (1, "saved"))
+        self.assertEqual(len(self.saved_inputs(made["upload_id"])), 1)
+
+    def test_a_reason_set_while_files_are_being_saved_is_kept(self):
+        for moment in ("before the upload has a record", "after its first file is saved"):
+            with self.subTest(moment=moment):
+                made, secret = self.link(why="fictional first guess")
+                real = upload_tools.UploadTools._save_one
+                calls = [0]
+
+                def save_one(core, *args, **kwargs):
+                    calls[0] += 1
+                    if moment.startswith("before") and calls[0] == 1:
+                        self.core.update_upload(f"op-why-{uuid4().hex}", made["upload_id"], why=REASON,
+                                                why_given_by="person")
+                    entry = real(core, *args, **kwargs)
+                    if moment.startswith("after") and calls[0] == 1:
+                        self.core.update_upload(f"op-why-{uuid4().hex}", made["upload_id"], why=REASON,
+                                                why_given_by="person")
+                    return entry
+
+                with mock.patch.object(upload_tools.UploadTools, "_save_one", save_one):
+                    self.core.save_submission(secret, [("a.png", "image/png", png()), ("b.jpg", "image/jpeg", jpeg())],
+                                              why="fictional page reason", note="fictional page note")
+                view = self.core.get_upload(made["upload_id"])
+                self.assertEqual((view["why"], view["why_given_by"]), (REASON, "person"))
+                self.assertEqual((view["note"], view["note_given_by"]), ("fictional page note", "upload_page"))
+                self.assertIn(REASON, self.link_table())
+                self.assertNotIn("fictional first guess", self.link_table())
+
+    def test_withdrawing_the_last_file_empties_the_link_row_and_closes_the_link(self):
+        made, secret = self.link(title="Fictional clinic visit", why=REASON, tags=["fictional-tag"])
+        raw = png()
+        with mock.patch.object(uploads.Links, "finish", lambda *a, **k: None):  # still open for a retry
+            self.core.save_submission(secret, [("a.png", "image/png", raw), ("Private-Notes.txt", "text/plain", b"x")],
+                                      note="fictional page note")
+        self.assertNotIn(hashlib.sha256(raw).hexdigest(), self.link_table())
+        self.assertIn("Fictional clinic visit", self.link_table())
+        source_id = self.core.get_upload(made["upload_id"])["files"][0]["source_id"]
+        with mock.patch.object(uploads.Links, "forget", lambda *a, **k: None):  # stopped before the link table step
+            self.core.withdraw_input("op-withdraw-1", source_id, "fictional request", self.revision())
+        self.assertIn("Fictional clinic visit", self.link_table())
+        self.assertEqual(uploads.forget_withdrawn(self.core.store, self.core.store.read()[1]), 1)  # as purge does
+        table = self.link_table()
+        for gone in ("Fictional clinic visit", REASON, "fictional page note", "fictional-tag", "Private-Notes",
+                     hashlib.sha256(raw).hexdigest(), source_id):
+            self.assertNotIn(gone, table)
+        self.clock[0] += uploads.RECEIVING_STALE_SECONDS + 1
+        with self.assertRaises(upload_tools.LinkRefused):
+            self.core.save_submission(secret, [("a.png", "image/png", raw)])
+        self.assertEqual(self.saved_inputs(made["upload_id"]), [])
+        self.assertEqual(self.core.get_upload(made["upload_id"])["status"], "withdrawn")
+
+    def test_withdrawing_the_last_file_empties_the_link_row_at_once(self):
+        upload_id = self.upload(title="Fictional clinic visit", why=REASON)
+        for index, entry in enumerate(self.core.get_upload(upload_id)["files"]):
+            self.assertIn("Fictional clinic visit", self.link_table())
+            self.core.withdraw_input(f"op-withdraw-{index}", entry["source_id"], "fictional request", self.revision())
+        self.assertNotIn("Fictional clinic visit", self.link_table())
+        self.assertNotIn(REASON, self.link_table())
 
     def test_cancelling_twice_gives_the_same_answer(self):
         made, _ = self.link()

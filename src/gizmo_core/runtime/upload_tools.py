@@ -28,6 +28,14 @@ class LinkRefused(Exception):
     """A used, expired, cancelled, busy or unknown link: the page gives them all the same plain answer."""
 
 
+class AlreadySaved(Exception):
+    """These bytes were already saved through this link; entry is that file."""
+
+    def __init__(self, entry):
+        super().__init__("already saved")
+        self.entry = entry
+
+
 class TooManyFiles(ValueError):
     """More files than one link takes. Nothing is saved and the link stays open."""
 
@@ -290,17 +298,21 @@ class UploadTools:
         upload_id, context = link["upload_id"], dict(link["context"])
         note = _clean_text(note, 1000)
         why = _clean_text(why, 500)
-        if why and not context.get("why"):
-            # Typed on the page by whoever held the link: not the assistant's word and not verified as the user's.
-            context.update(why=why.replace("\n", " "), why_given_by="upload_page")
+        # Typed on the page by whoever held the link: not the assistant's word and not verified as the user's.
+        page = {}
+        if why:
+            page.update(why=why.replace("\n", " "), why_given_by="upload_page")
         if note:
-            context.update(note=note, note_given_by="upload_page")
+            page.update(note=note, note_given_by="upload_page")
+        context.update(uploads.page_context(context, page))
         links = uploads.Links(self.store)
         state = self.store.read()[1]
-        inputs = state.get("inputs", {})
-        # Files an interrupted submission already saved through this link, unless withdrawn since.
-        earlier = [entry for entry in (link["attempt"] or [])
-                   if entry.get("result") == "saved" and entry.get("source_id") in inputs]
+        if state.get("uploads", {}).get(upload_id, {}).get("status") == "withdrawn":
+            links.forget([upload_id])
+            raise LinkRefused()
+        # Files an interrupted submission already saved through this link, unless withdrawn since. Read from the
+        # workspace, which is right wherever the earlier submission stopped; the link table is not consulted.
+        earlier = uploads.saved_through(state, upload_id)
         previous = {entry["sha256"]: entry for entry in earlier}
         entries, hashes = [], [hashlib.sha256(raw).hexdigest() for _, _, raw in files]
         # A position is never reused: not a saved file's, and not a withdrawn one's.
@@ -321,20 +333,25 @@ class UploadTools:
             if status is None:
                 links.progress(upload_id, found, any_saved)
             else:
-                links.finish(upload_id, status, found, any_saved, context)
+                links.finish(upload_id, status, found, any_saved, page)
 
         try:
             for (name, declared, raw), sha256 in zip(files, hashes):
                 if sha256 in previous:
-                    # A retried submission: these bytes were already saved through this link.
+                    # These bytes were already saved through this link: by an earlier submission that stopped, or
+                    # earlier in this one. A link saves the same bytes once.
                     if any(e["position"] == previous[sha256]["position"] for e in entries):
-                        continue  # and sent twice in this one
+                        continue
                     entry = {**previous[sha256], **_name(name)}
-                elif len(earlier) + sum(1 for e in entries if e["sha256"] not in previous) >= uploads.MAX_FILES:
+                elif len({e["position"] for e in everything()}) >= uploads.MAX_FILES:
                     entry = {"position": next(free), **_name(name), "size_bytes": len(raw), "sha256": sha256,
                              "result": "failed", "reason": f"A link takes at most {uploads.MAX_FILES} files."}
                 else:
                     entry = self._save_one(link, context, everything, next(free), name, declared, raw, sha256)
+                    if any(e["position"] == entry["position"] for e in entries):
+                        continue  # a submission running at the same time saved these bytes first
+                if entry["result"] == "saved":
+                    previous[sha256] = entry
                 entries.append(entry)
                 keep()
         except BaseException:
@@ -348,22 +365,29 @@ class UploadTools:
             return {"upload_id": upload_id, "status": "waiting", "files": found}
         finished = uploads.now()
         ended = {}
+        # The link's reason as it is now: update_upload may have set one since this submission claimed the link,
+        # before the upload had a record to write it on.
+        latest = (links.get(upload_id) or {}).get("context") or {}
 
         def apply(state, _revision):
             record = state["uploads"][upload_id]
             uploads.merge_files(record, found)
             if record["saved"]:
                 whole = all(entry["result"] == "saved" for entry in record["files"])
+                if latest.get("why") and not record.get("why_updated") and latest["why"] != record.get("why"):
+                    record.update(why=latest["why"], why_given_by=latest.get("why_given_by"))
+                # Only what the page added: a reason on the record (the link's, or one update_upload set while
+                # the files were being saved) is never written over.
                 record.update(status="complete" if whole else "partly_complete", finished=uploads.iso(finished),
-                              **{k: context[k] for k in ("why", "why_given_by", "note", "note_given_by")
-                                 if context.get(k)})
+                              **uploads.page_context(record, page))
             ended["status"] = record["status"]
             return {"upload_id": upload_id, "status": record["status"]}
 
         kept = [uploads.stored(e) for e in found]
-        digest = hashlib.sha256(json.dumps(kept, sort_keys=True).encode()).hexdigest()[:16]
+        digest = hashlib.sha256(json.dumps([kept, page, latest.get("why")], sort_keys=True).encode()).hexdigest()[:16]
         receipt = self.store.transact(f"op-{upload_id}-finish-{digest}",
-                                      {"tool": "upload_finish", "upload_id": upload_id, "files": kept}, None, apply)
+                                      {"tool": "upload_finish", "upload_id": upload_id, "files": kept,
+                                       "page": sorted(page)}, None, apply)
         status = ended.get("status") or receipt["result"]["status"]
         keep(status)
         return {"upload_id": upload_id, "status": status, "files": found}
@@ -391,6 +415,15 @@ class UploadTools:
                   **{k: context[k] for k in ("entities", "related_sources") if context.get(k)}}
         origin = {"original_filename": entry["original_filename"]} if entry.get("original_filename") else None
 
+        def before(state, source_id):
+            """Runs inside the save, before any bytes are published: these bytes are saved once per link, whatever
+            an earlier or a concurrent submission did since this one read the workspace."""
+            for other in uploads.saved_through(state, upload_id):
+                if other["sha256"] == sha256 and other["source_id"] != source_id:
+                    raise AlreadySaved(other)
+            if state.get("uploads", {}).get(upload_id, {}).get("status") == "withdrawn":
+                raise ValueError("Every file of this upload was withdrawn.")
+
         def apply(state, row):
             uploads_table = state.setdefault("uploads", {})
             if upload_id not in uploads_table:
@@ -405,7 +438,8 @@ class UploadTools:
             uploads.merge_files(uploads_table[upload_id],
                                 [*everything(), {**entry, "result": "saved", "source_id": row["source_id"]}])
 
-        upload = {"fields": fields, "tags": context.get("tags", []), "apply": apply, "origin": origin}
+        upload = {"fields": fields, "tags": context.get("tags", []), "before": before, "apply": apply,
+                  "origin": origin}
         title = context.get("title") or entry.get("original_filename")
         operation_id = f"op-{upload_id}-{position}-{sha256[:24]}"
         revision = self.store.read()[0]
@@ -419,6 +453,8 @@ class UploadTools:
                 receipt = self._capture_image(operation_id, revision, actual, title=title,
                                               filename=entry.get("original_filename"),
                                               sensitivity=context.get("sensitivity", "normal"), raw=raw, upload=upload)
+        except AlreadySaved as exc:
+            return {**exc.entry, **_name(name)}
         except ValueError as exc:
             return {**entry, "result": "failed", "reason": _reason(exc)}
         result = receipt["result"]

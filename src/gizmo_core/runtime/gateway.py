@@ -18,6 +18,7 @@ from mcp.server.fastmcp.utilities.func_metadata import FuncMetadata
 import calllog
 import provenance
 import request_metrics
+import uploads
 import read_session
 import reconcile
 import evolution
@@ -727,6 +728,7 @@ def main():
             store = Core(args.workspace, writable=True).store
             _, state = store.read()
             report = store.purge_withdrawn()
+            uploads.forget_withdrawn(store, state)
             report["call_log_lines_removed"] = calllog.forget(args.workspace, calllog.withdrawn_identifiers(state))
             print(json.dumps(report))
             return

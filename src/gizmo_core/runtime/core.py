@@ -1105,6 +1105,8 @@ class Core(UploadTools):
             # Publish bytes first. Until the store commits their metadata, no reader can
             # address them. An interrupted identical call reuses the same bytes.
             same = _same_as(state, source_id, original["sha256"], source_ref)
+            if upload:
+                upload["before"](state, source_id)
             vault.put(source_id, raw, original)
             row = _put_input(state, operation_id, {**metadata, "captured": capture_date}, b"", fields)
             if upload:
@@ -1288,6 +1290,8 @@ class Core(UploadTools):
 
         def apply(state, revision):
             same = _same_as(state, source_id, fingerprint, source_ref)
+            if upload:
+                upload["before"](state, source_id)
             if vault:
                 # Publish the bytes first: no reader can address them until the record commits.
                 vault.put(source_id, raw, original)
@@ -1552,6 +1556,9 @@ class Core(UploadTools):
             vault = image_capture.Originals(self.store)
             with vault.write_lock():
                 vault.erase(source_id)
+        # The link table is outside the workspace: an upload with no file left keeps nothing there either.
+        if uploads.Links(self.store, create=False).path.exists():
+            uploads.forget_withdrawn(self.store, self.store.read()[1])
         return receipt
 
     def raise_input_trust(self, operation_id: str, source_ids: list[str], trust: TrustLevel, approved_by: str,

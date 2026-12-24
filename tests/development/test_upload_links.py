@@ -205,7 +205,7 @@ class LinkTests(UploadCase):
 
     def test_more_than_ten_files_are_refused_whole_and_the_link_stays_open(self):
         made, secret = self.link()
-        files = [(f"p{i}.png", "image/png", png()) for i in range(11)]
+        files = [(f"p{i}.jpg", "image/jpeg", jpeg(size=(4 + i, 3))) for i in range(11)]
         status, _, page = self.request(secret, files)
         self.assertEqual(status, 413)
         self.assertIn("at most 10 files", page)

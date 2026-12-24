@@ -64,13 +64,15 @@ The page loads no scripts, fonts or anything from another site, and its response
 
 - **Each file** goes through `capture_image`'s or `capture_file`'s checks (type by content, size, structure) and is saved as an input with the link's title, tags, sensitivity, handles and related sources, plus `upload_id` and `upload_position`. Receipts, withdrawal and duplicate reporting work as for any input. Originals are kept byte for byte.
 - **The upload record** (workspace, both stores) appears when the first file is saved. It holds the status, reason and who gave it, note, context, times, writer, and per file only its position, type, size, result and source ID, or why it failed. It never holds a file's name, hash or metadata.
-- **The link table** (`gizmo-uploads-v1/links.sqlite3`, a private folder beside the originals) holds a link until 7 days after it expired: the secret's hash, the context, and for a file that failed, its name. A link that saved nothing is then gone entirely. Backups do not include this file.
+- **The link table** (`gizmo-uploads-v1/links.sqlite3`, a private folder beside the originals) holds a link until 7 days after it expired: the secret's hash, the context, and for a file that failed, its name. It never holds a file's hash. A link that saved nothing is then gone entirely. Backups do not include this file.
 
-A submission interrupted partway can be retried with the same link until shortly after it expires; files already saved are not saved twice and stay in the upload. If it is never retried, the upload reads `partly_complete`.
+A submission interrupted partway can be retried with the same link until shortly after it expires. What a link has already saved is read from the workspace's own inputs, not from the link table, and checked again inside each save, so a file is not saved twice wherever the earlier submission stopped, including a process that died between two steps. A link saves the same bytes once: a second copy of a file in one submission, or in a retry, is not saved again. If a submission is never retried, the upload reads `partly_complete`.
+
+A reason set with `update_upload` while files are being saved is kept: the submission adds only what was typed on the page, and never writes over a reason already there.
 
 ## Withdrawing
 
-Withdrawing a file removes its input, with its name, metadata and what was said about it. Its entry in the upload keeps only its position, marked `withdrawn`. When the last saved file of an upload is withdrawn, the upload also drops its title, reason, note and other context and reads `withdrawn`. An operator's `purge_withdrawn` removes the earlier versions of the record from history on both stores.
+Withdrawing a file removes its input, with its name, metadata and what was said about it. Its entry in the upload keeps only its position, marked `withdrawn`. When the last saved file of an upload is withdrawn, the upload also drops its title, reason, note and other context and reads `withdrawn`; its row in the link table is emptied in the same step (context and failed files' names), and the link, if it was still open, is closed. `purge-withdrawn` empties any such row a stopped withdrawal left. An operator's `purge_withdrawn` removes the earlier versions of the record from history on both stores.
 
 ## File metadata
 

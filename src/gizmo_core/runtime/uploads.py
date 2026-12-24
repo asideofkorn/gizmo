@@ -231,15 +231,35 @@ class Links:
             db.execute("UPDATE links SET attempt = ?, saved = ? WHERE upload_id = ?",
                        (json.dumps(files), int(saved), upload_id))
 
-    def finish(self, upload_id, status, files, saved, context=None):
+    def finish(self, upload_id, status, files, saved, page=None):
+        """End a submission. page: what was typed on the upload page (why, note). It is added to the context as
+        it is now, in one transaction, and a reason already there (set with the link, or by update_upload while
+        the files were being saved) is kept."""
         with self._db() as db:
-            if context is None:
-                db.execute("UPDATE links SET status = ?, attempt = ?, saved = ?, finished = ? WHERE upload_id = ?",
-                           (status, json.dumps(files), int(saved), now() if status != "waiting" else None, upload_id))
-            else:
-                db.execute("UPDATE links SET status = ?, attempt = ?, saved = ?, finished = ?, context = ? "
-                           "WHERE upload_id = ?", (status, json.dumps(files), int(saved),
-                                                   now() if status != "waiting" else None, json.dumps(context), upload_id))
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                found = db.execute("SELECT context FROM links WHERE upload_id = ?", (upload_id,)).fetchone()
+                if found is not None:
+                    context = json.loads(found[0])
+                    context = {**context, **page_context(context, page or {})}
+                    db.execute("UPDATE links SET status = ?, attempt = ?, saved = ?, finished = ?, context = ? "
+                               "WHERE upload_id = ?", (status, json.dumps(files), int(saved),
+                                                       now() if status != "waiting" else None, json.dumps(context),
+                                                       upload_id))
+                db.execute("COMMIT")
+            except BaseException:
+                db.execute("ROLLBACK")
+                raise
+
+    def forget(self, upload_ids):
+        """Drop the context and the file results of these links: their uploads have no file left."""
+        try:
+            with self._db() as db:
+                for upload_id in upload_ids:
+                    db.execute("UPDATE links SET context = '{}', attempt = NULL, status = 'withdrawn' "
+                               "WHERE upload_id = ? AND (context != '{}' OR attempt IS NOT NULL)", (upload_id,))
+        except FileNotFoundError:
+            pass
 
     def update_context(self, upload_id, changes):
         with self._db() as db:
@@ -297,15 +317,49 @@ def wait_slot(client):
                     del _waiting[client]
 
 
+def page_context(context, page):
+    """What a submission's page text adds to a link's context: the note, and the reason unless one is there."""
+    return {key: value for key, value in page.items()
+            if value and not (key in ("why", "why_given_by") and context.get("why"))}
+
+
 def stored(entry, names=False):
-    """What is kept of one file's result. The workspace record never holds a name, hash or metadata; the link
-    table keeps a hash (so a retry doesn't save a file twice) and, for a file that failed, its name."""
+    """What is kept of one file's result. Neither the workspace record nor the link table holds a hash or
+    metadata; the link table keeps, for a file that failed, its name."""
     keep = ["position", "result", "mime_type", "size_bytes", "source_id", "reason"]
-    if names:
-        keep.append("sha256")
-        if entry.get("result") != "saved":
-            keep.append("original_filename")
+    if names and entry.get("result") != "saved":
+        keep.append("original_filename")
     return {key: entry[key] for key in keep if key in entry}
+
+
+def saved_through(state, upload_id):
+    """The files saved through an upload and not withdrawn, read from the workspace's own inputs: one entry per
+    file with the SHA-256 of its bytes. This, not the link table, says what a link has already saved, so it is
+    right whenever an earlier submission stopped."""
+    found = []
+    for row in state.get("inputs", {}).values():
+        original = row.get("original_image") or row.get("original_file")
+        if row.get("upload_id") != upload_id or not original or not row.get("upload_position"):
+            continue
+        entry = {"position": row["upload_position"], "mime_type": original.get("mime_type"),
+                 "size_bytes": original.get("size_bytes"), "sha256": original["sha256"], "result": "saved",
+                 "source_id": row["source_id"]}
+        if row.get("original_filename"):
+            entry["original_filename"] = row["original_filename"]
+        read = row.get("file_metadata") or {}
+        if str(entry["mime_type"] or "").startswith("image/"):
+            entry["date_and_location"] = {"taken": "taken" in read, "position": "position" in read}
+        found.append(entry)
+    return sorted(found, key=lambda entry: entry["position"])
+
+
+def forget_withdrawn(store, state):
+    """Empty the link row of every upload whose files were all withdrawn. Run after a withdrawal and by
+    purge-withdrawn, so a withdrawal interrupted before this step is finished by the next one."""
+    gone = [upload_id for upload_id, record in state.get("uploads", {}).items() if record.get("status") == "withdrawn"]
+    if gone:
+        Links(store, create=False).forget(gone)
+    return len(gone)
 
 
 def merge_files(record, entries):
@@ -375,8 +429,6 @@ def link_view(link):
     view = {"upload_id": link["upload_id"], "status": link["status"], "created": iso(link["created"]),
             "expires": iso(link["expires"]), **{k: v for k, v in context.items() if v not in (None, [], "")},
             "files": [stored(entry, names=True) for entry in (link["attempt"] or [])]}
-    for entry in view["files"]:
-        entry.pop("sha256", None)
     if link["finished"]:
         view["finished"] = iso(link["finished"])
     if not context.get("why"):
