@@ -22,6 +22,10 @@ import request_metrics
 CURRENT = ContextVar('gizmo_read_session', default=None)
 MAX_ENTRIES = 4096
 MAX_BYTES = 32 * 1024 * 1024
+# Always kept, unsized: a request asks for these on nearly every check, and there are only a few of each (one per
+# scope, role or tip). Skipping the loaded state for its size reloaded the workspace on every read, hundreds of
+# times a request, while the request held the object anyway. Everything else is per file or per claim and bounded.
+PINNED = frozenset({'state', 'authorization', 'restricted', 'path_bindings', 'postgres_permission_epoch', 'lineage'})
 
 
 class Session:
@@ -114,6 +118,9 @@ def memo(category, key, load, *, clone=False):
         return copy.deepcopy(value) if clone else value
     request_metrics.count(category + '_cache_misses')
     value = load()
+    if category in PINNED:
+        session.cache[cache_key] = copy.deepcopy(value) if clone else value
+        return value
     try:
         size = len(value) if isinstance(value, bytes) else len(json.dumps(value, ensure_ascii=False, default=_sizing).encode())
     except (TypeError, ValueError):
