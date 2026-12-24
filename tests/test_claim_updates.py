@@ -22,11 +22,11 @@ class ClaimUpdateTests(unittest.TestCase):
         # What an ordinary agent connection has: saves, without the operator's review tools.
         self.agent = Evolution(self.root, writable=True)
 
-    def note(self, words, author='Reader'):
+    def note(self, words, author='Reader', trust=None):
         self.n += 1
         saved = self.core.capture_input(operation_id=f'note-{self.n}', title='Fictional note', input_type='observation',
             content=words, author=author, captured='2026-12-04', coverage='full', tags=['fixture'],
-            expected_revision=self.core.discover()['revision'])
+            expected_revision=self.core.discover()['revision'], **({'trust': trust} if trust else {}))
         return {'source_id': saved['result']['source_id'], 'revision': saved['revision'], 'locator': 'line 1'}
 
     def loan(self, boot=True, value=VALUE):
