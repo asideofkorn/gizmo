@@ -4,7 +4,8 @@ A field can't reach the contract through claims alone: update_claim refuses a fi
 and nominate_domain finds no gap until some saved claim uses it. So an agent with write access calls
 add_to_contract, with a reason and a cited source, to add optional fields to an object predicate of the reviewed
 contract. The field is usable by the next call, with no deploy and no operator step, and stays provisional until
-the owner reviews it: the contract lists it under provisional_fields, and query_domain marks claims that hold it.
+the owner reviews it: capture_claim and update_claim accept it, the contract lists it under provisional_fields as
+not reviewed, and query_domain lists claims that hold it under provisional with reason provisional_field.
 Before adding, the agent restates the predicate's fields (provisional ones included), so it has looked; an exact
 duplicate is refused and a near one needs not_same_as.
 
@@ -20,6 +21,13 @@ tombstone in retired_contract_fields, keyed by domain, predicate and field, hold
 anything never removes or hides it. A rollback changes no claim: claims holding the field keep their value and read
 as provisional with reason rolled_back_field.
 
+Provisional fields are kept out of authority entirely. A claim holding one, or a rolled-back one, is never in matches
+or in a cardinality group, whatever its approval (Evolution._view), and is not a model gap either, so no addition,
+rollback, supersession or withdrawal changes the standing of another claim or sends a draft to the operator. No
+standing rule writes such a field. Adding needs only write access and a cited source of any trust level, because it
+grants nothing; only review_contract_additions, with the owner's trusted words on an attended connection, makes a
+field part of a reviewed contract.
+
 While the contract in force is withheld because sources behind it were withdrawn, adding, confirming and rolling
 back all refuse. The way out is the operator's rollback_domain, which never refuses because of additions: provisional
 fields waiting for the owner are superseded by it (their claims keep their values; an agent may add the field again).
@@ -28,11 +36,13 @@ A retired name follows the predicate through renames in both directions (renames
 purge can't erase them), and it beats a version that declares it: claims holding it read as rolled_back_field and no
 standing rule writes it, whichever version is in force.
 
-The invariant, and where it is enforced, is in docs/EVOLUTION.md ("The invariant"): a claim with the owner's
-authority never matches while it holds a field the reviewed contract doesn't declare.
+The invariant, and where it is enforced, is in docs/EVOLUTION.md ("The invariant"): no claim matches while it
+holds a field the owner hasn't reviewed, and no addition changes the standing of a claim that doesn't hold it.
 """
 import copy
 import re
+
+import provenance
 
 from evolution import contract_checked, digest, field_type_checked, name, now, text
 import evolution_approval as approval_levels
@@ -40,7 +50,9 @@ import evolution_approval as approval_levels
 PROVISIONAL, CONFIRMED, ROLLED_BACK, SUPERSEDED = 'provisional', 'confirmed', 'rolled_back', 'superseded'
 MAX_FIELDS = 8
 MAX_DECISIONS = 16
-AWAITING = 'awaiting_contract_review'
+PROVISIONAL_FIELD = 'provisional_field'
+# Reasons a claim is provisional that no contract draft resolves: the owner's review settles them.
+NOT_GAPS = (PROVISIONAL_FIELD, 'rolled_back_field')
 APPROVED_ROUTE = ('Only optional fields on a predicate the reviewed contract declares are added this way. A new '
                   'predicate, or removing, renaming, retyping or requiring a field, keeps the approved route: capture '
                   'claims in the new shape, call nominate_domain to draft a contract, and an operator promotes it with '
@@ -165,23 +177,48 @@ def over_candidate(engine, state, domain, contract):
     return overlaid(state, domain, version, engine._withdrawn())
 
 
-def declared_by(state, domain, reviewed, contract):
-    """The unsettled names a drafted contract would make reviewed, which evaluation fails and promotion refuses.
+def model_gaps(provisional):
+    """The provisional claims a contract draft could resolve: not those waiting on, or holding, a field the owner
+    settles."""
+    return [item for item in provisional if item['reason'] not in NOT_GAPS]
 
-    That is a provisional or retired field the draft declares on its predicate, or on the predicate a migration maps
-    that one to, while the reviewed contract doesn't; and any migration out of a predicate with a provisional field,
-    which would strand it."""
-    base = ((reviewed or {}).get('contract') or {}).get('predicates', {})
+
+def _touched(state, domain, contract):
+    """Unsettled (predicate, field) names a drafted contract declares, on the predicate or on the one a migration
+    maps it to, and provisional fields on a predicate it migrates away. {(predicate, field): addition_id}."""
     drafted = (contract or {}).get('predicates', {})
     migrations = (contract or {}).get('migrations', {})
     provisional = {(row['predicate'], row['field']) for row in rows(state, domain, PROVISIONAL)}
-    found = []
+    found = {}
     for (predicate, field), addition_id in sorted(unsettled(state, domain).items()):
         target = migrations.get(predicate, {}).get('predicate')
         declared = any(field in (drafted.get(where) or {}).get('fields', {}) for where in (predicate, target) if where)
-        if ((predicate, field) in provisional and target) or (
-                declared and field not in (base.get(predicate) or {}).get('fields', {})):
-            found.append({'addition_id': addition_id, 'predicate': predicate, 'field': field})
+        if declared or ((predicate, field) in provisional and target and target != predicate):
+            found[(predicate, field)] = addition_id
+    return found
+
+
+def declared_by(state, domain, reviewed, contract):
+    """The rolled-back names a drafted contract would declare while the reviewed contract doesn't, which evaluation
+    fails and promotion refuses: a rollback is the owner's word, and no operator draft undoes it. A provisional field a
+    draft declares or migrates is no obstacle: promotion supersedes it (supersede_declared)."""
+    base = ((reviewed or {}).get('contract') or {}).get('predicates', {})
+    gone = retired(state, domain)
+    return [{'addition_id': addition_id, 'predicate': predicate, 'field': field}
+            for (predicate, field), addition_id in sorted(_touched(state, domain, contract).items())
+            if (predicate, field) in gone and field not in (base.get(predicate) or {}).get('fields', {})]
+
+
+def supersede_declared(state, domain, contract, version):
+    """At promotion: provisional fields the promoted contract declares or migrates away are superseded by the
+    operator's reviewed version, which now decides them. Claims keep their values; an agent may add a field again.
+    Returns their IDs."""
+    touched = _touched(state, domain, contract)
+    found = []
+    for row in rows(state, domain, PROVISIONAL):
+        if (row['predicate'], row['field']) in touched:
+            row.update(status=SUPERSEDED, superseded_by=f'review_domain_change:{version}', superseded_at=now())
+            found.append(row['addition_id'])
     return found
 
 
@@ -191,8 +228,9 @@ def declared_by(state, domain, reviewed, contract):
 # can make a readable version the one in force with rollback_domain (the bootstrapped version has no candidate, so it
 # is never withheld), and that leaves no provisional field waiting.
 #   bootstrap_domain           only for a domain with no contract and no claims, so no addition or rollback exists yet.
-#   review_domain_change       (promotion) refused by declared_by, which the operator avoids by drafting without the
-#                              names it lists, or by settling them first; record_renames keeps the draft's renames.
+#   review_domain_change       (promotion) refused only by declared_by: a draft declaring a rolled-back name. A
+#                              provisional field the draft declares or migrates away is superseded (supersede_declared),
+#                              so no addition can block a draft; record_renames keeps the draft's renames.
 #   rollback_domain            never refused because of additions: supersede_waiting() supersedes provisional fields
 #                              (claims keep their values; an agent may add the field again). Rollbacks stay in force
 #                              under every connected name, even where the restored version declares the field.
@@ -215,14 +253,12 @@ def supersede_waiting(state, domain, version):
     return found
 
 
-DECLARED_NOTE = ('The draft declares a provisional or rolled-back field, or migrates claims out of a predicate with a '
-                 "provisional field; they are listed under provisional_additions_declared. Only the owner's "
-                 'review_contract_additions makes a field part of a reviewed contract, and a rolled-back name stays '
-                 'retired. Draft without them: provisional fields stay in force over whichever version is promoted.')
-WORKER_NOTE = ("provisional_fields are in force and wait for the owner's review; claims that hold them already match. "
-               'rolled_back_fields were rolled back by the owner; claims that hold them stay provisional on purpose. '
-               "Declare neither in a draft, and don't migrate a predicate with a provisional field: evaluation fails "
-               'such a draft.')
+DECLARED_NOTE = ('The draft declares a field the owner rolled back; they are listed under provisional_additions_declared. '
+                 'A rolled-back name stays retired: draft without it.')
+WORKER_NOTE = ("provisional_fields are usable and wait for the owner's review; claims that hold them stay provisional "
+               'and are not model gaps. rolled_back_fields were rolled back by the owner; claims that hold them stay '
+               'provisional on purpose. Never declare a rolled-back field in a draft: evaluation fails it. Declaring a '
+               'provisional field makes it part of the version you propose, reviewed by the operator.')
 
 
 def standing_refusal(reviewed, predicate, after, gone=()):
@@ -245,6 +281,27 @@ def standing_refusal(reviewed, predicate, after, gone=()):
             'reviewed only when the owner confirms it with review_contract_additions.')
 
 
+HELD_REFUSAL = ("The owner's approval can't rest on a field they haven't reviewed: this claim would hold {what}. "
+                'Ask the owner to confirm the field first with review_contract_additions, then approve the value; or save '
+                "it without the field, or as your own (approval='none'), where it reads as provisional_field.")
+
+
+def refuse_held(engine, state, domain, predicate, value):
+    """For a claim version about to carry the owner's explicit approval: refuse if it holds a provisional or
+    rolled-back field, by the predicate it is saved under or the one it reads under. No owner-approved claim then
+    depends on an unreviewed field, so nothing an agent adds, nor its rollback or withdrawal, can move one."""
+    if not isinstance(value, dict) or not (state.get('contract_additions') or state.get('retired_contract_fields')):
+        return
+    version = engine._active(state, domain)
+    names = set(unsettled(state, domain))
+    target = (((version or {}).get('contract') or {}).get('migrations') or {}).get(predicate, {}).get('predicate', predicate)
+    hit = sorted({field for field in value if (predicate, field) in names or (target, field) in names}
+                 | set(value) & set((version or {}).get('provisional_fields', {}).get(target, {}))
+                 | set(value) & set((version or {}).get('rolled_back_fields', {}).get(target, [])))
+    if hit:
+        raise PermissionError(HELD_REFUSAL.format(what=f'{", ".join(hit)} on {predicate!r}'))
+
+
 def unreviewed(names, version, claim, item):
     """Whether a claim relies on a name the owner hasn't settled: by the predicate and value it was saved with
     (names: unsettled()), or as read against version (marked)."""
@@ -256,7 +313,7 @@ def unreviewed(names, version, claim, item):
 
 def public(row):
     return {key: copy.deepcopy(row[key]) for key in
-            ('addition_id', 'type', 'reason', 'sources', 'contributor', 'added_at', 'status')}
+            ('addition_id', 'type', 'reason', 'sources', 'contributor', 'added_at', 'status', 'writer') if key in row}
 
 
 def marked(version, claim):
@@ -360,7 +417,7 @@ def add(engine, state, domain, predicate, fields, reason, sources, existing, not
             raise ValueError(f'{field!r} looks like {", ".join(near)} on {predicate!r}. If one holds what you need, '
                              'use it; if they mean different things, pass them in not_same_as.')
     contract_checked({'predicates': {predicate: {**spec, 'fields': {**spec.get('fields', {}), **copy.deepcopy(fields)}}}})
-    added = []
+    added, writer = [], provenance.current()
     for field, kind in fields.items():
         addition_id = 'ca-' + digest([domain, predicate, field, version['version'], now()])[:24]
         # A provisional field with this name can only be out of force here (one in force was refused above as a
@@ -372,7 +429,7 @@ def add(engine, state, domain, predicate, fields, reason, sources, existing, not
             'addition_id': addition_id, 'domain': domain, 'predicate': predicate, 'field': field,
             'type': copy.deepcopy(kind), 'reason': reason, 'sources': copy.deepcopy(sources), 'status': PROVISIONAL,
             'contributor': engine.worker_id or 'local-client', 'unattended': engine.unattended,
-            'base_version': version['version'], 'added_at': now()}
+            'base_version': version['version'], 'added_at': now(), 'writer': writer}
         added.append({'addition_id': addition_id, 'predicate': predicate, 'field': field})
     if any(isinstance(kind, dict) and kind.get('type') == 'object' for kind in fields.values()):
         # The same marker a version 4 draft sets, so older runtimes refuse nested fields they can't check.
@@ -399,7 +456,7 @@ def decisions_checked(decisions, reason, approved_by, approval_sources):
 def review(engine, state, decisions, reason, approved_by, approval_sources):
     """Confirm or roll back provisional fields with the owner's saved words: all of them or none."""
     approval_levels.verified(engine, approval_levels.EXPLICIT, approved_by, approval_sources)
-    found = []
+    found, writer = [], provenance.current()
     for item in decisions:
         row = state.get('contract_additions', {}).get(item['addition_id'])
         if not row:
@@ -444,7 +501,8 @@ def review(engine, state, decisions, reason, approved_by, approval_sources):
         # Who said yes is a record of its own, so withdrawing or purging their words never takes a version out of force.
         state.setdefault('contract_approvals', {})[f'{domain}@{number}'] = {
             'domain': domain, 'version': number, 'approval': approval_levels.EXPLICIT, 'approved_by': approved_by,
-            'approval_sources': copy.deepcopy(approval_sources), 'addition_ids': ids, 'recorded_at': now()}
+            'approval_sources': copy.deepcopy(approval_sources), 'addition_ids': ids, 'recorded_at': now(),
+            'writer': writer}
         versions[domain] = number
     rolled = sorted(row['addition_id'] for row, decision in found if decision == 'roll_back')
     record = None
@@ -453,7 +511,8 @@ def review(engine, state, decisions, reason, approved_by, approval_sources):
         record = 'rollback@' + digest(rolled)[:24]
         state.setdefault('contract_approvals', {})[record] = {
             'decision': 'roll_back', 'approval': approval_levels.EXPLICIT, 'approved_by': approved_by,
-            'approval_sources': copy.deepcopy(approval_sources), 'addition_ids': rolled, 'recorded_at': now()}
+            'approval_sources': copy.deepcopy(approval_sources), 'addition_ids': rolled, 'recorded_at': now(),
+            'writer': writer}
     results = []
     for row, decision in found:
         status = CONFIRMED if decision == 'confirm' else ROLLED_BACK
@@ -463,7 +522,7 @@ def review(engine, state, decisions, reason, approved_by, approval_sources):
             # The tombstone names the field and nothing it cited, so no withdrawal or purge removes or hides it.
             state.setdefault('retired_contract_fields', {})[_tombstone_key(row['domain'], row['predicate'], row['field'])] = {
                 'domain': row['domain'], 'predicate': row['predicate'], 'field': row['field'],
-                'addition_id': row['addition_id'], 'retired_at': now(), 'approval_record': record}
+                'addition_id': row['addition_id'], 'retired_at': now(), 'approval_record': record, 'writer': writer}
         results.append({'addition_id': row['addition_id'], 'domain': row['domain'], 'predicate': row['predicate'],
                         'field': row['field'], 'status': status,
                         **({'version': versions[row['domain']]} if status == CONFIRMED else
@@ -484,6 +543,16 @@ def _label(row):
 def claims_holding(engine, state, row):
     return sum(1 for claim in engine._claims(state, row['domain']) if claim['predicate'] == row['predicate']
                and isinstance(claim['value'], dict) and row['field'] in claim['value'])
+
+
+def retired_change(version, domain, predicate, fields):
+    """What update_claim says when a change sets a field the owner rolled back, even where the version in force
+    declares it (the rollback wins), or None."""
+    hit = sorted(set(fields) & set((version or {}).get('rolled_back_fields', {}).get(predicate, [])))
+    if not hit:
+        return None
+    return (f'This change sets {", ".join(hit)} on {predicate!r}, which the owner rolled back in the {domain} contract, '
+            'so it no longer takes it. Leave it out of the change.')
 
 
 def refusal(version, domain, predicate, spec, after):

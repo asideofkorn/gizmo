@@ -13,7 +13,7 @@ from store import Conflict
 
 DATED = {'predicates': {'status': {'value_type': 'string', 'cardinality': 'one', 'temporal': True}}}
 EVIDENCE = [{'name': 'notice', 'description': "The library's own notice that the loan moved on", 'input_types': ['observation'],
-             'author': 'Library desk'}]
+             'author': 'Library desk', 'min_trust': 'untrusted'}]
 
 
 class Fixture:
@@ -510,7 +510,8 @@ class RecordApprovalTests(Fixture, unittest.TestCase):
         self.assertNotIn('merged_into', self.core.store.read()[1]['entities'][b])
         words = self.words(); merge(b, **words)
         shown, = self.found(a)['merge_approvals']
-        self.assertEqual(shown, {'pair': [a, b], 'approval': 'explicit', 'approval_evidence': 'available', **words})
+        self.assertEqual(shown, {'pair': [a, b], 'approval': 'explicit', 'approval_evidence': 'available',
+                                 'approval_trust': 'trusted', **words})
         import entity_domain
         with self.assertRaises(PermissionError):
             entity_domain.settle(dict(self.core.store.read()[1]), 'k', a, c, 'same', 'judge:rules', None, 'r')
@@ -537,7 +538,7 @@ class RecordApprovalTests(Fixture, unittest.TestCase):
             with self.assertRaises(PermissionError):
                 self.unattended.execute_operation(self.op(), made['proposal_id'], self.head(), True, **words)
             # The answer to a preview is saved after it, so a saved input leaves the preview current.
-            words = {**words, 'approval_sources': [self.note('Fixture agent: Archive it? Fictional owner: Yes.')['source_id']]}
+            words = {**words, 'approval_sources': [self.note('Fixture agent: Archive it? Fictional owner: Yes.', trust='trusted')['source_id']]}
             applied.assert_not_called()
             done = run(made['proposal_id'], **words)['result']
             self.assertEqual({k: done[k] for k in ('approval', 'approved_by', 'approval_sources')}, {'approval': 'explicit', **words})

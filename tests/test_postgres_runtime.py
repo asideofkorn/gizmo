@@ -31,6 +31,7 @@ import test_contract_additions
 from test_contract_additions import LINK
 import test_claim_updates
 import test_standing_approval
+import test_source_trust
 from store import Conflict
 
 
@@ -248,6 +249,26 @@ class PostgresProposedChangeTests(PostgreSQLFixture, test_standing_approval.Prop
 
 
 class PostgresRecordApprovalTests(PostgreSQLFixture, test_standing_approval.RecordApprovalTests):
+    pass
+
+
+class PostgresTrustCaptureTable(PostgreSQLFixture, test_source_trust.CaptureTable):
+    pass
+
+
+class PostgresTrustRaiseTable(PostgreSQLFixture, test_source_trust.RaiseTable):
+    pass
+
+
+class PostgresTrustApprovalTable(PostgreSQLFixture, test_source_trust.ApprovalTable):
+    pass
+
+
+class PostgresTrustStandingEvidenceTable(PostgreSQLFixture, test_source_trust.StandingEvidenceTable):
+    pass
+
+
+class PostgresTrustReadTable(PostgreSQLFixture, test_source_trust.ReadTable):
     pass
 
 

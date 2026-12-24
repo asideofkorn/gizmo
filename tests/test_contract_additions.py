@@ -87,6 +87,10 @@ class ContractAdditionTests(unittest.TestCase):
         self.assertEqual(contract['contract']['predicates']['loan']['required'], ['title', 'stage'])
         shown = contract['provisional_fields']['loan']['notice']
         self.assertEqual((shown['addition_id'], shown['status'], shown['sources']), (addition_id, 'provisional', [self.why]))
+        # Readers see that it is not reviewed, and how far the words it cites may direct Gizmo.
+        self.assertEqual((shown['reviewed'], shown['cited_trust']), (False, 'untrusted'))
+        self.assertIn('not reviewed', contract['provisional_note'])
+        self.assertIn('agent', self.e.store.read()[1]['contract_additions'][addition_id]['writer'])
         # discover_evolution lists it the same way, for later review.
         listed = self.agent.discover_evolution('library')['contracts']['library']
         self.assertEqual(listed['provisional_fields']['loan']['notice']['addition_id'], addition_id)
@@ -103,18 +107,22 @@ class ContractAdditionTests(unittest.TestCase):
         self.assertEqual((result['version'], result['changed_fields'], result['approval']), (2, ['notice'], 'none'))
         current = self.read()
         self.assertEqual(current['value'], {**VALUE, 'notice': self.notice()})
-        self.assertEqual(current['provisional_fields'], ['notice'])
-        self.assertTrue(self.matched())
+        self.assertEqual((current['provisional_fields'], current['reason']), (['notice'], 'provisional_field'))
+        self.assertFalse(self.matched())  # usable, but never in matches until the owner reviews the field
         history = self.agent.get_claim_history(self.claim)
         self.assertEqual([v['value'] for v in history['versions']], [VALUE, {**VALUE, 'notice': self.notice()}])
         # capture_claim takes it too, and a claim without it still matches unmarked.
         other = self.agent.capture_claim(self.op(), 'library', 'Quiet Harbor', 'loan',
                                          {'title': 'Quiet Harbor', 'stage': 'lent', 'notice': self.notice()},
                                          [self.source], self.rev())['result']['claim_id']
-        self.assertEqual(self.read(other)['provisional_fields'], ['notice'])
+        self.assertEqual((self.read(other)['provisional_fields'], self.read(other)['reason']), (['notice'], 'provisional_field'))
         plain = self.agent.capture_claim(self.op(), 'library', 'Salt Road', 'loan', {'title': 'Salt Road', 'stage': 'lent'},
                                          [self.source], self.rev())['result']['claim_id']
         self.assertNotIn('provisional_fields', self.read(plain))
+        self.assertTrue(self.matched(plain))
+        # Claims waiting on the field are not a model gap: nothing to draft.
+        self.assertEqual(self.agent.nominate_domain(self.op(), 'library', 'Check', self.rev())['result']['status'],
+                         'no_model_gap')
 
     def test_a_retry_with_the_same_operation_id_is_idempotent(self):
         first = self.add(operation_id='op-addition-retry')
@@ -142,9 +150,14 @@ class ContractAdditionTests(unittest.TestCase):
         with self.assertRaisesRegex(PermissionError, 'changes only with their word'):
             self.update({'desk_note': 'hold'})
         again = owner_word(self.core, 'Fixture agent: Note "hold"? Fictional owner: Yes.', word['approved_by'])
+        # The owner's approval can't rest on a field they haven't reviewed: they confirm the field first.
+        with self.assertRaisesRegex(PermissionError, "can't rest on a field they haven't reviewed.*desk_note"):
+            self.update({'desk_note': 'hold'}, approval='explicit', **again)
+        self.assertEqual((self.read()['approval'], self.matched()), ('explicit', True))
+        addition = self.contract()['provisional_fields']['loan']['desk_note']['addition_id']
+        self.review([{'addition_id': addition, 'decision': 'confirm'}])
         self.assertEqual(self.update({'desk_note': 'hold'}, approval='explicit', **again)['approval'], 'explicit')
-        # The owner approved the value, not the field: the claim waits for the field's review before it matches.
-        self.assertEqual((self.read()['reason'], self.matched()), ('awaiting_contract_review', False))
+        self.assertEqual((self.read()['value']['desk_note'], self.matched()), ('hold', True))
 
     def test_the_agent_must_check_what_exists_and_near_duplicates(self):
         with self.assertRaisesRegex(ValueError, r"declares these fields now.*stage, title.*existing"):
@@ -283,7 +296,7 @@ class ContractAdditionTests(unittest.TestCase):
     def test_rolling_back_keeps_claims_readable_and_their_saved_values(self):
         ids = {row['field']: row['addition_id'] for row in self.add({'notice': LINK, 'desk_note': NOTE})['added']}
         word = owner_word(self.core, 'Fixture agent: Link the notice? Fictional owner: Yes.')
-        self.update({'notice': self.notice()}, approval='explicit', **word)
+        self.update({'notice': self.notice()})
         result = self.review([{'addition_id': ids['notice'], 'decision': 'roll_back'},
                               {'addition_id': ids['desk_note'], 'decision': 'confirm'}])
         rolled = {f['field']: f for f in result['additions'] if f['status'] == 'rolled_back'}
@@ -292,19 +305,21 @@ class ContractAdditionTests(unittest.TestCase):
         # Nothing saved changed: the value, its approval and its history are all still there.
         current = self.read()
         self.assertEqual((current['reason'], current['value']['notice'], current['approval']),
-                         ('rolled_back_field', self.notice(), 'explicit'))
+                         ('rolled_back_field', self.notice(), 'none'))
         self.assertEqual(len(self.agent.get_claim_history(self.claim)['versions']), 2)
         contract = self.contract()
         self.assertEqual(contract['rolled_back_fields'], {'loan': ['notice']})
         self.assertNotIn('notice', contract['contract']['predicates']['loan']['fields'])
         # The claim's other fields still change; the rolled-back name can't be added again or set on a fitting claim.
         word = owner_word(self.core, 'Fixture agent: Ready? Fictional owner: Yes.', word['approved_by'])
-        self.assertEqual(self.update({'stage': 'ready'}, approval='explicit', **word)['changed_fields'], ['stage'])
+        with self.assertRaisesRegex(PermissionError, "can't rest on a field they haven't reviewed.*notice"):
+            self.update({'stage': 'ready'}, approval='explicit', **word)  # the owner approves it without the field
+        self.assertEqual(self.update({'stage': 'ready'})['changed_fields'], ['stage'])
         with self.assertRaisesRegex(ValueError, "'notice' on 'loan' was rolled back by the owner"):
             self.add({'notice': 'string'}, ['desk_note', 'stage', 'title'])
         plain = self.agent.capture_claim(self.op(), 'library', 'Salt Road', 'loan', {'title': 'Salt Road', 'stage': 'lent'},
                                          [self.source], self.rev())['result']['claim_id']
-        with self.assertRaisesRegex(ValueError, "notice on 'loan' was rolled back"):
+        with self.assertRaisesRegex(ValueError, "notice on 'loan', which the owner rolled back"):
             self.update({'notice': self.notice()}, claim=plain)
 
     def test_withdrawing_the_owners_yes_keeps_the_confirmed_additions_in_force(self):
@@ -343,7 +358,7 @@ class ContractAdditionTests(unittest.TestCase):
         shown = self.w.get_evolution_work(job['work_id'], attempt)['inputs']['active_contract']
         self.assertNotIn('desk_note', shown['contract']['predicates']['loan']['fields'])
         self.assertEqual(list(shown['provisional_fields']['loan']), ['desk_note'])
-        self.assertIn('Declare neither in a draft', shown['provisional_note'])
+        self.assertIn('Never declare a rolled-back field', shown['provisional_note'])
 
     def test_a_draft_needs_no_provisional_addition_and_promotion_leaves_it_provisional(self):
         addition, drafted = self.branch_drafting()
@@ -362,18 +377,21 @@ class ContractAdditionTests(unittest.TestCase):
         self.review([{'addition_id': addition, 'decision': 'confirm'}])
         self.assertEqual(self.contract()['version'], 3)
 
-    def test_a_draft_that_declares_a_provisional_addition_fails_and_cannot_be_promoted(self):
+    def test_a_draft_that_declares_a_provisional_field_is_promoted_and_supersedes_it(self):
+        # An agent's addition can't block the operator's reviewed route: the promoted version decides the field.
         addition, drafted = self.branch_drafting()
         drafted['predicates']['loan'] = {**LOAN['predicates']['loan'],
                                          'fields': {**LOAN['predicates']['loan']['fields'], 'desk_note': NOTE}}
         candidate, validation = self.draft(drafted)
-        self.assertFalse(validation['passed'])
-        self.assertEqual(validation['provisional_additions_declared'],
-                         [{'addition_id': addition, 'predicate': 'loan', 'field': 'desk_note'}])
-        self.assertIn('loan', validation['contract_diff']['changed_predicates'])
-        with self.assertRaisesRegex(ValueError, "Only the owner's review_contract_additions"):
-            self.e.review_domain_change(self.op(), candidate, True, 'Fictional operator review', self.rev())
-        self.assertEqual((self.contract()['version'], self.read()['provisional_fields']), (1, ['desk_note']))
+        self.assertTrue(validation['passed'])
+        self.assertNotIn('provisional_additions_declared', validation)
+        result = self.e.review_domain_change(self.op(), candidate, True, 'Fictional operator review', self.rev())['result']
+        self.assertEqual(result['superseded_additions'], [addition])
+        row = self.agent.store.read()[1]['contract_additions'][addition]
+        self.assertEqual((row['status'], row['superseded_by']), ('superseded', 'review_domain_change:2'))
+        contract = self.contract()
+        self.assertEqual((contract['version'], contract.get('provisional_fields')), (2, None))
+        self.assertTrue(self.matched())
 
     def test_an_owner_approved_claim_saved_before_its_field_was_added_waits_for_review(self):
         # Writes in the other order: the owner approves a claim holding a field no contract declares, then an agent
@@ -386,7 +404,7 @@ class ContractAdditionTests(unittest.TestCase):
         addition = self.add({'desk_note': NOTE})['added'][0]['addition_id']
         current = self.read(early)
         self.assertEqual((current['reason'], current['approval'], current['value']['desk_note']),
-                         ('awaiting_contract_review', 'explicit', 'hold'))
+                         ('provisional_field', 'explicit', 'hold'))
         self.review([{'addition_id': addition, 'decision': 'confirm'}])
         self.assertTrue(self.matched(early))
 
@@ -401,20 +419,19 @@ class ContractAdditionTests(unittest.TestCase):
         addition = self.add({'desk_note': NOTE})['added'][0]['addition_id']
         self.update({'desk_note': 'hold'})
         self.review([{'addition_id': addition, 'decision': 'roll_back'}])
-        with self.assertRaisesRegex(PermissionError, 'only the contract the owner has reviewed.*desk_note'):
+        with self.assertRaisesRegex(ValueError, "desk_note on 'loan', which the owner rolled back"):
             self.under_rule(rule, {'desk_note': 'released'}, scheduled)
 
-    def test_a_draft_that_migrates_a_predicate_with_a_provisional_field_fails(self):
+    def test_a_draft_that_migrates_a_predicate_with_a_provisional_field_supersedes_it(self):
         addition, drafted = self.branch_drafting()
         loan = drafted['predicates'].pop('loan')
-        drafted['predicates']['lending'] = {**loan, 'fields': {**loan['fields'], 'desk_note': NOTE}}
+        drafted['predicates']['lending'] = loan
         drafted['migrations'] = {'loan': {'predicate': 'lending'}}
         candidate, validation = self.draft(drafted)
-        self.assertEqual((validation['passed'], validation['provisional_additions_declared']),
-                         (False, [{'addition_id': addition, 'predicate': 'loan', 'field': 'desk_note'}]))
-        with self.assertRaisesRegex(ValueError, 'migrates claims out of a predicate'):
-            self.e.review_domain_change(self.op(), candidate, True, 'Fictional operator review', self.rev())
-        self.assertEqual(self.read()['predicate'], 'loan')
+        self.assertEqual((validation['passed'], validation.get('provisional_additions_declared')), (True, None))
+        result = self.e.review_domain_change(self.op(), candidate, True, 'Fictional operator review', self.rev())['result']
+        self.assertEqual(result['superseded_additions'], [addition])
+        self.assertEqual(self.read()['predicate'], 'lending')
 
     def test_a_draft_cannot_bring_back_a_rolled_back_name(self):
         addition = self.add({'desk_note': NOTE})['added'][0]['addition_id']
@@ -455,10 +472,10 @@ class ContractAdditionTests(unittest.TestCase):
         self.assertNotIn('stage', str(refused.exception))  # the refusal names nothing of the withheld contract
 
     # The invariant, checked over every claim query_domain returns and over the reviewed contract itself:
-    # no claim matches with authority above the agent's own (standing or explicit) while it holds a field the
-    # owner-reviewed contract doesn't declare, or a field that is unsettled (provisional, in force or not, or retired
-    # by a rollback) under the predicate the claim was saved with; and no reviewed version declares an unsettled field
-    # under its predicate or one a migration maps it to, nor migrates a predicate that has a provisional field.
+    # no claim matches, whatever its approval, while it holds a field the owner-reviewed contract doesn't declare,
+    # or a field that is unsettled (provisional, in force or not, or retired by a rollback) under the predicate the
+    # claim was saved with or reads under; and no reviewed version declares a provisional field under its predicate,
+    # nor migrates a predicate that has one (promotion supersedes such fields).
     def assert_invariant(self, where, step=None):
         where = f'{where}, after {step}' if step else where
         state = self.agent.store.read()[1]
@@ -486,15 +503,20 @@ class ContractAdditionTests(unittest.TestCase):
             self.assertNotIn(field, (reviewed['predicates'].get(predicate) or {}).get('fields', {}),
                              f'{where}: a reviewed version declares the provisional {field!r} on {predicate!r}')
         for claim in self.agent.query_domain('library', limit=100)['matches']:
-            if claim['approval'] not in ('standing', 'explicit'):
-                continue
             spec = reviewed['predicates'].get(claim['predicate'])
-            self.assertIsNotNone(spec, f'{where}: {claim["claim_id"]} matches with authority under an unreviewed predicate')
+            self.assertIsNotNone(spec, f'{where}: {claim["claim_id"]} matches under an unreviewed predicate')
             value, saved = claim['value'], claim.get('original_predicate', claim['predicate'])
             if isinstance(value, dict):
                 self.assertLessEqual(set(value), set(spec.get('fields', {})), f'{where}: {claim["claim_id"]} holds unreviewed fields')
                 self.assertFalse({(name, field) for field in value for name in (saved, claim['predicate'])} & unsettled,
-                                 f'{where}: {claim["claim_id"]} matches with authority over an unsettled field')
+                                 f'{where}: {claim["claim_id"]} matches while holding an unsettled field')
+
+    def standing_without(self, field='desk_note'):
+        """How every claim that doesn't hold field reads: matched (None) or its provisional reason. An addition, its
+        rollback, its withdrawal and its supersession must leave this unchanged."""
+        view = self.agent.query_domain('library', limit=100)
+        return {claim['claim_id']: claim.get('reason') for claim in view['matches'] + view['provisional']
+                if not (isinstance(claim['value'], dict) and field in claim['value'])}
 
     def assert_exit(self, where):
         """Liveness: from here the operator can always reach a readable contract with no field waiting for the owner,
@@ -581,18 +603,24 @@ class ContractAdditionTests(unittest.TestCase):
                  'K': lambda: back_to(1), 'J': lambda: back_to(None)}
         self.assert_invariant(order, 'setup')
         for step in order:
+            before = self.standing_without() if step in 'ARW' else None
             try:
                 steps[step]()
             except (ValueError, PermissionError):
                 pass  # a refusal is an outcome too; the invariant must hold either way
             self.assert_invariant(order, step)
+            if before is not None:  # adding, rolling back and withdrawing move no claim without the field
+                self.assertEqual(self.standing_without(), before, f'{order}, after {step}: a claim without the field moved')
         self.assert_exit(order)
 
     def test_workers_are_told_what_the_owner_rolled_back(self):
         addition = self.add({'desk_note': NOTE})['added'][0]['addition_id']
         self.update({'desk_note': 'hold'})
         self.review([{'addition_id': addition, 'decision': 'roll_back'}])
-        self.agent.nominate_domain(self.op(), 'library', 'Fictional gap', self.rev())
+        # A claim holding a rolled-back field is no model gap; a new predicate is.
+        self.assertEqual(self.agent.nominate_domain(self.op(), 'library', 'Check', self.rev())['result']['status'],
+                         'no_model_gap')
+        self.agent.capture_claim(self.op(), 'library', 'Tidal Atlas', 'branch', 'North', [self.source], self.rev())
         job = self.w.list_evolution_work()['eligible'][-1]
         attempt = self.w.claim_evolution_work(self.op(), job['work_id'])['result']['attempt']
         shown = self.w.get_evolution_work(job['work_id'], attempt)['inputs']['active_contract']
@@ -718,7 +746,8 @@ class ContractAdditionTests(unittest.TestCase):
             return self.draft({**contract, 'predicates': {**contract['predicates'], 'branch': string, 'room': string,
                                                          'loan': {**loan, 'fields': {**loan['fields'], 'desk_note': NOTE}}}})
 
-        blocked = pending or retired  # a draft declaring desk_note would make an unsettled name reviewed
+        blocked = retired  # a draft declaring desk_note would undo the owner's rollback; a provisional one is superseded
+        unmoved = self.standing_without() if operation in ('add', 'roll_back', 'withdraw') else None
         if stale and operation == 'capture':
             # Saved, but its evidence reads as changed, so it is listed under gaps: neither matched nor provisional.
             claim = self.agent.capture_claim(self.op(), 'library', 'Salt Road', 'loan',
@@ -761,7 +790,8 @@ class ContractAdditionTests(unittest.TestCase):
                                              {'title': 'Salt Road', 'stage': 'lent', 'desk_note': 'shelf'},
                                              [self.source], self.rev())['result']['claim_id']
             read = self.read(claim)
-            expected = None if in_force or confirmed else 'rolled_back_field' if retired else 'object_fields'
+            expected = ('provisional_field' if in_force else None if confirmed else 'rolled_back_field' if retired
+                        else 'object_fields')
             self.assertEqual(read.get('reason'), expected, where)
             self.assertEqual(read.get('provisional_fields'), ['desk_note'] if in_force else None, where)
         elif operation == 'standing_capture':
@@ -792,13 +822,11 @@ class ContractAdditionTests(unittest.TestCase):
             self.assertEqual(self.stored()['domains']['library']['active_version'], before, where)
         elif operation == 'rename':
             candidate, validation = drafted(rename=True)
-            self.assertEqual(validation['passed'], not pending, where)  # a predicate with a provisional field stays put
-            promote = lambda: self.e.review_domain_change(self.op(), candidate, True, 'Fictional operator review', self.rev())
-            if pending:
-                refused('provisional_additions_declared', promote)
-            else:
-                promote()
-                self.assertEqual(self.read()['predicate'], 'lending', where)
+            self.assertTrue(validation['passed'], where)  # a provisional field doesn't hold the predicate in place
+            result = self.e.review_domain_change(self.op(), candidate, True, 'Fictional operator review', self.rev())['result']
+            self.assertEqual(result.get('superseded_additions', []), [cell['addition']] if pending else [], where)
+            self.assertEqual(self.read()['predicate'], 'lending', where)
+            if True:
                 if retired:  # the retired name follows the rename
                     self.assertIn(('lending', 'desk_note'), evolution_additions.retired(self.stored(), 'library'), where)
                     self.assertEqual(self.read().get('reason'), 'rolled_back_field', where)
@@ -820,7 +848,9 @@ class ContractAdditionTests(unittest.TestCase):
                 if blocked:
                     refused('provisional_additions_declared', promote)
                 else:
-                    self.assertEqual(promote()['result']['status'], 'promoted', where)
+                    result = promote()['result']
+                    self.assertEqual(result['status'], 'promoted', where)
+                    self.assertEqual(result.get('superseded_additions', []), [cell['addition']] if pending else [], where)
         elif operation == 'withdraw':
             if not holds or source != 'live':
                 self.assertTrue(addition == 'never' or source != 'live', where)  # nothing live to withdraw
@@ -853,6 +883,8 @@ class ContractAdditionTests(unittest.TestCase):
             if addition == 'provisional':
                 rows = state.get('contract_additions', {})
                 self.assertEqual(cell['addition'] in rows, not (postgres and source != 'live'), where)
+        if unmoved is not None:
+            self.assertEqual(self.standing_without(), unmoved, f'{where}: a claim without the field moved')
         self.assert_invariant(where)
         self.assert_exit(where)
 
@@ -944,16 +976,62 @@ class ContractAdditionTests(unittest.TestCase):
                                          approval='explicit', **word)['result']['claim_id']
         self.assertEqual((self.matched(), self.read(other)['reason']), (True, 'object_fields'))
         self.add({'desk_note': NOTE}, engine=Evolution(self.root, writable=True, unattended=True))
-        self.assertEqual((self.matched(), self.read(other)['reason']), (True, 'awaiting_contract_review'))
+        self.assertEqual((self.matched(), self.read(other)['reason']), (True, 'provisional_field'))
 
-    def test_a_claim_awaiting_review_still_outranks_an_agent_claim(self):
-        word = owner_word(self.core, 'Fixture agent: Is it ready, with the desk note? Fictional owner: Yes.')
+    def test_a_claim_holding_a_provisional_field_never_takes_part_in_ranking(self):
+        # The seventh review's blocker: an owner-approved claim that outranked rivals only while its field waited.
+        # Now no owner-approved claim holds an unreviewed field, and a claim that holds one is outside the conflict
+        # group from the start, so adding, rolling back, superseding or withdrawing never moves a rival.
         self.add({'desk_note': NOTE})
-        self.update({'stage': 'ready', 'desk_note': 'hold'}, approval='explicit', **word)
-        rival = self.agent.capture_claim(self.op(), 'library', 'Tidal Atlas', 'loan', {**VALUE, 'stage': 'lent'},
-                                         [self.source], self.rev())['result']['claim_id']
-        self.assertEqual(self.read()['reason'], 'awaiting_contract_review')
-        self.assertEqual((self.matched(rival), self.read(rival)['reason']), (False, 'cardinality_conflict'))
+        word = owner_word(self.core, 'Fixture agent: Is it ready, with the desk note? Fictional owner: Yes.')
+        with self.assertRaises(PermissionError):
+            self.agent.capture_claim(self.op(), 'library', 'Tidal Atlas', 'loan', {**VALUE, 'desk_note': 'hold'},
+                                     [self.source], self.rev(), approval='explicit', **word)
+        holder = self.agent.capture_claim(self.op(), 'library', 'Tidal Atlas', 'loan',
+                                          {**VALUE, 'stage': 'ready', 'desk_note': 'hold'}, [self.source],
+                                          self.rev())['result']['claim_id']
+        self.assertEqual((self.read(holder)['reason'], self.matched()), ('provisional_field', True))
+        addition = self.contract()['provisional_fields']['loan']['desk_note']['addition_id']
+        self.review([{'addition_id': addition, 'decision': 'roll_back'}])
+        self.assertEqual((self.read(holder)['reason'], self.matched()), ('rolled_back_field', True))
+
+    def test_an_owner_approved_dated_claim_keeps_its_dates_while_it_holds_a_provisional_field(self):
+        stay = {'predicates': {'stay': {'value_type': 'object', 'cardinality': 'one', 'temporal': True,
+                                        'fields': {'room': 'string'}, 'required': ['room']}}}
+        self.e.bootstrap_domain(self.op(), 'lodging', stay, 'Reviewed fictional contract', self.rev())
+        word = owner_word(self.core, 'Fixture agent: Room 4 from March, with a desk note? Fictional owner: Yes.')
+        self.agent.capture_claim(self.op(), 'lodging', 'Fictional guest', 'stay', {'room': '4', 'desk_note': 'quiet'},
+                                 [self.source], self.rev(), effective_from='2026-03-01', approval='explicit', **word)
+        self.agent.add_to_contract(self.op(), 'lodging', 'stay', 'Stays keep a desk note', [self.why], ['room'],
+                                   self.rev(), fields={'desk_note': NOTE})
+        with self.assertRaisesRegex(PermissionError, 'holds a value the user approved'):
+            self.agent.capture_claim(self.op(), 'lodging', 'Fictional guest', 'stay', {'room': '9'}, [self.source],
+                                     self.rev(), effective_from='2026-03-01')
+
+    def test_update_claim_refuses_a_rolled_back_field_even_where_the_version_declares_it(self):
+        word = owner_word(self.core, 'Fixture agent: Keep the desk note? Fictional owner: Yes.')
+        first = self.add({'desk_note': NOTE})['added'][0]['addition_id']
+        self.review([{'addition_id': first, 'decision': 'confirm'}], **word)  # version 2 declares desk_note
+        self.e.rollback_domain(self.op(), 'library', 1, 'Fictional operator rollback', self.rev())
+        again = self.add({'desk_note': NOTE}, sources=[self.note('Desk: again.')])['added'][0]['addition_id']
+        self.review([{'addition_id': again, 'decision': 'roll_back'}])
+        self.e.rollback_domain(self.op(), 'library', 2, 'Back to the confirmed version', self.rev())
+        self.assertIn('desk_note', self.contract()['contract']['predicates']['loan']['fields'])
+        with self.assertRaisesRegex(ValueError, "desk_note on 'loan', which the owner rolled back"):
+            self.update({'desk_note': 'hold'})
+
+    def test_review_records_its_writer_and_needs_trusted_words(self):
+        addition = self.add({'desk_note': NOTE})['added'][0]['addition_id']
+        # Words saved without a trust level are untrusted: they never approve, whatever they say.
+        heard = self.note('Fictional owner: Yes, keep the desk note.')
+        with self.assertRaisesRegex(ValueError, 'only trusted words the user wrote can approve'):
+            self.review([{'addition_id': addition, 'decision': 'confirm'}],
+                        approved_by=owner_word(self.core)['approved_by'], approval_sources=[heard])
+        self.review([{'addition_id': addition, 'decision': 'roll_back'}])
+        state = self.stored()
+        record = next(r for r in state['contract_approvals'].values() if r.get('decision') == 'roll_back')
+        self.assertIn('agent', record['writer'])
+        self.assertIn('agent', state['retired_contract_fields']['library:loan.desk_note']['writer'])
 
     def standing(self, **scope):
         from test_standing_approval import EVIDENCE

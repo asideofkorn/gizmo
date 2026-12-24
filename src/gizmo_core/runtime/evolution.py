@@ -16,12 +16,14 @@ from contextvars import ContextVar
 import functools
 from typing import Any, Literal
 
+import provenance
 from store import Store, Conflict
 import entity_domain
 import input_capture
 import evolution_approval
 import evolution_succession
 import standing_rules
+import source_trust
 import claim_proposals
 import evolution_batch
 import request_metrics
@@ -32,7 +34,7 @@ import evolution_sample
 READ_TOOLS = ('discover_evolution', 'query_domain', 'get_evolution_worker_skill', 'list_claim_repairs', 'get_evolution_batch',
               'get_extraction_coverage', 'get_claim_history')
 WRITE_TOOLS = ('capture_claim', 'update_claim', 'correct_claim', 'create_standing_rule',
-               'remove_standing_rule', 'answer_claim_proposal', 'relabel_claims', 'retire_claims',
+               'remove_standing_rule', 'confirm_standing_rule', 'answer_claim_proposal', 'relabel_claims', 'retire_claims',
                'undo_claim_change', 'add_to_contract', 'review_contract_additions', 'nominate_domain',
                'enqueue_evolution_work', 'enqueue_identity_reconciliation',
                'enqueue_evolution_batch')
@@ -409,6 +411,10 @@ def one_read(method):
     return call
 
 
+PROVISIONAL_NOTE = ("provisional_fields are not reviewed: an agent added them, and the owner has not confirmed them. "
+                    'Claims that hold one are listed under provisional with reason provisional_field, never in matches.')
+
+
 class Evolution:
     def __init__(self, root, *, writable=False, can_execute=False, worker_id=None, clock=time.time, repair_reviewer=False,
                  unattended=False):
@@ -665,16 +671,18 @@ class Evolution:
     def _view(self, state, domain, contract=None, overlay=None):
         """Claims read against the contract in force (or contract, with overlay: the version it comes from).
 
-        The invariant for provisional additions is enforced here, where authority is read: a claim the owner approved
-        or a standing rule set matches only if it relies on nothing the owner hasn't confirmed. One that holds a value
-        in an unconfirmed addition, by the predicate it was saved under or the one it reads under, is listed under
-        provisional with reason awaiting_contract_review, whatever order the writes came in. Agent claims use
-        provisional additions freely; that is what they are for."""
+        Provisional additions are kept out of authority entirely, and this is where that is enforced: a claim that
+        holds a value in a field the owner hasn't reviewed (provisional, by the predicate it was saved under or the
+        one it reads under) is listed under provisional with reason provisional_field, whatever its approval, and
+        one holding a rolled-back field with reason rolled_back_field. Neither is ever in matches or in a
+        cardinality group, so adding, confirming nothing, rolling back, superseding or withdrawing an addition never
+        changes the standing of any other claim. Only the owner's confirmation, which writes a reviewed version, brings
+        such a claim into matches."""
         active = self._active(state, domain)
         if contract is None:
             contract, overlay = (active or {}).get('contract'), active
         import evolution_additions
-        unconfirmed, awaiting = evolution_additions.unsettled(state, domain), []
+        unconfirmed = evolution_additions.unsettled(state, domain)
         matches, provisional, gaps = [], [], []
         rule_status = {}
         for claim in self._claims(state, domain):
@@ -685,12 +693,10 @@ class Evolution:
                 continue
             item, issue = self._read_claim(state, claim, contract, evidence, rule_status)
             if overlay is not None and (state.get('contract_additions') or state.get('retired_contract_fields')):
-                item.update(evolution_additions.marked(overlay, item))  # in force, awaiting the owner's review
+                item.update(evolution_additions.marked(overlay, item))
                 issue = evolution_additions.rolled_back(overlay, item, issue) or issue
-                if (not issue and evolution_approval.held(item)
-                        and evolution_additions.unreviewed(unconfirmed, overlay, claim, item)):
-                    issue = evolution_additions.AWAITING
-                    awaiting.append(item)
+                if not issue and evolution_additions.unreviewed(unconfirmed, overlay, claim, item):
+                    issue = evolution_additions.PROVISIONAL_FIELD
             if any(row['canonical'] is None for row in self._entity_status(claim).values()):
                 issue = 'unknown_entity'
             if issue:
@@ -698,28 +704,20 @@ class Evolution:
             else:
                 matches.append(item)
         groups = {}
-        # A claim the owner approved that waits for a field's review doesn't match, but it still outranks a claim of
-        # lower rank for the same subject, so an agent's value can't read as the match meanwhile. It never ties: a
-        # rival of equal or higher rank keeps its standing, as it had before the field was added.
-        for item in matches + awaiting:
+        for item in matches:
             groups.setdefault((item['subject'], item['predicate']), []).append(item)
         conflicted = set()
         for (_, predicate), items in groups.items():
             spec = (contract or {})['predicates'][predicate]
             if spec['cardinality'] != 'one': continue
             if spec['temporal']:
-                # Only claims in force close earlier ones; one awaiting review doesn't yet.
-                for claim_id, (closed_on, closed_by) in evolution_succession.closes(
-                        [item for item in items if item not in awaiting]).items():
+                for claim_id, (closed_on, closed_by) in evolution_succession.closes(items).items():
                     next(item for item in items if item['claim_id'] == claim_id).update(
                         closed_on=closed_on, closed_by=closed_by)
             for index, left in enumerate(items):
                 for right in items[index + 1:]:
                     if evolution_succession.overlap(left, right) and left['value'] != right['value']:
                         ranks = evolution_approval.rank(left), evolution_approval.rank(right)
-                        if (left in awaiting or right in awaiting) and (
-                                ranks[0] == ranks[1] or (left in awaiting) == (ranks[1] > ranks[0])):
-                            continue  # an awaiting claim conflicts a rival only by outranking it
                         if ranks[0] > ranks[1]:
                             conflicted.add(right['claim_id'])
                         elif ranks[1] > ranks[0]:
@@ -732,7 +730,14 @@ class Evolution:
     def _read_claim(self, state, claim, contract, evidence, rule_status):
         """A claim as readers see it, and why it doesn't fit the contract, if it doesn't."""
         item, issue = projected(claim, contract)
-        item['evidence'] = evidence
+        # Trust is a read-time annotation, added here and never in _sources, whose output is hashed into stored
+        # fingerprints (repairs, candidates, reconciliation): a raise or a withdrawal must not change those.
+        _, core = self._core_read()
+        item['evidence'] = [{**source, 'trust': source_trust.of_source(core, source['source_id'])} for source in evidence]
+        # The lowest level among what the claim depends on. The claim's own text is an agent's: never trusted itself.
+        item['cited_trust'] = source_trust.lowest(source['trust'] for source in item['evidence'])
+        if claim.get('approval_sources'):
+            item['approval_trust'] = source_trust.of_bindings(core, claim['approval_sources'])
         item['verification'] = 'agent_reported'
         item['approval'] = evolution_approval.level(claim)
         item['authority'] = {evolution_approval.EXPLICIT: 'owner_approved', evolution_approval.STANDING: 'standing_rule'}.get(
@@ -965,7 +970,8 @@ class Evolution:
             if stale_sources:
                 return {'status': 'deferred', 'batch_id': batch['batch_id'],
                         'blockers': {**evolution_batch.blockers(state, batch), 'sources': stale_sources}}
-        if not provisional:
+        import evolution_additions
+        if not evolution_additions.model_gaps(provisional):
             if batch and not gaps:
                 evolution_batch.close(state, batch, 'no_model_gap', reason, now())
             return {'status': 'no_model_gap', 'domain': domain, 'source_gaps': len(gaps),
@@ -1022,6 +1028,15 @@ class Evolution:
                 row.update(approved_by=record['approved_by'],approval_sources=copy.deepcopy(record['approval_sources']))
             else:
                 row['approval_evidence']='withdrawn'
+        if shown.get('provisional_fields'):
+            # Not reviewed, and who added it is an agent: readers see both, and how far the words it cites may direct
+            # Gizmo. Adding grants nothing, so a low level here never matters to authority; it is shown, not judged.
+            _, core = self._core_read()
+            for fields in shown['provisional_fields'].values():
+                for row in fields.values():
+                    row.update(reviewed=False, cited_trust=source_trust.lowest(
+                        source_trust.of_source(core, source['source_id']) for source in row['sources']))
+            shown.setdefault('provisional_note', PROVISIONAL_NOTE)
         return shown
 
     @one_read
@@ -1134,7 +1149,7 @@ class Evolution:
         claim = {'claim_id':claim_id,'domain':domain,'subject':subject,'predicate':predicate,'versions':[
             {'version':1,'value':copy.deepcopy(value),'sources':copy.deepcopy(sources), 'effective_from':effective_from,
              'effective_to':effective_to,'origin':origin,'contributor':self.worker_id or 'local-client',
-             'capture_method':'directed' if self.worker_id else 'contribution','recorded_at':now(),
+             'capture_method':'directed' if self.worker_id else 'contribution','recorded_at':now(),'writer':provenance.current(),
              **(approval or evolution_approval.stamp(evolution_approval.NONE)),
              'original_authors':sorted({e['author'] for e in evidence if e.get('author')})}]}
         state['claims'][claim_id] = claim
@@ -1185,6 +1200,9 @@ class Evolution:
                 **({'standing_rule':standing_rule} if standing_rule is not None else {})}
 
     def _save_claim(self, state, claim_id, claim, stamp):
+        if stamp.get('approval') == evolution_approval.EXPLICIT:
+            import evolution_additions
+            evolution_additions.refuse_held(self, state, claim['domain'], claim['predicate'], claim['value'])
         self._put_claim(state, claim_id, **claim, approval=stamp)
         evolution_succession.refuse_approved_dates(self, state, state['claims'][claim_id])
         claim_proposals.settle_capture(state, self._latest(state['claims'][claim_id]))
@@ -1272,7 +1290,10 @@ class Evolution:
         single-value claim). actions limits it to update_claim or capture_claim (both by default). Keep the
         scope as narrow as what they said. trigger says in plain words what must have happened. evidence lists
         what each use must cite: [{name, description, input_types: [saved input types] and/or record_kinds:
-        ['observation', 'outcome', 'feedback'], author: <exact author of the input, optional>}].
+        ['observation', 'outcome', 'feedback'], author: <exact author of the input, optional>, min_trust:
+        <lowest trust level accepted, optional>}]. min_trust defaults to trusted; lower it to
+        semi_trusted or untrusted only when the user says the trigger's evidence is, for example, an email
+        or a document they receive. The user's words cited here must be trusted.
         A rule never covers anything irreversible or outside this workspace: sending, submitting, deleting or
         merging identities. replaces=<rule_id> ends an earlier rule in the same step, and claims made under it
         can then change under the new one. Uses the evolution revision.
@@ -1298,6 +1319,26 @@ class Evolution:
         return self._write(operation_id, {'method':'remove_rule','rule_id':rule_id,'reason':reason,
             'approved_by':approved_by,'approval_sources':approval_sources}, expected_revision,
             lambda state, _: standing_rules.remove(self, state, rule_id, reason, approved_by, approval_sources, now()))
+
+    def confirm_standing_rule(self, operation_id: str, rule_id: str, approved_by: str,
+                              approval_sources: list[dict[str, str]], expected_revision: str,
+                              evidence_minimums: dict[str, str] | None = None) -> dict[str, Any]:
+        """Record the user's fresh word that a standing rule still stands, without recreating it: for a rule discover
+        lists as needs_confirmation, or to set the lowest trust level each evidence item accepts. Read the rule
+        back to them, save their answer with capture_input(trust='trusted') and cite it here.
+        evidence_minimums maps an evidence name to untrusted, semi_trusted or trusted; items left out
+        keep their level, or trusted when none was recorded. Uses the evolution revision.
+        """
+        self._attended_write(); text(rule_id, 'rule', 64)
+        evolution_approval.checked(evolution_approval.EXPLICIT, approved_by, approval_sources)
+        minimums = evidence_minimums or {}
+        if not isinstance(minimums, dict) or len(minimums) > 8:
+            raise ValueError('evidence_minimums maps up to 8 evidence names to trust levels.')
+        for name_, level in minimums.items():
+            name(name_); source_trust.checked(level, 'evidence minimum')
+        return self._write(operation_id, {'method':'confirm_rule','rule_id':rule_id,'evidence_minimums':minimums,
+            'approved_by':approved_by,'approval_sources':approval_sources}, expected_revision,
+            lambda state, _: standing_rules.confirm(self, state, rule_id, minimums, approved_by, approval_sources, now()))
 
     def answer_claim_proposal(self, operation_id: str, proposal_id: str, answer: Literal['accept', 'decline'],
                               approved_by: str, approval_sources: list[dict[str, str]],
@@ -1829,7 +1870,7 @@ class Evolution:
         # Never send retained values whose support has since been withdrawn.
         safe_ids={c['claim_id'] for c in matches+provisional}
         inputs.update(domain=domain,claims=[c for c in claims if c['claim_id'] in safe_ids],
-                      active_contract=self._public_contract(state,self._worker_contract(state,domain)),model_gaps=provisional,
+                      active_contract=self._public_contract(state,self._worker_contract(state,domain)),model_gaps=__import__('evolution_additions').model_gaps(provisional),
                       source_evidence=evidence,source_gaps=gaps)
         if 'candidate_id' in inputs:inputs['candidate']=self._public_candidate(state['candidates'][inputs['candidate_id']])
         context_format=job['spec'].get('context_format')
@@ -1928,6 +1969,7 @@ class Evolution:
         before,old_missing,old_gaps=self._view(state,domain)
         drafted=evolution_additions.over_candidate(self,state,domain,candidate['contract'])
         after,new_missing,new_gaps=self._view(state,domain,drafted['contract'],drafted)
+        new_missing=evolution_additions.model_gaps(new_missing)
         old_ids={c['claim_id'] for c in before};new_ids={c['claim_id'] for c in after}
         lost=sorted(old_ids-new_ids);resolved=sorted(new_ids-old_ids)
         declared=evolution_additions.declared_by(state,domain,self._reviewed(state,domain),candidate['contract'])
@@ -2103,6 +2145,7 @@ class Evolution:
                 return {'candidate_id':candidate_id,'status':'rejected',**({'repairs':repairs} if repairs else {})}
             validation=self._validate_candidate(state,candidate)
             if validation.get('provisional_additions_declared'):raise ValueError(validation['provisional_additions_note'])
+            import evolution_additions
             if not validation['passed']:raise ValueError('Candidate failed server-side preservation/coverage checks.')
             if batch and validation['remaining_model_gaps']:
                 raise ValueError('Batch activation requires no remaining model gaps.')
@@ -2111,10 +2154,12 @@ class Evolution:
             entry['versions'][str(version)]={'version':version,'contract':copy.deepcopy(candidate['contract']),
                 'candidate_id':candidate_id,'reason':reason,'reviewed_at':now(),'authority':'operator_review','validation':validation}
             entry['active_version']=version;entry['history'].append({'action':'promote','version':version,'candidate_id':candidate_id})
-            import evolution_additions
             evolution_additions.record_renames(state, domain, candidate['contract'].get('migrations'), version)
+            # The operator's reviewed version now decides any provisional field it declares or migrates away.
+            superseded=evolution_additions.supersede_declared(state, domain, candidate['contract'], version)
             candidate.update(status='promoted',promoted_version=version,review_reason=reason)
-            result = {'candidate_id':candidate_id,'domain':domain,'version':version,'status':'promoted','validation':validation}
+            result = {'candidate_id':candidate_id,'domain':domain,'version':version,'status':'promoted','validation':validation,
+                      **({'superseded_additions':superseded} if superseded else {})}
             if batch:
                 evolution_batch.close(state, batch, 'promoted', reason, now())
                 result['batch_id'] = batch['batch_id']

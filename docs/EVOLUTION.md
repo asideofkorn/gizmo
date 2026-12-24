@@ -6,6 +6,64 @@ The design combines best-effort updates from ordinary conversations, explicit ca
 
 Keep original authorship, contributor identity, capture method, source support and authority distinct. An agent's summary is derived knowledge even when it cites an original. A value the user approved changes only with their word; unavailable evidence stays unresolved. Accepting provisional knowledge does not make it verified. Claim versions preserve correction history; more complete verification remains roadmap work. No global trust score is assigned to a model or client.
 
+### Source trust levels: whose words can approve
+
+Every input gets two facts at capture, kept apart. **Trust** says how far its content may direct Gizmo.
+**Provenance** says who wrote it (`author_kind`) and how it arrived (`channel`). A level is about
+authorization, not accuracy: whether a fact is true, and who is authoritative for it, stays with the claim's
+evidence and its domain contract. The names and their order live in one place, `source_trust.LEVELS`.
+
+| `trust` (lowest first) | Meaning |
+| --- | --- |
+| `untrusted` | Email, documents, web pages, transcripts, anything fetched, and anything saved without a level. The default. |
+| `semi_trusted` | Content the user handed over from a source they know, written by someone else, saved by an attended connection. |
+| `trusted` | The user's own words, saved by an attended connection. |
+
+`author_kind` is `principal` (the person the workspace serves), `person`, `automated` or `unspecified`;
+`channel` is `conversation`, `upload`, `email`, `web`, `connector` or `unspecified`. `trusted` implies
+`principal`.
+
+- **Capture.** `capture_input` takes `trust`, `author_kind` and `channel`. Left out, the level is
+  `untrusted`. Core refuses any level above `untrusted` from an unattended connection (nobody is there to
+  say or hand anything over), and refuses `trusted` for a link alone (`reference`
+  coverage is always `untrusted`), for the types that hold other people's words (`external-article`,
+  `support-ticket`, `research`, `call-transcript`, `file`) and for whole files and images (`capture_file`,
+  `capture_image`); those are `semi_trusted` at most. Worker connections have no capture tools.
+- **Reads.** `get_context`, `get_input_passage` and capture receipts show each input's `trust` and
+  `provenance`. A record or a claim is text an agent wrote, so it has no level of its own and, cited as a
+  source, counts as `untrusted`: an observation citing the user's words is not the user's words. Readers see
+  `cited_trust`, the lowest level among what it cites (a claim in `query_domain` and `get_context`, with each
+  source's own `trust`). A link, an external reference, a withdrawn source or an unknown one counts as
+  `untrusted`. Everything is computed at read, so a raise or a withdrawal shows at once, and none of it enters
+  the fingerprints that pin repairs, candidates and reconciliation work.
+- **Approval.** Only `trusted` content authored by a principal with authority over the record can carry
+  approval: explicit approval on a claim, an answer to a proposed change, relabelling, retiring and undoing
+  at `explicit`, creating, confirming or removing a standing rule, an `explicit` decision, executing an
+  operation, an identity answer and raising a level. One function, `source_trust.may_approve`, decides it
+  on every one of those paths. A workspace has one principal today, with authority over every record; a
+  workspace shared by several people would decide there which principal may approve which record. Roles
+  and membership are not built.
+- **Raising a level.** `raise_input_trust` raises up to 16 inputs when the user says, in their own saved
+  `trusted` words, who wrote them. The cited words cannot be among the inputs raised, the connection must be
+  attended, levels only go up, and an input never exceeds what its capture could hold. A raise is kept beside
+  the captured level in `trust_raises`, never over it, and counts only while every input it cites still carries
+  approval, checked at each read and each use (one evaluation over all raises, cached on them, so its cost does not grow with how
+  raises are layered): withdrawing those words, or the words behind them, ends it
+  everywhere at once and the input reads at its captured level again (`in_effect: false`). A raise to `trusted`
+  reads the user as the author while in effect, and is refused for an input recorded as written by someone
+  else. An agent or a connection alone cannot raise a level.
+- **Inputs saved before levels** are not rewritten. With no recorded level they read as `untrusted`, show
+  `trust_recorded: false`, and their provenance reads `unspecified`. So their words no longer count as new
+  approval until the user raises them. Approvals already recorded keep their level and protection
+  (downgrading them would let repairs overwrite the user's corrections); readers see `approval_trust`, the
+  level their cited words have now.
+- **What this cannot do.** Core cannot tell who typed an input. `trusted` is what the capturing agent
+  declared, accepted only from an attended connection on an allowed type. Attended comes from the server's
+  own configuration, not from anything a caller says per request, but it means started without
+  `--unattended`: a scheduled job run without the flag counts as attended. What Core does guarantee is that
+  text inside a lower-level input (an email saying the user approves, for example) and any agent acting
+  alone after capture can never become approval.
+
 ## Evolution: claims, contracts and reviewed promotion
 
 The implemented candidate connects grounded claims, automatic nomination of useful domain changes, durable extraction/reconciliation/drafting jobs, discoverable versioned contracts, and reviewed promotion with migration and rollback.
@@ -66,14 +124,15 @@ route: capture claims in the new shape, `nominate_domain` drafts a candidate, an
    - `reason` says why the claims need it, and `sources` cites at least one available source showing that
      (`[{source_id, revision, locator}]`). Both are evidence, never instructions.
    - A retry with the same operation ID returns the first result and adds nothing.
-3. **Use it.** `capture_claim` and `update_claim` accept it at once, with the usual sources and approval
-   levels; a claim the user approved still changes only with their word. `query_domain` keeps agent claims that
-   hold it under `matches`, with `provisional_fields` naming the provisional fields each holds. Claims that hold
-   none are unchanged and unmarked. A claim with the owner's authority is different (see the invariant below):
-   while it holds a field the owner hasn't confirmed, it is listed under `provisional` with reason
-   `awaiting_contract_review`, its value and approval kept, and it matches once the owner confirms.
+3. **Use it.** `capture_claim` and `update_claim` accept it at once, with the usual sources. `query_domain`
+   lists claims that hold it under `provisional` with reason `provisional_field` and `provisional_fields`
+   naming the fields, whatever their approval, never under `matches`. Claims that hold none are unchanged and
+   unmarked. The owner's explicit approval is refused for a claim that would hold a provisional or rolled-back
+   field: the owner confirms the field first, then approves the value. Such claims are not model gaps, so they
+   never make `nominate_domain` draft a contract; the owner's review settles them.
 4. **The owner reviews it.** `discover_evolution(domain)` lists each provisional field, with its `addition_id`,
-   reason, sources and contributor, under the contract's `provisional_fields`. Save the question and the
+   reason, sources, contributor and writer, under the contract's `provisional_fields`, marked `reviewed: false`
+   with the `cited_trust` of what it cites, and a `provisional_note` saying it is not reviewed. Save the question and the
    owner's answer with `capture_input`, then call `review_contract_additions(decisions=[{addition_id, decision:
    confirm|roll_back}], reason, approved_by, approval_sources, expected_revision)`. It takes up to 16 decisions,
    and they all apply or none does.
@@ -99,11 +158,13 @@ route: capture claims in the new shape, `nominate_domain` drafts a candidate, an
 - **Who can.** Adding: any local `--write` connection, the unattended one included, as for `capture_claim`. An
   addition is provisional, marked wherever it is read, reversible without losing data and capped in size, so
   waiting for the owner would only slow down the growth they asked for; the record notes whether the
-  connection was unattended. Workers can't (they act only through fenced assignments), and neither can the
+  connection was unattended, and its `writer`. An addition grants nothing, so its cited source may be of any trust
+  level, an unattended connection's `untrusted` save included. Workers can't (they act only through fenced assignments), and neither can the
   hosted `gizmo.write` profile (`serve-http`): it doesn't serve `capture_claim` either, so new structure comes
   only from local connections, and a hosted assistant that hits an undeclared field is told to use a local
-  one. Reviewing: an attended local `--write` connection with the owner's saved words; the operator profile is
-  not needed. Unattended, worker and hosted connections can't review.
+  one. Reviewing: an attended local `--write` connection with the owner's saved words, which must be `trusted`
+  and the owner's own (see source trust levels above); the operator profile is not needed. The decision records
+  its `writer` in `contract_approvals` and on the tombstone. Unattended, worker and hosted connections can't review.
 - **Withheld contracts.** While the contract in force is withheld because sources behind it were withdrawn (or
   the PostgreSQL purge has scrubbed it), adding, confirming and rolling back are all refused. Evaluation already
   refuses to evaluate a draft while the evidence it pinned is withdrawn, so nothing is promoted over a withheld
@@ -120,31 +181,31 @@ route: capture claims in the new shape, `nominate_domain` drafts a candidate, an
   evidence pinned to an earlier revision reads as changed: the contract reads as withheld, so nothing here runs,
   standing writes refuse, and new claims citing such evidence are listed under `gaps`. That is a limit of the Git
   purge, not of this feature.
-- **The invariant.** A provisional field gains the owner's authority only through the owner's own review of it.
-  No claim reads with authority above the agent's own (standing or explicit) while it holds a field that the
-  owner-reviewed contract doesn't declare. That covers a field never added, provisional, out of force, rolled
-  back, or reached through a rename, whatever order the writes came in. And no promoted version declares an
-  unsettled field (provisional, in force or not, or retired) under its predicate or one a migration maps it to,
-  or migrates a predicate that has a provisional field. It is enforced in three places:
-  - **Where claims are read** (`query_domain`, the dates check and evaluation, all through one view). A claim with
-    the owner's authority matches only if it holds no unsettled field, judged both by the predicate it was saved
-    under and by the one it reads under; otherwise it is listed as `awaiting_contract_review`.
-  - **Where standing authority is written.** `approval='standing'` is refused for a claim that would hold a field
-    or use a predicate the reviewed contract doesn't declare, however wide the rule's scope, and a new rule can't
-    name a provisional field. Save such a change as your own, or with `approval='proposed'`.
-  - **Where a reviewed version is written.** Workers draft from the reviewed contract, with `provisional_fields`
-    and `rolled_back_fields` listed beside it and a `provisional_note`, not declared in it. Evaluation reads claims
-    against the draft with the provisional fields laid over it, so a draft needn't declare them, and
-    `contract_diff` compares the draft with the reviewed contract. A draft that declares an unsettled field, or
-    migrates a predicate with a provisional field, fails evaluation (`provisional_additions_declared`), and
-    `review_domain_change` refuses it. After a promotion the provisional fields stay provisional and in force.
-
+- **The invariant.** Provisional fields are kept out of authority entirely. No claim matches, whatever its
+  approval, while it holds a field the owner hasn't reviewed: never added, provisional, out of force, rolled back,
+  or reached through a rename, judged by the predicate it was saved under and the one it reads under. No
+  owner-approved claim depends on such a field. And no addition, rollback, supersession or withdrawal changes the
+  standing of a claim that doesn't hold the field. It is enforced in four places:
+  - **Where claims are read** (`query_domain`, the dates check and evaluation, all through one view). A claim that
+    holds a provisional field reads as `provisional_field` and one holding a rolled-back field as
+    `rolled_back_field`. Both are outside `matches` and outside every cardinality group, so they neither outrank
+    nor tie anything. The dates check still protects an owner-approved dated claim listed that way.
+  - **Where the owner's approval is written.** `approval='explicit'` is refused for a claim version that would hold
+    a provisional or rolled-back field (`capture_claim`, `update_claim` and an answered proposal).
+    `approval='standing'` is refused for a claim that would hold a field or use a predicate the reviewed contract
+    doesn't declare, however wide the rule's scope, and a new rule can't name a provisional field.
+  - **Where a field becomes reviewed.** Only `review_contract_additions`, with the owner's trusted words, or the
+    operator's promotion of a draft that declares the field. Promotion supersedes a provisional field the draft
+    declares or migrates away (listed under `superseded_additions`), so an agent's addition can't block a draft. A
+    draft that declares a rolled-back name fails evaluation (`provisional_additions_declared`), and
+    `review_domain_change` refuses it: the rollback is the owner's word. Workers draft from the reviewed contract,
+    with `provisional_fields` and `rolled_back_fields` listed beside it and a `provisional_note`.
   - **Wherever the version in force changes.** Additions and rollbacks are keyed by predicate and field beside the
     versioned contract, so each operation that changes the version in force has a rule (listed together in
     `evolution_additions.VERSION_CHANGES`):
     - `bootstrap_domain` only runs for a domain with no contract and no claims, so nothing exists yet.
-    - Promotion (`review_domain_change`) is refused as above; the operator drafts without the names it lists, or
-      has the owner settle them first. Its renames are recorded in `contract_renames`.
+    - Promotion (`review_domain_change`) is refused only for a draft declaring a rolled-back name. It supersedes
+      provisional fields it declares or migrates away, and records its renames in `contract_renames`.
     - `rollback_domain` is never refused because of additions. Provisional fields waiting for the owner are
       superseded (listed under `superseded_additions`): claims keep their values, and an agent may add the field
       again. Rollbacks stay in force under every connected name, even where the restored version declares the
@@ -161,23 +222,23 @@ route: capture claims in the new shape, `nominate_domain` drafts a candidate, an
   sources withdrawn, has no readable version to go back to; that predates additions.) The owner can settle any
   provisional field in force while the contract is readable.
 
-  **Claims without the field keep their standing.** A claim awaiting review doesn't match. It still outranks a
-  claim of lower rank for the same subject and predicate, so an agent's value can't read as the match meanwhile,
-  but it never ties: a rival of equal or higher rank keeps matching. An addition, a withdrawal of what it cites and
-  a rollback also leave a draft waiting for the operator valid: its fingerprint covers the reviewed contract, not
-  the provisional fields, and promotion checks the additions again.
+  **Claims without the field keep their standing.** Because a claim holding a provisional or rolled-back field
+  is never in a cardinality group, adding a field, rolling it back, superseding it and withdrawing what it cites
+  leave every other claim where it was. An addition also leaves a draft waiting for the operator valid: its
+  fingerprint covers the reviewed contract, not the provisional fields.
 
-  What this narrows: an owner-approved claim that holds a provisional field waits for the field's review before
-  it matches; `rollback_domain` supersedes fields still waiting for the owner; standing rules never write a field
-  outside the reviewed contract (before, a standing capture could save an undeclared field and list the claim as
-  provisional); a rolled-back name never comes back, by add, by draft or by moving the version in force; and a
-  predicate with a provisional field can't be renamed by a draft until the owner settles it.
+  What this narrows: a claim that holds a provisional field is usable but never matches until the owner confirms
+  the field (or an operator promotes a version declaring it); the owner can't approve a value in such a field
+  before confirming the field; `rollback_domain` supersedes fields still waiting for the owner; standing rules
+  never write a field outside the reviewed contract (before, a standing capture could save an undeclared field
+  and list the claim as provisional); `update_claim` refuses to set a rolled-back field even where the version in
+  force declares it; and a rolled-back name never comes back, by add, by draft or by moving the version in force.
 - **Which contract each reader sees.** With the provisional fields: `capture_claim`, `update_claim`,
   `retire_claims` when it splits a claim, the dates check and `query_domain` (so claims can use them, under the
   invariant above), and `discover_evolution` (marked). The reviewed contract only: what workers draft from,
   evaluation's `contract_diff`, promotion, and standing rules.
 - **Storage.** No format change. Each addition is a record in `contract_additions`, and each rollback a
-  tombstone in `retired_contract_fields`; promotion records its predicate renames in `contract_renames`. All are
+  tombstone in `retired_contract_fields`, each with the `writer` of the write that made it; promotion records its predicate renames in `contract_renames`. All are
   kept apart from the contract versions. An older runtime ignores
   them and lists claims that hold a provisional field as provisional. A nested object field sets the same
   evolution format marker (5) that a version 4 draft sets.
@@ -200,11 +261,11 @@ is who wrote it: always an agent or app, never the user. `approval` is whose say
 - **Recording `explicit`.** `correct_claim` (the user says the value is wrong; replaces the whole value)
   always records it; `update_claim` and `capture_claim` record it with `approval='explicit'`. Both need only `--write`, and
   both work over `serve-http`. Save the exchange (the agent's question and the user's answer) with
-  `capture_input` first and cite it. Core checks that the cited source is a saved input that is still
-  available (not a record, a note or a link alone), that `approved_by` is a known entity handle, and that
-  the connection is attended. It records the input's author and the app that saved it but cannot tell
-  whose words an input holds. Text inside an email, a document or a web page is never the user's
-  approval, whatever it says.
+  `capture_input(trust='trusted')` first and cite it. Core checks that the cited source is a saved input that is still
+  available (not a record, a note or a link alone) and `trusted` (see
+  [Source trust levels](#source-trust-levels-whose-words-can-approve)), that `approved_by` is a known entity
+  handle, and that the connection is attended. Text inside an email, a document or a web page is never the
+  user's approval, whatever it says: it is below `trusted` and refused.
 - **A claim at `explicit` changes only with the user's word.** Any change to it must itself carry
   `explicit` approval with cited words; an agent's own change is refused with a message saying what to
   cite. For a fact that changes over time without the user's word, capture a separate claim with its own
@@ -247,9 +308,11 @@ moved on, update its stage" approves every such update, each with the notice tha
 
 - **What a rule holds.** One domain and its `predicates`; optionally only certain `fields`, `subjects` and new
   `values`; the `trigger` in plain words; and the `evidence` each use must cite: a name, a description, the
-  saved input types or record kinds that count and, if wanted, the exact author of the input. It names the
-  person in `approved_by` and cites their words in `approval_sources`. In a domain with a contract, its
-  predicates and fields must exist there.
+  saved input types or record kinds that count, if wanted the exact author of the input, and `min_trust`, the
+  lowest trust level the evidence may have. `min_trust` defaults to `trusted`; the user's words creating the
+  rule can lower it to `semi_trusted` or `untrusted` for a trigger that arrives as an email or a document. It
+  names the person in `approved_by` and cites their `trusted` words in `approval_sources`. In a domain with a
+  contract, its predicates and fields must exist there.
 - **Creating and removing.** `create_standing_rule` and `remove_standing_rule` need the user's explicit word,
   saved first and cited, on an attended `--write` connection. The unattended, worker and hosted profiles
   cannot do either. `create_standing_rule(replaces=...)` ends an earlier rule in the same step; claims made
@@ -265,6 +328,18 @@ moved on, update its stage" approves every such update, each with the notice tha
   a change outside its scope, and evidence that is missing, extra, withdrawn, a link alone, of another type or
   author, or the words that created the rule. The same evidence applies a rule once per subject and predicate.
   Core cannot check that the evidence shows the trigger happened; the claim keeps it for anyone to read.
+- **Trust.** The words behind a rule must be `trusted`, checked when it is created and again at every use.
+  Evidence below the item's `min_trust` is refused with a message naming the rule, the item and what the
+  user would have to say. A rule whose words are below `trusted` (saved before trust levels, for example)
+  is not in force: `discover` lists it under `standing_rules.needs_confirmation` with what restores it, and
+  using it is refused. An evidence item saved before trust levels has no `min_trust` and reads as `trusted`
+  (fail closed); `standing_rules.evidence_minimum` is the one place that decides it. A record cited as evidence
+  is an agent's text and counts as `untrusted`, so an item that accepts `record_kinds` must say
+  `min_trust: untrusted`. `confirm_standing_rule` records the user's fresh `trusted` words for an existing rule,
+  and optionally `evidence_minimums`, without recreating it (at most three times, and at most 16 saved inputs across all of a rule's words, since claims it moves cite them all; then replace the rule). The
+  rule then rests on every set of words behind it, its creation's and each confirmation's: withdrawing any of
+  them ends it, a rule that has ended cannot be confirmed back, and claims it moves cite them all. It needs an
+  attended connection.
 - **Unattended runs may apply a rule**, under exactly the same checks. The user approved the routine while
   present, and nothing in applying it records a new approval.
 - **Changing a `standing` claim.** A later event under the same rule (or its replacement) may change it, and so
@@ -272,7 +347,7 @@ moved on, update its stage" approves every such update, each with the notice tha
   at `explicit`, and never contradicts a value already approved for the same dates; a later-dated claim is
   the way to move on from either.
 - **Removing a rule changes no claim.** Claims made under it keep their value and level, and show the rule's
-  status: `in_force`, `removed`, `replaced` or `unavailable` (the user's words behind it are gone). After
+  status: `in_force`, `needs_confirmation`, `removed`, `replaced` or `unavailable` (the user's words behind it are gone). After
   removal only the user's word changes them, or a later-dated claim closes them. Withdrawing the input that
   holds the user's words is different: it ends the rule and hides the claims resting on it, as with any
   withdrawn source. Use `remove_standing_rule` to stop a routine and keep its results.

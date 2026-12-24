@@ -40,11 +40,14 @@ def commit(sig="aaaa111111", message=None):
 
 
 def pull(number=7, sig="aaaa111111", labels=(gf.LABEL,), mergeable="MERGEABLE", opened=T0 - timedelta(hours=2),
-         author=gf.OWNER, fork=False, branch=None):
-    return {"number": number, "headRefName": branch or f"fix/problem-{sig}-20261209-100000-{sig[:8]}",
-            "headRefOid": f"head{number}", "body": f"Fixes problem `{sig}`", "author": {"login": author},
-            "isCrossRepository": fork, "labels": [{"name": name} for name in labels], "mergeable": mergeable,
-            "createdAt": opened.isoformat()}
+         author=gf.OWNER, fork=False, branch=None, files=("src/gizmo_core/runtime/core.py",)):
+    """A pull request in exactly the shape the fixer's real pull_requests returns: the fields in PR_FIELDS."""
+    shaped = {"number": number, "headRefName": branch or f"fix/problem-{sig}-20261209-100000-{sig[:8]}",
+              "headRefOid": f"head{number}", "body": f"Fixes problem `{sig}`", "author": {"login": author},
+              "isCrossRepository": fork, "labels": [{"name": name} for name in labels], "mergeable": mergeable,
+              "createdAt": opened.isoformat(), "files": [{"path": path} for path in files]}
+    assert set(shaped) == set(gf.PR_FIELDS.split(",")), "pull() must match the fields the fixer requests"
+    return shaped
 
 
 FAILED_REVIEW = {"verdict": "fail", "review_id": "rv-1", "summary": "The limit check is skipped for empty notes.",
@@ -184,6 +187,16 @@ class Selection(Base):
         self.assertEqual(gf.not_worth({**problem(count=1), "source": "latency"}), "below_threshold")
         for source in ("server", "deploy", "backup", "dispatch", "coordinator", "review"):
             self.assertIsNone(gf.not_worth({**problem(count=1), "source": source}), source)
+
+    def test_damaged_gate_state_is_the_owners_repair_not_a_fixer_session(self):
+        damaged = {**problem(count=50), "source": "review", "error_category": "state_damaged"}
+        self.assertEqual(gf.not_worth(damaged), "owner_repair")
+        self.assertIsNone(gf.not_worth({**damaged, "error_category": "review_failed"}))
+        self.fixer.found = [damaged]
+        row = gf.run(self.fixer)
+        self.assertEqual((row["event"], row["skipped"]),
+                         ("idle", [{"signature": damaged["signature"], "reason": "owner_repair"}]))
+        self.assertEqual(self.called("fixer"), [])
 
     def test_a_refused_close_keeps_the_pull_request_and_the_run_going(self):
         def refuse(number, note):
@@ -501,9 +514,10 @@ class Upkeep(Base):
         (gate / "ledger" / "rv-1").mkdir(parents=True)
         (gate / "ledger" / "rv-1" / "review.json").write_text(json.dumps({"verdict": {
             "verdict": "fail", "summary": FAILED_REVIEW["summary"], "findings": FAILED_REVIEW["findings"]}}))
-        (gate / "state.json").write_text(json.dumps({"reviews": {
+        (gate / "state.json").write_text(json.dumps({"noted": {}, "reviews": {
             "k1": {"verdict": "fail", "review_id": "rv-1", "head": "old", "status_head": "head7", "at": "2026-12-09T10:00:00+00:00"},
-            "k2": {"verdict": "pass", "review_id": "rv-gone", "head": "head8", "at": "2026-12-09T11:00:00+00:00"}}}))
+            "k2": {"verdict": "pass", "review_id": "rv-gone", "head": "head8", "at": "2026-12-09T11:00:00+00:00",
+                   "risk": {"raised": {}, "problem": None}}}}))
         real = gf.Fixer(root=self.fixer.root, clock=lambda: T0)
         self.assertEqual(real.review_of(pull(7)), FAILED_REVIEW)
         self.assertEqual(real.review_of(pull(8)), {"verdict": "pass", "review_id": "rv-gone", "summary": "", "findings": []})
@@ -566,6 +580,52 @@ class PinAndOutput(Base):
         self.assertEqual(row["held"], ["tools/gizmo_review.py"])
         self.assertFalse(self.published()[0][4])
         self.assertTrue(any("held paths" in n for n in self.fixer.notes))
+
+    def test_permission_and_approval_code_stays_off_limits_to_the_fixer(self):
+        gateway = "src/gizmo_core/runtime/gateway.py"
+        for path in gf.gizmo_review.RISK_SENSITIVE:
+            self.assertEqual(gf.held_files([path, "tests/x.py"]), [path])
+        for prompt in (gf.Fixer(root=Path("/nonexistent")).command(problem())[-1],
+                       gf.Fixer(root=Path("/nonexistent")).command(problem(), revision="0123abc")[-1]):
+            for path in gf.gizmo_review.RISK_SENSITIVE:
+                self.assertIn(f"`{path}`", prompt)
+        self.fixer.branch = ([commit()], [gateway, "tests/development/test_x.py"])
+        row = gf.run(self.fixer)
+        self.assertEqual(row["held"], [gateway])
+        self.assertFalse(self.published()[0][4])  # opened without the label, as before risk flags
+
+    def test_a_pull_request_the_gate_held_waits_for_the_owner_and_is_never_closed_as_stale(self):
+        held = {**PASSED_REVIEW, "held": True}
+        self.fixer.found = [problem("aaaa111111", 9)]
+        self.fixer.pulls = [pull(7, opened=T0 - gf.STALE_AFTER - timedelta(days=3))]
+        self.assertEqual(gf.next_step(self.fixer.pulls[0], problem(), held, [], T0),
+                         (None, "the review gate held it for the owner"))
+        self.fixer.reviews = {7: held}
+        gf.run(self.fixer)
+        self.assertEqual([c for c in self.fixer.calls if c[0] == "close"], [])
+        gate = self.fixer.root / "review"
+        gate.mkdir(parents=True, exist_ok=True)
+        flagged = {"raised": {"exposes_network": "binds every interface"}, "problem": None}
+        (gate / "state.json").write_text(json.dumps({"noted": {}, "reviews": {
+            "k1": {"verdict": "pass", "review_id": "rv-3", "head": "head7", "at": "2026-12-09T10:00:00+00:00",
+                   "risk": flagged}}}))
+        self.assertTrue(gf.Fixer(root=self.fixer.root, clock=lambda: T0).review_of(pull(7))["held"])
+        (gate / "state.json").write_text(json.dumps({"noted": {}, "reviews": {  # a clean report holds nothing
+            "k1": {"verdict": "pass", "review_id": "rv-3", "head": "head7", "at": "2026-12-09T10:00:00+00:00",
+                   "risk": {"raised": {}, "problem": None}}}}))
+        self.assertNotIn("held", gf.Fixer(root=self.fixer.root, clock=lambda: T0).review_of(pull(7)))
+        (gate / "state.json").write_text(json.dumps({"noted": {}, "held_prs": {"7": {"risk": ["a flag"], "review_id": "rv-3"}},
+                                                     "reviews": {
+            "k1": {"verdict": "pass", "review_id": "rv-3", "head": "old7", "at": "2026-12-09T10:00:00+00:00",
+                   "risk": flagged}}}))
+        real = gf.Fixer(root=self.fixer.root, clock=lambda: T0)
+        moved = real.review_of(pull(7))  # the head moved and the gate has not reviewed it yet: still held
+        self.assertTrue(moved["held"])
+        stale = pull(7, opened=T0 - gf.STALE_AFTER - timedelta(days=3))
+        self.assertEqual(gf.next_step(stale, problem(), moved, [], T0)[0], None)
+        self.assertIsNone(real.review_of(pull(8)))
+        self.assertEqual(gf.next_step(pull(7), problem(status="expected"), held, [], T0),
+                         ("close", "its problem is marked expected"))
 
     def test_no_publish_runs_the_session_but_pushes_and_records_nothing(self):
         row = gf.run(self.fixer, publish=False)

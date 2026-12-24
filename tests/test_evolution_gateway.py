@@ -115,7 +115,8 @@ class EvolutionGatewayTests(unittest.TestCase):
         claim = call(attended, 'capture_claim', operation_id='fixture-claim', domain='library', subject='Tidal Atlas',
                      predicate='stage', value='requested', sources=[first])['claim_id']
         rule = {'domain': 'library', 'predicates': ['stage'], 'trigger': 'The library says it moved on', 'evidence': [
-            {'name': 'notice', 'description': "The library's notice", 'input_types': ['observation'], 'author': 'Library desk'}], **approval}
+            {'name': 'notice', 'description': "The library's notice", 'input_types': ['observation'], 'author': 'Library desk',
+             'min_trust': 'untrusted'}], **approval}
         with self.assertRaisesRegex(Exception, 'user present'):
             call(unattended, 'create_standing_rule', operation_id='fixture-rule-1', **rule)
         made = call(attended, 'create_standing_rule', operation_id='fixture-rule-2', **rule)['rule_id']
