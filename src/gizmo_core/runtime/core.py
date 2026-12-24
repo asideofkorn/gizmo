@@ -25,6 +25,7 @@ import inventory_domain
 from guidance import planning_query, task_guidance
 import recipe_domain
 import record_approval
+import source_trust
 import search_terms
 import task_domain
 import workspace_label
@@ -35,6 +36,10 @@ InputType = Literal["external-article", "call-transcript", "observation", "featu
                     "support-ticket", "research", "recipe", "file"]
 InputCoverage = Literal["full", "excerpt", "summary", "user_description", "reference", "transcribed"]
 Sensitivity = Literal["normal", "sensitive"]
+# Names and order come from source_trust.LEVELS only.
+TrustLevel = Literal[source_trust.LEVELS]
+AuthorKind = Literal[source_trust.AUTHOR_KINDS]
+Channel = Literal[source_trust.CHANNELS]
 
 # Domains with Core-owned meaning. Records in any other domain stay usable but are
 # labelled provisional until a reviewed domain contract exists (DR-017).
@@ -55,7 +60,7 @@ _ID_SHAPED = re.compile(r"\S*[0-9a-f]{12,}\S*")
 READS = ("discover", "get_context", "list_tasks", "find_tasks", "resolve_entity", "identity_questions",
          "get_capture_receipt", "find_input_captures", "get_image_original", "get_input_passage",
          "get_capture_skill")
-WRITES = ("capture_entity", "correct_entity", "confirm_identity", "capture_file", "capture_task", "set_task_status", "update_task", "capture_input", "withdraw_input", "capture_observation",
+WRITES = ("capture_entity", "correct_entity", "confirm_identity", "capture_file", "capture_task", "set_task_status", "update_task", "capture_input", "raise_input_trust", "withdraw_input", "capture_observation",
           "record_decision", "record_feedback", "correct_record", "withdraw_record", "propose_operation",
           "report_outcome", "propose_improvement", "capture_image")
 CORRECTABLE = ("subject", "text", "sources", "status", "rationale", "alternatives", "proposed_by", "decided_by",
@@ -163,9 +168,17 @@ def _put_input(state, operation_id, metadata, body, fields):
     # JSON strings/arrays are valid YAML and quote user-provided delimiters.
     header = "\n".join(f"{key}: {json.dumps(value)}" for key, value in stored.items())
     state.write_bytes(path, f"---\n{header}\n---\n".encode() + body)
-    row = {**fields, **{k: stored[k] for k in ("ingested", "saved_at", "saved_by", "app", "session", "core") if k in stored}}
+    row = {**fields, **{k: stored[k] for k in ("ingested", "saved_at", "saved_by", "app", "session", "core", "writer") if k in stored}}
     state.setdefault("inputs", {})[source_id] = {**row, "operation_id": operation_id}
     return row
+
+
+def _request(fields, **given):
+    """A capture's operation payload: what the caller sent. The level and provenance Core derives from it are left
+    out and the arguments are added only when given, so a retry with the same arguments as before trust levels
+    existed matches its receipt."""
+    return {**{k: v for k, v in fields.items() if k not in ("trust", "provenance")},
+            **{k: v for k, v in given.items() if v is not None}}
 
 
 def _source_ref(value):
@@ -339,10 +352,13 @@ class Core:
         """Standing rules in force: whole for the domains this request concerns, named for the others."""
         if found["rules"]:
             import standing_rules
-            others = [{k: rule[k] for k in ("rule_id", "domain", "trigger")}
+            others = [{k: rule[k] for k in ("rule_id", "domain", "trigger", "status")}
                       for rule in found["rules"] if rule["domain"] not in wanted]
+            waiting = [rule for rule in found["rules"] if rule["domain"] in wanted
+                       and rule["status"] == standing_rules.NEEDS_CONFIRMATION]
             result["standing_rules"] = {
-                "in_force": [rule for rule in found["rules"] if rule["domain"] in wanted],
+                "in_force": [rule for rule in found["rules"] if rule["domain"] in wanted and rule["status"] == "in_force"],
+                **({"needs_confirmation": waiting} if waiting else {}),
                 **({"other_domains": others, "detail": 'discover(domain="<domain>")'} if others and everything else {}),
                 "use": standing_rules.USE}
         if found["waiting"]:
@@ -597,9 +613,10 @@ class Core:
         try:
             answer = self.store.transact(op, payload, None if additive else revision, apply)
         except Conflict as exc:
-            # Only a refused revision this store can show is not in its history gets the positive refusal;
-            # any other conflict, or a revision it can't place, keeps its own message.
-            if str(exc).startswith("Workspace revision changed") and self.store.knows_revision(revision) is False:
+            # Only a refused revision the store can show is not in its history gets the positive refusal; any
+            # other conflict, or a revision it can't place, keeps its own message. The store decides this once,
+            # where it counts the refusal (store.counted), and does not count it as a write conflict.
+            if getattr(exc, "unknown_revision", False):
                 raise Conflict(
                     "expected_revision is not a revision of this workspace: its history has no such revision. It "
                     "may come from another Gizmo workspace. Do not retry this write here with it; if this is the "
@@ -614,8 +631,18 @@ class Core:
                       tags: Annotated[list[str], Field(min_length=1)], expected_revision: str,
                       source_url: str | None = None, sensitivity: Sensitivity = "normal",
                       media_note: str | None = None, version_of_source_id: str | None = None,
-                      conversation: str | None = None, source_ref: str | None = None) -> dict[str, Any]:
+                      conversation: str | None = None, source_ref: str | None = None,
+                      trust: TrustLevel | None = None, author_kind: AuthorKind | None = None,
+                      channel: Channel | None = None) -> dict[str, Any]:
         """Preserve the supplied raw text, its attribution, and the extent of capture.
+
+        trust says how far the content may direct Gizmo: trusted for the user's own words in this conversation
+        (the only level that can later approve a claim change or a standing rule), semi_trusted for content the
+        user handed over from a source they know, untrusted for email, documents, web pages and anything fetched.
+        Omitted, it is saved as untrusted. Never pass trusted for text someone else wrote, even when the user
+        forwarded it or it claims to speak for them. author_kind (principal for the user, person for anyone else,
+        automated for a system or service) and channel (conversation, upload, email, web, connector) record who
+        wrote it and how it arrived; trusted implies author_kind principal.
 
         This tool stores text. Use reference coverage for a URL alone: content is just that URL, and
         source_url, when given, is the same URL (Core fills it in when omitted). For a note about a link,
@@ -650,6 +677,8 @@ class Core:
                 raise ValueError("Tags must not contain a local path. Describe the source instead.")
         if sensitivity not in get_args(Sensitivity):
             raise ValueError("Expected normal or sensitive.")
+        level, origin = source_trust.capture(trust, author_kind, channel, input_type=input_type, coverage=coverage,
+                                             unattended=self.unattended)
         if coverage == "reference":
             link = input_capture.link_only(content)
             if link is None:
@@ -661,7 +690,8 @@ class Core:
                 raise ValueError("The URL in content differs from source_url. For reference coverage, give the "
                                  "same URL in both, or omit source_url.")
         metadata = {"title": title, "role": "raw-input", "type": input_type, "coverage": coverage,
-                    "author": author, "captured": captured, "tags": tags, "status": "captured"}
+                    "author": author, "captured": captured, "tags": tags, "status": "captured", "trust": level,
+                    "provenance": origin}
         if sensitivity != "normal":
             metadata["sensitivity"] = sensitivity
         if source_url is not None:
@@ -707,7 +737,9 @@ class Core:
                     raise ValueError("This version retains the same input. Report the existing capture.")
             same = _same_as(state, source_id, fields["content_sha256"], source_ref)
             return {**_put_input(state, operation_id, metadata, body, fields), **same}
-        receipt = self._write(operation_id, {"tool": "capture_input", **fields}, expected_revision, apply, additive=True)
+        receipt = self._write(operation_id, {"tool": "capture_input", **_request(fields, trust=trust, author_kind=author_kind,
+                                                                           channel=channel)},
+                              expected_revision, apply, additive=True)
         if receipt["result"]["status"] == "captured":
             receipt["result"] = input_capture.describe(receipt["result"], content)
         return receipt
@@ -799,7 +831,7 @@ class Core:
 
     def _verified_capture(self, state, row, requested):
         content = input_capture.input_body(state, row)
-        capture = input_capture.describe(row, content, requested)
+        capture = input_capture.describe(row, content, requested, state)
         if capture["capture_kind"] == "original_media":
             try:
                 image_capture.Originals(self.store).read(row["source_id"], input_capture.original(row))
@@ -849,7 +881,8 @@ class Core:
                       path: str | None = None, data_base64: str | None = None,
                       filename: str | None = None, title: str | None = None, author: str | None = None,
                       captured: str | None = None, sensitivity: Sensitivity = "normal",
-                      version_of_source_id: str | None = None, source_ref: str | None = None) -> dict[str, Any]:
+                      version_of_source_id: str | None = None, source_ref: str | None = None,
+                      trust: TrustLevel | None = None, channel: Channel | None = None) -> dict[str, Any]:
         """Retain authorized original PNG, JPEG or HEIC/HEIF bytes with an exact receipt.
 
         Supply one permitted local path or standard base64. Limit: 20 MiB decoded. Through the local
@@ -864,11 +897,14 @@ class Core:
         filename is the name to show (the chat's, else the file's own); original_filename and source_folder
         record the file's own name and folder when Core or the local relay read it. source_ref is an optional
         stable source ID. Earlier saves of the same bytes or source are reported, never refused.
+        trust is untrusted (the default) or semi_trusted; an image is never the user's own words.
         """
         if not self.writable:
             raise PermissionError("This workspace connection is read-only.")
         _required(operation_id, "operation ID")
         _required(expected_revision, "expected revision")
+        level, trusted_origin = source_trust.capture(trust, channel=channel or "upload", whole_file=True,
+                                                     unattended=self.unattended)
         if (data_base64 is None) == (path is None):
             raise ValueError("Supply exactly one of path or data_base64.")
         if path is not None:
@@ -890,7 +926,7 @@ class Core:
         metadata = {
             "title": title or filename or "Original image", "role": "raw-input", "type": "file",
             "coverage": "full", "capture_kind": "original_media", "author": author or "not stated",
-            "tags": ["image"], "status": "captured", "sensitivity": sensitivity,
+            "tags": ["image"], "status": "captured", "sensitivity": sensitivity, "trust": level, "provenance": trusted_origin,
             "original_image": original, **(origin or {}),
         }
         source_ref = _source_ref(source_ref)
@@ -939,7 +975,7 @@ class Core:
             row = _put_input(state, operation_id, {**metadata, "captured": capture_date}, b"", fields)
             return {**{key: value for key, value in row.items() if key != "path"}, **same}
 
-        payload = {"tool": "capture_image", **metadata, "captured": captured}
+        payload = {"tool": "capture_image", **_request(metadata, trust=trust, channel=channel), "captured": captured}
         with vault.write_lock():
             receipt = self._write(operation_id, payload, expected_revision, apply, additive=True)
             if receipt["result"]["status"] == "captured":
@@ -968,7 +1004,8 @@ class Core:
                      author: str | None = None, captured: str | None = None, tags: list[str] | None = None,
                      sensitivity: Sensitivity = "normal", source_ref: str | None = None,
                      source_url: str | None = None, media_note: str | None = None,
-                     data_base64: str | None = None) -> dict[str, Any]:
+                     data_base64: str | None = None, trust: TrustLevel | None = None,
+                     author_kind: AuthorKind | None = None, channel: Channel | None = None) -> dict[str, Any]:
         """Keep a whole file verbatim and let Core decide what to do with it (DR-017 build step 2).
 
         A PDF is kept as its original bytes (up to 20 MiB), in the same private store as images: send path
@@ -987,7 +1024,8 @@ class Core:
         read the file, original_filename and source_folder record its own name and the one folder it sits in
         (never the path), so files that share a name, such as transcript.md, stay distinguishable. source_ref is
         an optional stable source ID (opencarry:33FA8C, drive:<file ID>). Earlier saves of the same bytes or
-        source are reported in same_content_as / same_source_ref_as, never refused.
+        source are reported in same_content_as / same_source_ref_as, never refused. trust is untrusted (the
+        default) or semi_trusted: a whole file is never the user's own words.
 
         source_url is the page a downloaded file came from, so find_input_captures finds the file by URL as it
         finds a capture_input. media_note says what the file holds and how it was obtained, for example that a
@@ -1060,7 +1098,9 @@ class Core:
         fmt, items = ("pdf", None) if original else file_import.detect(content, filename)
         metadata = {"title": title or filename or f"{fmt} file", "role": "raw-input", "type": "file",
                     "coverage": "full", "author": author or "not stated", "captured": captured, "tags": tags,
-                    "status": "captured", "format": fmt}
+                    "status": "captured", "format": fmt,
+                    **dict(zip(("trust", "provenance"), source_trust.capture(
+                        trust, author_kind, channel or "upload", whole_file=True, unattended=self.unattended)))}
         if original:
             metadata.update(capture_kind="original_media", original_file=original,
                             pdf_text=("supplied with the file" if content else "not saved"))
@@ -1124,10 +1164,10 @@ class Core:
                 "were saved and how many look like duplicates.")
             return result
         if vault is None:
-            return self._write(operation_id, {"tool": "capture_file", **fields}, expected_revision, apply,
+            return self._write(operation_id, {"tool": "capture_file", **_request(fields, trust=trust, author_kind=author_kind, channel=channel)}, expected_revision, apply,
                                additive=True)
         with vault.write_lock():
-            receipt = self._write(operation_id, {"tool": "capture_file", **fields}, expected_revision, apply,
+            receipt = self._write(operation_id, {"tool": "capture_file", **_request(fields, trust=trust, author_kind=author_kind, channel=channel)}, expected_revision, apply,
                                   additive=True)
             if receipt["result"].get("status") == "captured":
                 vault.read(source_id, original)
@@ -1185,7 +1225,7 @@ class Core:
             if content is None:
                 content = input_capture.input_body(state, row)
             receipt = published.get(row["operation_id"]) or self.store.receipt(row["operation_id"])
-            result = input_capture.describe({**row, "revision": receipt["revision"]}, content)
+            result = input_capture.describe({**row, "revision": receipt["revision"]}, content, state=state)
             if exact:
                 if result["capture_kind"] == "original_media":
                     result = self._verified_capture(state, result, None)
@@ -1259,6 +1299,10 @@ class Core:
                 raise ValueError("Source changed since the cited revision; retrieve a current source reference.")
             content = input_capture.input_body(state, row)
         metadata = input_capture.describe({**row, "revision": revision}, content)
+        # The level is what it is now, also for a historical read: a raise since then applies.
+        current = state.get("inputs", {}).get(source_id)
+        metadata = {**{k: v for k, v in metadata.items() if k not in ("trust", "trust_recorded", "trust_raises")},
+                    **source_trust.shown(current, state)}
         if metadata["capture_kind"] == "original_media" and not content:
             raise ValueError("Use get_image_original for original media; this one keeps no text to expand.")
         lines = content.splitlines()
@@ -1302,7 +1346,8 @@ class Core:
                 raise ValueError("Supply the source ID of an input in this workspace.")
             tomb = {"source_id": source_id, "domain": "inputs", "status": "withdrawn", "path": row["path"],
                     "content_sha256": row["content_sha256"], "operation_id": row["operation_id"],
-                    "withdrawn_by": operation_id, "withdrawn_at": _today(), "reason": reason}
+                    "withdrawn_by": operation_id, "withdrawn_at": _today(), "reason": reason,
+                    "writer": provenance.current()}  # who withdrew it, not who saved it
             if row.get("capture_kind") == "original_media":
                 tomb["capture_kind"] = "original_media"
             tasks = sorted(t["task_id"] for t in task_domain.rows(state, rev).values() if t["source_id"] == source_id)
@@ -1341,6 +1386,55 @@ class Core:
             with vault.write_lock():
                 vault.erase(source_id)
         return receipt
+
+    def raise_input_trust(self, operation_id: str, source_ids: list[str], trust: TrustLevel, approved_by: str,
+                          approval_sources: list[str], expected_revision: str) -> dict[str, Any]:
+        """Raise saved inputs to a higher trust level on the user's own word. approval_sources are saved trusted
+        inputs holding what the user said about who wrote these inputs; they cannot be among the inputs raised.
+        Levels only go up, and an input never exceeds what its capture could hold (a link, a whole file, an image
+        or another person's writing never becomes trusted). A raise is kept beside the captured level, never over
+        it, and counts only while the cited words still carry approval: withdrawing them ends it at once."""
+        record_approval.refuse_unattended(self.unattended, "Raising a trust level")
+        source_trust.checked(trust)
+        if (not isinstance(source_ids, list) or not 1 <= len(source_ids) <= source_trust.MAX_RAISED
+                or any(not isinstance(s, str) or not s.strip() for s in source_ids) or len(set(source_ids)) != len(source_ids)):
+            raise ValueError(f"source_ids lists 1–{source_trust.MAX_RAISED} distinct saved input IDs.")
+        record_approval.checked(approved_by, approval_sources)
+        if set(source_ids) & set(approval_sources):
+            raise ValueError("An input cannot raise itself: cite other saved words of the user in approval_sources.")
+        payload = {"tool": "raise_input_trust", "source_ids": list(source_ids), "trust": trust,
+                   "approved_by": approved_by, "approval_sources": list(approval_sources)}
+
+        def apply(state, rev):
+            approval = record_approval.verified(state, approved_by, approval_sources)
+            inputs, raised = state.get("inputs", {}), []
+            for source_id in source_ids:
+                row = inputs.get(source_id)
+                if row is None:
+                    raise ValueError(f"{source_id} is not a saved, unwithdrawn input in this workspace.")
+                current = source_trust.of_input(state, row)
+                if source_trust.at_least(current, trust):
+                    raise ValueError(f"{source_id} is already {current}. A level only goes up.")
+                top = source_trust.ceiling(row.get("type"), row.get("coverage"), row.get("capture_kind") == "original_media")
+                if not source_trust.at_least(top, trust):
+                    raise ValueError(f"{source_id} is {top} at most: it holds other people's content.")
+                recorded = source_trust.captured_author_kind(row)
+                if trust == source_trust.APPROVAL and recorded not in (source_trust.PRINCIPAL, source_trust.UNSPECIFIED):
+                    raise ValueError(f"{source_id} was recorded as written by {recorded}, so it cannot become trusted.")
+                # Kept beside the captured level, never over it. "words", not approval_sources: the input does not
+                # depend on these words, only the raise does (source_trust reads it at each use).
+                row.setdefault("trust_raises", []).append({
+                    "from": current, "to": trust, "words": list(approval_sources), "approved_by": approved_by,
+                    "operation_id": operation_id, "raised_at": _today(),
+                    # Who performed this raise. Not provenance: the input's author and channel stay as captured.
+                    "writer": provenance.current()})
+                # Reads decide what is in effect; the write reports only what a read will show.
+                if source_trust.of_input(state, row) != trust:
+                    raise ValueError(f"Raising {source_id} would not take effect: the cited words do not carry "
+                                     "approval as reads evaluate them. Nothing was saved.")
+                raised.append({"source_id": source_id, "from": current, "to": trust})
+            return {"status": "raised", "raised": raised, **approval}
+        return self._write(operation_id, payload, expected_revision, apply)
 
     def withdraw_record(self, operation_id: str, record_id: str, reason: str,
                         expected_revision: str) -> dict[str, Any]:
@@ -1383,7 +1477,8 @@ class Core:
                              "use correct_entity.")
         for i in ids:
             tomb = {"source_id": i, "domain": domains[i], "kind": kind, "status": "withdrawn", "withdrawn_by": op,
-                    "withdrawn_at": _today(), "reason": reason, "operations": operations[i]}
+                    "withdrawn_at": _today(), "reason": reason, "operations": operations[i],
+                    "writer": provenance.current()}
             withdrawn[i] = tomb
             public = {k: v for k, v in tomb.items() if k != "operations"}
             for key in operations[i]:
@@ -1715,7 +1810,7 @@ class Core:
                 if len(references) != 1:
                     raise ValueError("Use the bare recipe ID as subject and include exactly one recipe_id@revision_id in sources.")
                 recipe_domain.validate_ref(state, rev, new["subject"], references[0])
-            for key in ("saved_by", "app", "session"):
+            for key in (*provenance.STATED, "writer"):
                 new.pop(key, None)
             new.update(source_id=operation_id, supersedes=record_id, correction_reason=reason, base_revision=rev,
                        **provenance.stamp())

@@ -27,7 +27,7 @@ def owner_word(core, words='Fixture agent: Should I change it? Fictional owner: 
     count = uuid.uuid4().hex[:12]
     saved = core.capture_input(operation_id=f'owner-word-{count}', title='Fictional exchange', input_type='observation',
         content=words, author='Fictional owner', captured='2026-12-05', coverage='full', tags=['fixture'],
-        expected_revision=core.discover()['revision'])
+        expected_revision=core.discover()['revision'], trust='trusted')
     if person is None:
         # The person has a source of their own, so withdrawing one exchange leaves the handle in place.
         about = core.capture_input(operation_id=f'owner-about-{count}', title='Fictional owner', input_type='observation',

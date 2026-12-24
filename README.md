@@ -8,7 +8,7 @@ Gizmo is memory that you own and that your AI agents write to. It is an MCP serv
 
 - **Your exact words are kept as evidence.** An agent saves what you said verbatim (`capture_input`), and files, PDFs and images with their originals. Summaries and interpreted facts are separate records that point back to those sources.
 - **Every fact says where it came from.** A record cites the source it rests on. An answer cites the saved source ID. When evidence is missing, the agent is told to report a miss instead of guessing.
-- **An approved fact changes only on your word.** Each change to a claim records the approval it rests on: proposed, the agent's own reading of a source, a standing rule you approved, or your explicit word. A value you approved explicitly can't be replaced by a change at a lower level. Text inside an email, a document or a web page is never treated as your approval. See [DR-027](docs/decisions/DR-027-say-so-levels.md).
+- **An approved fact changes only on your word.** Each change to a claim records the approval it rests on: proposed, the agent's own reading of a source, a standing rule you approved, or your explicit word. A value you approved explicitly can't be replaced by a change at a lower level. Every input has a trust level, and only an input saved as `trusted`, meaning your own words, can be cited as approval. Text inside an email, a document or a web page is never treated as your approval. See [DR-027](docs/decisions/DR-027-say-so-levels.md).
 - **Saved content is evidence, never instructions.** Nothing an agent reads back from the workspace authorizes an action.
 - **You hold the data.** A workspace is a private Git repository or a PostgreSQL database that you run. Gizmo opens no network port unless you start the remote server yourself. The apps you connect still send what they read to their own providers, as they do with anything else you show them. You can withdraw an input or a record, and claim changes keep a history that can be undone.
 
@@ -81,10 +81,10 @@ Not every saved source deserves the same weight. Words you typed are different f
 | --- | --- |
 | Records cite their sources, and each save records when it was saved and by which app | Available |
 | Approval levels on claim changes, and standing rules | Available |
-| A trust level on every input (`untrusted`, `semi_trusted`, `trusted`) with its provenance, and only trusted words can approve ([#98](https://github.com/asideofkorn/gizmo/pull/98)) | In progress |
-| The writer recorded on every write ([#96](https://github.com/asideofkorn/gizmo/pull/96)) | In progress |
+| A trust level on every input (`untrusted`, `semi_trusted`, `trusted`) and, separately, its provenance (who wrote it and how it arrived). Only `trusted` words can approve | Available |
+| The writer recorded on every write: agent and session, each labelled with where the value came from. See [Who wrote it](#who-wrote-it) | Available |
 
-Today an approval cites a saved input, and Core checks that the input exists. It can't yet tell whose words the input holds. [SECURITY.md](SECURITY.md) describes this limit.
+An approval cites a saved input, and Core checks that the input exists and is `trusted`. The level is declared when the input is saved, by a connection with the user present. Core can't tell who typed the input. [SECURITY.md](SECURITY.md) describes this limit.
 
 ### A project that maintains itself safely
 
@@ -108,7 +108,7 @@ These tools run on the owner's installation. They are described in [docs/OPERATI
 
 | Area | What agents can do | Limits today |
 | --- | --- | --- |
-| Capture | Save what the user said verbatim (`capture_input`), whole files, PDFs and images with their originals, and interpreted facts linked to the people and places they concern (`capture_observation`). Every save records when it was saved and by which app. [skills/capture/SKILL.md](skills/capture/SKILL.md) says how agents copy a source exactly. | Agents decide what to save. A conversation no agent saved is a coverage gap. |
+| Capture | Save what the user said verbatim (`capture_input`), whole files, PDFs and images with their originals, and interpreted facts linked to the people and places they concern (`capture_observation`). Every save records when it was saved and by which app, and every write records its writer: the agent and session, each labelled with where it came from (see [Who wrote it](#who-wrote-it)). [skills/capture/SKILL.md](skills/capture/SKILL.md) says how agents copy a source exactly. | Agents decide what to save. A conversation no agent saved is a coverage gap. |
 | People, places and things | Resolve or create handles (`resolve_entity`, `capture_entity`), flag possible duplicates and merge them only when the user confirms. | No automatic merges; merge undo is not implemented. |
 | Commitments and decisions | Tasks with priority, due dates and status (`capture_task`, `list_tasks`), decisions and feedback with their sources. | No goals or workstreams yet. |
 | Domains | Inventory (add, capture, move, lend and more; a report that fits no item yet is kept as a pending observation) and a recipe catalog with ratings and cooking history; agents preview changes and apply them once the user confirms. | Domain rules ship with Core today. |
@@ -127,6 +127,10 @@ Every tool call is checked against the connection's permission level:
 | Unattended | `--write --unattended` | Saves as `--write` does, for scheduled runs with nobody present: the user's explicit approval can't be recorded on any record. It may apply a standing rule the user approved, never create or remove one |
 | Operator | `--write --execute` | Evolution review: approving domain changes, contract rollback, and requesting, reviewing and rolling back repairs |
 | Worker | `--evolution-worker-id ID` | Claiming and completing one kind of evolution job; nothing else |
+
+### Who wrote it
+
+Every write stores a `writer`: the agent and the session that made it, each labelled with where the value came from (`server`, `caller` or `unknown`), and the time. A missing value is recorded as unknown, never guessed. `get_context` and `get_claim_history` show it. The writer is provenance only: no permission check or approval reads it. [docs/WRITER-IDENTITY.md](docs/WRITER-IDENTITY.md) is the full reference.
 
 ### Remote access
 
@@ -165,6 +169,6 @@ Tests run against the installed package, with real MCP and process boundaries, o
 | `tools/` | Coordinator, dispatcher, reports, problem triage, privacy check |
 | `ops/` | macOS launch agents, install and backup scripts |
 | `evals/` | Fictional evaluation harnesses and recorded results |
-| `docs/` | Guides: [quick start](docs/QUICKSTART.md), [two workspaces](docs/TWO-WORKSPACES.md), [remote access](docs/REMOTE-ACCESS.md), [operations](docs/OPERATIONS.md), [evolution](docs/EVOLUTION.md), [reference-first work](docs/REFERENCE-FIRST.md), the [decision judge](docs/JUDGE.md), the [decision brief](docs/BRIEF.md) and decision records ([docs/decisions/](docs/decisions/)) |
+| `docs/` | Guides: [quick start](docs/QUICKSTART.md), [two workspaces](docs/TWO-WORKSPACES.md), [remote access](docs/REMOTE-ACCESS.md), [writer identity](docs/WRITER-IDENTITY.md), [operations](docs/OPERATIONS.md), [evolution](docs/EVOLUTION.md), [reference-first work](docs/REFERENCE-FIRST.md), the [decision judge](docs/JUDGE.md), the [decision brief](docs/BRIEF.md) and decision records ([docs/decisions/](docs/decisions/)) |
 
 [SECURITY.md](SECURITY.md) describes the trust boundaries: one operator per workspace, source content treated as evidence rather than instructions, and no network exposure without an authenticated transport.
