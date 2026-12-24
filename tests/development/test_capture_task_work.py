@@ -9,7 +9,7 @@ import fixtures
 import request_metrics
 from store import Store
 
-GIT_BUDGET = 24  # Every Git subprocess one task capture starts, including the input receipt that pins its revision.
+GIT_BUDGET = 9  # Every Git subprocess one task capture starts, including the input receipt that pins its revision.
 BLOB_BUDGET = 4  # The cited input and three state documents: loaded, reloaded and at the input's receipt.
 
 
@@ -35,12 +35,10 @@ class CaptureTaskWorkTests(unittest.TestCase):
         self.source_revision = receipt["revision"]
 
     def capture(self, operation_id, source_id, source_revision, **extra):
-        listings, logs = [], []
+        logs = []
         original = Store._git
 
         def git(store, *args, **kwargs):
-            if args[:2] == ("ls-tree", "-r"):
-                listings.append(args)
             if args[:1] == ("log",):
                 logs.append(args)
             return original(store, *args, **kwargs)
@@ -57,15 +55,15 @@ class CaptureTaskWorkTests(unittest.TestCase):
         finally:
             request_metrics.CURRENT.reset(token)
             Store._git = original
-        return receipt, listings, logs, attempt.counts
+        return receipt, logs, attempt.counts
 
     def test_capture_citing_an_input_does_not_list_the_tree(self):
         for operation_id, locator in (("op-task-one", None), ("op-task-two", "line 1")):
-            receipt, listings, logs, counts = self.capture(operation_id, self.source, self.source_revision,
+            receipt, logs, counts = self.capture(operation_id, self.source, self.source_revision,
                                                            locator=locator, priority="high",
                                                            priority_evidence="urgently")
             self.assertEqual(receipt["result"]["source_id"], self.source)
-            self.assertEqual(listings, [], operation_id)
+            self.assertEqual(counts["tree_listings"], 0, operation_id)
             self.assertEqual(logs, [], operation_id)
             self.assertLessEqual(counts["git_calls"], GIT_BUDGET, operation_id)
             self.assertLessEqual(counts["blob_reads"], BLOB_BUDGET, operation_id)
@@ -74,7 +72,7 @@ class CaptureTaskWorkTests(unittest.TestCase):
 
     def test_observations_still_hold_one_task(self):
         observations = self.core.discover()["revision"]
-        receipt, _, _, _ = self.capture("op-task-obs", "obs-hinge", observations)
+        receipt, _, _ = self.capture("op-task-obs", "obs-hinge", observations)
         self.assertEqual(receipt["result"]["source_path"], "personal/inventory/observations.json")
         with self.assertRaisesRegex(ValueError, "already has a task"):
             self.capture("op-task-obs-again", "obs-hinge", observations)

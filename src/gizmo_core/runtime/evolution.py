@@ -421,15 +421,14 @@ class Evolution:
         # The evolution publication and checks of the original Core source ref
         # participate in one Git ref transaction. A concurrent correction or
         # withdrawal cannot slip between validation and promotion.
-        with self._lock:
+        with self._lock, read_session.helpers():
             session = read_session.Session()
             self._core_pin = {"read": self.core_store.read(), "history": {}, "inputs": {}, "session": session}
             if getattr(self.store, "is_postgres", False):
                 self.store.source_guards = {"core": self._core_pin["read"][0]}
             else:
-                ref = self.core_store._git('rev-parse', '--verify', Store.ref, check=False)
-                head = self.core_store._git('rev-parse', 'HEAD').stdout.decode().strip()
-                self.store.source_guards = {Store.ref: ref.stdout.decode().strip() if not ref.returncode else '0' * len(head), 'HEAD': head}
+                head = self.core_store._initial_revision()
+                self.store.source_guards = {Store.ref: self.core_store._resolve(Store.ref) or '0' * len(head), 'HEAD': head}
             try:
                 def versioned(state, revision):
                     state['evolution_format']=max(3,state.get('evolution_format',1))

@@ -417,8 +417,12 @@ media operation. A saved recipe without an exact canonical record is labeled
 `saved_input_fallback` / `not_established`; unrelated canonical candidates do not
 establish that recipe. Historical content does not establish current availability.
 
-Each read caches checks only within that request and rejects concurrent Git-ref
-changes before returning. MCP operational metrics are content-minimized and local,
+Each read caches checks only within that request and, on a Git workspace, rejects a
+change to `HEAD` or to the Core, evolution or work ref made while it ran. Changes to
+other refs don't concern it. Each call also shares one Git helper process
+(`git cat-file --batch`) for its reads; the helper ends with the call, so none stays
+idle or holds content a purge has erased for longer than the call that opened it. If the helper fails, the call carries on
+with separate Git commands. MCP operational metrics are content-minimized and local,
 with bounded asynchronous storage and an opt-out. See the
 [synthetic replay methodology](../evals/mcp-retrieval/README.md) for timing boundaries,
 retention, sample counts, manual regression checks and remaining limitations.

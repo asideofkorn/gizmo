@@ -1,11 +1,11 @@
 """Read-only, request-local memoization and one consistent view per request.
 
-No cache survives a call. Keys include the resolved workspace and immutable
+No cache survives a call, and neither does a helper process (see helpers). Keys include the resolved workspace and immutable
 revisions. A PostgreSQL store reads every query of the request through one
 read-only repeatable-read transaction, so the request sees the database as it
 was when its first query ran: a publication committed meanwhile neither blocks
 nor fails the read, and the next request sees it. A git store has no such
-snapshot, so all its participating refs (including HEAD) must remain unchanged
+snapshot, so HEAD and the Core, evolution and work refs must remain unchanged
 across the request; otherwise fail closed and let the caller retry. Mutations
 never enter this scope; one may only activate() a session around its checks of
 pinned source evidence, and then fences the pinned revision at commit. A cache is not an authority or a replacement for
@@ -16,10 +16,13 @@ from contextvars import ContextVar
 import copy
 import functools
 import json
+import os
+import threading
 
 import request_metrics
 
 CURRENT = ContextVar('gizmo_read_session', default=None)
+HELPERS = ContextVar('gizmo_call_helpers', default=None)
 MAX_ENTRIES = 4096
 MAX_BYTES = 32 * 1024 * 1024
 
@@ -54,7 +57,7 @@ class Session:
 
     @staticmethod
     def _token(store):
-        return store.guard_token() if hasattr(store, 'guard_token') else store._git('show-ref', '--head').stdout
+        return store.guard_token()
 
     def verify(self):
         from store import Conflict
@@ -63,20 +66,62 @@ class Session:
                 raise Conflict('Workspace refs changed during read; retry against a fresh snapshot.')
 
 
+class Helpers:
+    """The Git helper processes one tool call shares, at most one per workspace, and the roots it reads."""
+
+    def __init__(self):
+        self.processes, self.roots, self.lock, self.owner = {}, set(), threading.Lock(), os.getpid()
+
+    def open(self, root, start):
+        if os.getpid() != self.owner:
+            return None  # A process forked during the call must not talk over its parent's pipes.
+        with self.lock:
+            if root not in self.processes:
+                self.processes[root] = start()
+            return self.processes[root]
+
+    def close(self):
+        if os.getpid() == self.owner:
+            for process in self.processes.values():
+                process.close()
+
+
+@contextmanager
+def helpers(enabled=True):
+    """Let Git reads until the end of this block share one helper process per workspace, started on first use.
+
+    Reads and writes both use it: it answers from live refs and holds no result, so unlike a session it
+    can't serve a write something stale. It always ends with the block, so none is idle, survives a call or
+    crosses a fork, and none keeps a deleted pack open for longer than the call that opened it. A nested
+    block shares the outer one's; enabled=False turns helpers off inside the block."""
+    if enabled and HELPERS.get() is not None:
+        yield
+        return
+    opened = Helpers() if enabled else None
+    token = HELPERS.set(opened)
+    try:
+        yield
+    finally:
+        HELPERS.reset(token)
+        if opened is not None:
+            opened.close()
+
+
 @contextmanager
 def scope(enabled=True):
     if not enabled or CURRENT.get() is not None:
         yield
         return
-    session = Session()
-    token = CURRENT.set(session)
-    try:
-        yield
-        with request_metrics.span('snapshot_fence'):
-            session.verify()
-    finally:
-        CURRENT.reset(token)
-        session.close()
+    with helpers():
+        session = Session()
+        token = CURRENT.set(session)
+        try:
+            yield
+            with request_metrics.span('snapshot_fence'):
+                session.verify()
+        finally:
+            CURRENT.reset(token)
+            session.close()
 
 
 @contextmanager
