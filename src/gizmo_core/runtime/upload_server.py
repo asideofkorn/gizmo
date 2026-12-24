@@ -178,6 +178,8 @@ def result_page(title, result):
                 rows.append(f"<li class=ok>{name}: saved, {facts}</li>")
             else:
                 rows.append(f"<li class=ok>{name}: saved</li>")
+        elif entry["result"] == "withdrawn":
+            rows.append(f"<li class=bad>{name}: withdrawn since; it is not kept.</li>")
         else:
             rows.append(f"<li class=bad>{name}: not saved. {escape(entry.get('reason', ''))}</li>")
     saved = sum(1 for e in result["files"] if e["result"] == "saved")
@@ -368,7 +370,7 @@ def build_server(core, host="127.0.0.1", port=DEFAULT_PORT, log=None, limiter=No
             length = self.headers.get("Content-Length", "")
             if secret is None or uploads.Links(core.store).by_secret(secret) is None:
                 return None if self._limited() else self._refuse("refused")
-            if not length.isdigit():
+            if not (length.isascii() and length.isdigit() and len(length) <= 12):
                 return self._send(411, _page("Upload link", "<p>Send the form again.</p>"))
             if int(length) > MAX_BODY:
                 log({"event": "upload_page", "method": "POST", "outcome": "too_large"})
@@ -433,7 +435,8 @@ def build_server(core, host="127.0.0.1", port=DEFAULT_PORT, log=None, limiter=No
         do_PUT = do_DELETE = do_PATCH = do_OPTIONS = _other
 
     server = Server((host, port), Handler)
-    server.housekeeping = lambda: uploads.Links(core.store, create=False).purge()
+    # Also finishes a withdrawal that stopped before it reached the link table.
+    server.housekeeping = lambda: uploads.forget_withdrawn(core.store, core.store.read()[1])
     return server
 
 

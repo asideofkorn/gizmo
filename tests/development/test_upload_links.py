@@ -429,7 +429,14 @@ class GetUploadTests(UploadCase):
         made, _ = self.link()
         reads = []
         original = self.core.store.read
-        with mock.patch.object(self.core.store, "read", lambda: reads.append(time.monotonic()) or original()):
+        caller = threading.get_ident()  # the page server's own scheduled pass reads too, on its thread
+
+        def read():
+            if threading.get_ident() == caller:
+                reads.append(time.monotonic())
+            return original()
+
+        with mock.patch.object(self.core.store, "read", read):
             started = time.monotonic()
             self.core.get_upload(made["upload_id"], wait_seconds=1)
         self.assertEqual(len(reads), 1)

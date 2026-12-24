@@ -186,6 +186,12 @@ def _request(fields, **given):
             **{k: v for k, v in given.items() if v is not None}}
 
 
+def _upload_salt(upload):
+    """For a file from an upload link: a value only the link's key gives, mixed into the operation payload so
+    the receipt's fingerprint can't be matched to the file once that key is deleted."""
+    return {"upload_salt": upload["salt"]} if upload and upload.get("salt") else {}
+
+
 def _refuse_affected(state, record_id, done):
     """A write must neither return the content reads withhold nor carry it forward under the remaining sources, as
     if those were what it rested on (withdrawn_support)."""
@@ -1158,7 +1164,8 @@ class Core(UploadTools):
         # What Core reads from the bytes is fixed by their SHA-256, so it stays out of the retry fingerprint.
         payload = {"tool": "capture_image",
                    **_request({k: v for k, v in metadata.items() if k != "file_metadata"}, trust=trust,
-                              channel=None if upload is not None else channel), "captured": captured}
+                              channel=None if upload is not None else channel), "captured": captured,
+                   **_upload_salt(upload)}
         with vault.write_lock():
             receipt = self._write(operation_id, payload, expected_revision, apply, additive=True)
             if receipt["result"]["status"] == "captured":
@@ -1372,7 +1379,7 @@ class Core(UploadTools):
             return self._level_now(self._write(operation_id, {"tool": "capture_file", **_request(
                 fields, trust=trust, author_kind=author_kind, channel=channel)}, expected_revision, apply, additive=True))
         with vault.write_lock():
-            receipt = self._write(operation_id, {"tool": "capture_file", **_request(fields, trust=trust, author_kind=author_kind, channel=channel)}, expected_revision, apply,
+            receipt = self._write(operation_id, {"tool": "capture_file", **_request(fields, trust=trust, author_kind=author_kind, channel=channel), **_upload_salt(upload)}, expected_revision, apply,
                                   additive=True)
             if receipt["result"].get("status") == "captured":
                 vault.read(source_id, original)

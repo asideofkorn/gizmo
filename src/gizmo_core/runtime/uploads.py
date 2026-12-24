@@ -15,12 +15,23 @@ Whoever holds the link can use it; the page has no sign-in. So everything that a
 their names, a note, a reason) is untrusted content from an unspecified author: it is saved with the lowest
 trust level, is never anyone's approval, and readers are told to treat it as data.
 
+Order of writes. The workspace is the record and the link table follows it: a link-table write that reflects
+a workspace write happens after that write commits, and a failure in between is put right by the next step that
+reads both (a retried submission, a withdrawal, purge-withdrawn or serve-uploads' hourly pass). Two rules hold
+whatever the order: a failed submission releases its claim, and a row emptied because its upload was withdrawn
+takes no further write.
+
+Operation IDs of the files and of the finishing write are keyed hashes under a random per-link key that is kept
+only in the link table. The key is deleted when any file of the upload is withdrawn and with the row, so what
+stays in receipts and tombstones can't be matched to a file's bytes, its name or anything typed on the page.
+
 The upload ID identifies the record to a connection that can already read the workspace and grants nothing;
 the secret in the link is separate random bits and can't be worked out from it.
 """
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 import hashlib
+import hmac
 import json
 import os
 from pathlib import Path
@@ -132,7 +143,9 @@ class Links:
             db.execute("PRAGMA secure_delete=ON")
             db.execute("CREATE TABLE IF NOT EXISTS links (upload_id TEXT PRIMARY KEY, secret_hash TEXT UNIQUE NOT NULL, "
                        "created REAL NOT NULL, expires REAL NOT NULL, status TEXT NOT NULL, context TEXT NOT NULL, "
-                       "attempt TEXT, claimed REAL, finished REAL, saved INTEGER NOT NULL DEFAULT 0)")
+                       "attempt TEXT, claimed REAL, finished REAL, saved INTEGER NOT NULL DEFAULT 0, op_key TEXT)")
+            if "op_key" not in [column[1] for column in db.execute("PRAGMA table_info(links)")]:
+                db.execute("ALTER TABLE links ADD COLUMN op_key TEXT")
             db.execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
             yield db
 
@@ -193,7 +206,7 @@ class Links:
         if found is None:
             return None
         keys = ("upload_id", "secret_hash", "created", "expires", "status", "context", "attempt", "claimed",
-                "finished", "saved")
+                "finished", "saved", "op_key")
         row = dict(zip(keys, found))
         row["context"] = json.loads(row["context"])
         row["attempt"] = json.loads(row["attempt"]) if row["attempt"] else None
@@ -242,8 +255,9 @@ class Links:
                 if row is None or not self._open(row):
                     db.execute("ROLLBACK")
                     return None
-                db.execute("UPDATE links SET status = 'receiving', claimed = ? WHERE upload_id = ?",
-                           (now(), row["upload_id"]))
+                row["op_key"] = row["op_key"] or secrets.token_hex(32)
+                db.execute("UPDATE links SET status = 'receiving', claimed = ?, op_key = ? WHERE upload_id = ?",
+                           (now(), row["op_key"], row["upload_id"]))
                 db.execute("COMMIT")
             except BaseException:
                 db.execute("ROLLBACK")
@@ -251,9 +265,16 @@ class Links:
         row["status"] = "receiving"
         return row
 
+    def release(self, upload_id):
+        """Give up a claim: a submission that failed leaves its link open for another try. A link that has
+        ended since, or was emptied by a withdrawal, is left as it is."""
+        with self._db() as db:
+            db.execute("UPDATE links SET status = 'waiting', claimed = NULL WHERE upload_id = ? AND "
+                       "status = 'receiving'", (upload_id,))
+
     def progress(self, upload_id, files, saved):
         with self._db() as db:
-            db.execute("UPDATE links SET attempt = ?, saved = ? WHERE upload_id = ?",
+            db.execute("UPDATE links SET attempt = ?, saved = ? WHERE upload_id = ? AND status != 'withdrawn'",
                        (json.dumps(files), int(saved), upload_id))
 
     def finish(self, upload_id, status, files, saved, page=None):
@@ -263,7 +284,8 @@ class Links:
         with self._db() as db:
             db.execute("BEGIN IMMEDIATE")
             try:
-                found = db.execute("SELECT context FROM links WHERE upload_id = ?", (upload_id,)).fetchone()
+                found = db.execute("SELECT context FROM links WHERE upload_id = ? AND status != 'withdrawn'",
+                                   (upload_id,)).fetchone()
                 if found is not None:
                     context = json.loads(found[0])
                     context = {**context, **page_context(context, page or {})}
@@ -277,19 +299,33 @@ class Links:
                 raise
 
     def forget(self, upload_ids):
-        """Drop the context and the file results of these links: their uploads have no file left."""
+        """Empty these links' rows: their uploads have no file left. Nothing of the context, the file results,
+        the operation ID key or the link's secret stays, and the row takes no further write."""
         try:
             with self._db() as db:
                 for upload_id in upload_ids:
-                    db.execute("UPDATE links SET context = '{}', attempt = NULL, status = 'withdrawn' "
-                               "WHERE upload_id = ? AND (context != '{}' OR attempt IS NOT NULL)", (upload_id,))
+                    db.execute("UPDATE links SET context = '{}', attempt = NULL, status = 'withdrawn', op_key = NULL, "
+                               "claimed = NULL, secret_hash = ? WHERE upload_id = ? AND (status != 'withdrawn' OR "
+                               "context != '{}' OR attempt IS NOT NULL OR op_key IS NOT NULL)",
+                               ("withdrawn-" + secrets.token_hex(16), upload_id))
+        except FileNotFoundError:
+            pass
+
+    def drop_keys(self, upload_ids):
+        """Delete these links' operation ID keys: a file of each was withdrawn, and without the key its
+        operation ID can't be matched to its bytes. A later submission through the link gets a new key."""
+        try:
+            with self._db() as db:
+                for upload_id in upload_ids:
+                    db.execute("UPDATE links SET op_key = NULL WHERE upload_id = ? AND op_key IS NOT NULL", (upload_id,))
         except FileNotFoundError:
             pass
 
     def update_context(self, upload_id, changes):
         with self._db() as db:
             db.execute("BEGIN IMMEDIATE")
-            found = db.execute("SELECT context FROM links WHERE upload_id = ?", (upload_id,)).fetchone()
+            found = db.execute("SELECT context FROM links WHERE upload_id = ? AND status != 'withdrawn'",
+                               (upload_id,)).fetchone()
             if found is None:
                 db.execute("ROLLBACK")
                 return False
@@ -342,6 +378,13 @@ def wait_slot(client):
                     del _waiting[client]
 
 
+def keyed(key, *parts):
+    """A keyed hash of parts under a link's operation ID key: the same parts give the same value while the key
+    is kept, and once it is deleted the value can't be matched to them."""
+    message = json.dumps(parts, sort_keys=True).encode()
+    return hmac.new(bytes.fromhex(key), message, "sha256").hexdigest()[:32]
+
+
 def page_context(context, page):
     """What a submission's page text adds to a link's context: the note, and the reason unless one is there."""
     return {key: value for key, value in page.items()
@@ -381,10 +424,15 @@ def saved_through(state, upload_id):
 def forget_withdrawn(store, state):
     """Empty the link row of every upload whose files were all withdrawn. Run after a withdrawal and by
     purge-withdrawn, so a withdrawal interrupted before this step is finished by the next one."""
-    gone = [upload_id for upload_id, record in state.get("uploads", {}).items() if record.get("status") == "withdrawn"]
+    records = state.get("uploads", {})
+    gone = [upload_id for upload_id, record in records.items() if record.get("status") == "withdrawn"]
+    partly = [upload_id for upload_id, record in records.items() if upload_id not in gone
+              and any(entry.get("result") == "withdrawn" for entry in record.get("files", []))]
     links = Links(store, create=False)
     if gone:
         links.forget(gone)
+    if partly:
+        links.drop_keys(partly)
     links.purge()
     return len(gone)
 

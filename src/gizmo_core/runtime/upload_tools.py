@@ -13,6 +13,7 @@ from typing import Annotated, Any, Literal
 from pydantic import Field
 
 import provenance
+from store import Conflict
 import uploads
 
 ORIGINS = ("camera", "screenshot", "received_or_saved", "unknown")
@@ -191,7 +192,7 @@ class UploadTools:
             elif view["status"] in ("waiting", "receiving"):
                 view["wait_note"] = ("Still waiting: not an error. Ask the user to say when they are done, then look "
                                      "it up again by this upload ID.")
-        if view["status"] in uploads.FINISHED and not view.get("why"):
+        if view["status"] in uploads.FINISHED and view["status"] != "withdrawn" and not view.get("why"):
             view["reminder"] = uploads.NO_REASON
         return view
 
@@ -240,30 +241,35 @@ class UploadTools:
             corrections.append({"position": item["position"], "origin": origin, "came_from": came_from})
         if why is None and not cancel and not corrections:
             raise ValueError("Give why, cancel=true or files to change.")
+        # Everything is checked before anything is written, and the workspace is written before the link table,
+        # so a refused call changes neither.
         links = uploads.Links(self.store)
+        _, state = self.store.read()
+        record = state.get("uploads", {}).get(upload_id)
+        saved = record is not None
+        link = links.get(upload_id)
+        if not saved and link is None:
+            raise ValueError("No upload with this ID.")
+        withdrawn = "Every file of this upload was withdrawn, so there is nothing to describe."
+        if (record or link).get("status") == "withdrawn" and (why is not None or corrections):
+            raise ValueError(withdrawn)
+        if corrections and not saved:
+            raise ValueError("Nothing was saved through this upload, so there is no file to correct.")
+        not_waiting = "Only a link that is still waiting, with nothing saved, can be cancelled."
+        if cancel and (saved or link is None):
+            raise ValueError(not_waiting)
         result = {"upload_id": upload_id}
         if cancel:
             # Cancelling changes only the link table, and cancelling a cancelled link is the same answer, so a
             # retry after a lost response succeeds.
             if not links.cancel(upload_id):
-                raise ValueError("Only a link that is still waiting, with nothing saved, can be cancelled.")
+                raise ValueError(not_waiting)
             result["cancelled"] = True
-        _, state = self.store.read()
-        record = state.get("uploads", {}).get(upload_id)
-        saved = record is not None
-        if saved and record.get("status") == "withdrawn" and (why is not None or corrections):
-            raise ValueError("Every file of this upload was withdrawn, so there is nothing to describe.")
-        if why is not None:
-            found = links.update_context(upload_id, {"why": why, "why_given_by": why_given_by})
-            if not found and not saved:
-                raise ValueError("No upload with this ID.")
-        if corrections and not saved:
-            raise ValueError("Nothing was saved through this upload, so there is no file to correct.")
         if saved and (why is not None or corrections):
             def apply(state, _revision):
                 record = state["uploads"][upload_id]
                 if record.get("status") == "withdrawn":
-                    raise ValueError("Every file of this upload was withdrawn, so there is nothing to describe.")
+                    raise ValueError(withdrawn)
                 writer = provenance.current()
                 if why is not None:
                     record.update(why=why, why_given_by=why_given_by, why_updated=writer["at"], why_writer=writer)
@@ -281,6 +287,8 @@ class UploadTools:
             payload = {"tool": "update_upload", "upload_id": upload_id, "why": why, "why_given_by": why_given_by,
                        "files": corrections}
             result["revision"] = self.store.transact(operation_id, payload, None, apply)["revision"]
+        if why is not None:
+            links.update_context(upload_id, {"why": why, "why_given_by": why_given_by})
         result["status"] = "updated"
         return result
 
@@ -292,9 +300,22 @@ class UploadTools:
         TooManyFiles (saving nothing) for more files than a link takes."""
         if len(files) > uploads.MAX_FILES:
             raise TooManyFiles(f"A link takes at most {uploads.MAX_FILES} files.")
-        link = uploads.Links(self.store).claim(secret)
+        links = uploads.Links(self.store)
+        link = links.claim(secret)
         if link is None:
             raise LinkRefused()
+        try:
+            return self._save_claimed(links, link, files, note, why)
+        except BaseException:
+            # Wherever it failed, the claim is given up, so the person can try again; the next submission reads
+            # the workspace first and carries on from what it holds. A link that ended or was emptied stays so.
+            try:
+                links.release(link["upload_id"])
+            except Exception:
+                pass  # the claim then lapses by itself after RECEIVING_STALE_SECONDS
+            raise
+
+    def _save_claimed(self, links, link, files, note, why):
         upload_id, context = link["upload_id"], dict(link["context"])
         note = _clean_text(note, 1000)
         why = _clean_text(why, 500)
@@ -305,16 +326,25 @@ class UploadTools:
         if note:
             page.update(note=note, note_given_by="upload_page")
         context.update(uploads.page_context(context, page))
-        links = uploads.Links(self.store)
         state = self.store.read()[1]
-        if state.get("uploads", {}).get(upload_id, {}).get("status") == "withdrawn":
-            links.forget([upload_id])
-            raise LinkRefused()
         # Files an interrupted submission already saved through this link, unless withdrawn since. Read from the
         # workspace, which is right wherever the earlier submission stopped; the link table is not consulted.
         earlier = uploads.saved_through(state, upload_id)
         previous = {entry["sha256"]: entry for entry in earlier}
         entries, hashes = [], [hashlib.sha256(raw).hexdigest() for _, _, raw in files]
+        ended = state.get("uploads", {}).get(upload_id, {}).get("status")
+        if ended == "withdrawn":
+            links.forget([upload_id])
+            raise LinkRefused()
+        if ended in ("complete", "partly_complete"):
+            # The workspace says this upload finished, and an earlier submission stopped before the link table
+            # heard. The link follows the workspace: it is closed, and only the same files again get an answer.
+            links.finish(upload_id, ended, [uploads.stored(entry, names=True) for entry in earlier], bool(earlier))
+            if not all(sha256 in previous for sha256 in hashes):
+                raise LinkRefused()
+            again = {previous[sha256]["position"]: {**previous[sha256], **_name(name)}
+                     for (name, _, _), sha256 in zip(files, hashes)}
+            return {"upload_id": upload_id, "status": ended, "files": [again[p] for p in sorted(again)]}
         # A position is never reused: not a saved file's, and not a withdrawn one's.
         taken = {entry["position"] for entry in earlier} | {
             entry["position"] for entry in state.get("uploads", {}).get(upload_id, {}).get("files", [])
@@ -326,9 +356,9 @@ class UploadTools:
             sent = {entry["position"] for entry in entries}
             return sorted([*entries, *(e for e in earlier if e["position"] not in sent)], key=lambda e: e["position"])
 
-        def keep(status=None):
+        def keep(status=None, found=None):
             """Write the results so far to the link table; with a status, end this submission with it."""
-            found = [uploads.stored(entry, names=True) for entry in everything()]
+            found = [uploads.stored(entry, names=True) for entry in (everything() if found is None else found)]
             any_saved = any(entry["result"] == "saved" for entry in found)
             if status is None:
                 links.progress(upload_id, found, any_saved)
@@ -357,11 +387,18 @@ class UploadTools:
         except BaseException:
             keep("waiting")
             raise
-        found = everything()
+        # What the workspace holds now: a file withdrawn while this submission ran is no longer saved.
+        state = self.store.read()[1]
+        held = {entry["source_id"] for entry in uploads.saved_through(state, upload_id)}
+        found = [entry if entry["result"] != "saved" or entry["source_id"] in held
+                 else {"position": entry["position"], "result": "withdrawn"} for entry in everything()]
+        if state.get("uploads", {}).get(upload_id, {}).get("status") == "withdrawn":
+            links.forget([upload_id])
+            return {"upload_id": upload_id, "status": "withdrawn", "files": found}
         saved = [e for e in found if e["result"] == "saved"]
         if not saved:
             # Nothing saved: the link stays open until it expires, so the person can try again.
-            keep("waiting")
+            keep("waiting", found)
             return {"upload_id": upload_id, "status": "waiting", "files": found}
         finished = uploads.now()
         ended = {}
@@ -381,15 +418,24 @@ class UploadTools:
                 record.update(status="complete" if whole else "partly_complete", finished=uploads.iso(finished),
                               **uploads.page_context(record, page))
             ended["status"] = record["status"]
+            ended["withdrawn"] = {entry["position"] for entry in record["files"] if entry["result"] == "withdrawn"}
             return {"upload_id": upload_id, "status": record["status"]}
 
         kept = [uploads.stored(e) for e in found]
-        digest = hashlib.sha256(json.dumps([kept, page, latest.get("why")], sort_keys=True).encode()).hexdigest()[:16]
+        # Keyed, so neither the operation ID nor the receipt's fingerprint can be matched to what was typed on
+        # the page or to the files once the link's key is deleted.
+        digest = uploads.keyed(link["op_key"], "finish", kept, page, latest.get("why"))
         receipt = self.store.transact(f"op-{upload_id}-finish-{digest}",
                                       {"tool": "upload_finish", "upload_id": upload_id, "files": kept,
-                                       "page": sorted(page)}, None, apply)
+                                       "page": sorted(page), "salt": digest}, None, apply)
         status = ended.get("status") or receipt["result"]["status"]
-        keep(status)
+        # A file withdrawn between the read above and this write: the record kept it withdrawn, and so does the answer.
+        found = [{"position": entry["position"], "result": "withdrawn"}
+                 if entry["position"] in ended.get("withdrawn", ()) else entry for entry in found]
+        if status == "withdrawn":
+            links.forget([upload_id])
+        else:
+            keep(status, found)
         return {"upload_id": upload_id, "status": status, "files": found}
 
     def _save_one(self, link, context, everything, position, name, declared, raw, sha256):
@@ -439,9 +485,12 @@ class UploadTools:
                                 [*everything(), {**entry, "result": "saved", "source_id": row["source_id"]}])
 
         upload = {"fields": fields, "tags": context.get("tags", []), "before": before, "apply": apply,
-                  "origin": origin}
+                  "origin": origin, "salt": uploads.keyed(link["op_key"], "payload")}
         title = context.get("title") or entry.get("original_filename")
-        operation_id = f"op-{upload_id}-{position}-{sha256[:24]}"
+        # Opaque: a keyed hash of the bytes' SHA-256 under the link's key. The same bytes sent again get the same
+        # ID while the key is kept (so an interrupted save is taken up, not repeated), and once the key is
+        # deleted the ID, which stays as a receipt key and in a withdrawal's tombstone, says nothing about them.
+        operation_id = f"op-{upload_id}-{uploads.keyed(link['op_key'], 'file', sha256)}"
         revision = self.store.read()[0]
         try:
             if actual == "application/pdf":
@@ -455,6 +504,12 @@ class UploadTools:
                                               sensitivity=context.get("sensitivity", "normal"), raw=raw, upload=upload)
         except AlreadySaved as exc:
             return {**exc.entry, **_name(name)}
+        except Conflict:
+            # The same bytes went through this link at the same moment under another name or position.
+            for other in uploads.saved_through(self.store.read()[1], upload_id):
+                if other["sha256"] == sha256:
+                    return {**other, **_name(name)}
+            return {**entry, "result": "failed", "reason": _reason(ValueError())}
         except ValueError as exc:
             return {**entry, "result": "failed", "reason": _reason(exc)}
         result = receipt["result"]

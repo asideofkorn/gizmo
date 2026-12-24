@@ -69,6 +69,8 @@ The page loads no scripts, fonts or anything from another site, and its response
 
 A submission interrupted partway can be retried with the same link until shortly after it expires. What a link has already saved is read from the workspace's own inputs, not from the link table, and checked again inside each save, so a file is not saved twice wherever the earlier submission stopped, including a process that died between two steps. A link saves the same bytes once: a second copy of a file in one submission, or in a retry, is not saved again. If a submission is never retried, the upload reads `partly_complete`.
 
+The workspace is written first and the link table after it. A submission that fails for any reason gives up its claim on the link, so the person can try again at once; the next submission reads the workspace and carries on from what it holds. Once the workspace says an upload finished, its link is closed, even if the earlier submission stopped before the link table heard; sending the same files again gets the same answer and anything else is refused. `update_upload` checks everything before it writes: a refused call changes neither the record nor the link, and a link with a file in the workspace can't be cancelled.
+
 A reason set with `update_upload` while files are being saved is kept: the submission adds only what was typed on the page, and never writes over a reason already there.
 
 ## When a file can't be sent directly
@@ -86,7 +88,9 @@ Only a connection that can make a link is told to: the `gizmo.write` profile's i
 
 ## Withdrawing
 
-Withdrawing a file removes its input, with its name, metadata and what was said about it. Its entry in the upload keeps only its position, marked `withdrawn`. When the last saved file of an upload is withdrawn, the upload also drops its title, reason, note and other context and reads `withdrawn`; its row in the link table is emptied in the same step (context and failed files' names), and the link, if it was still open, is closed. `purge-withdrawn` empties any such row a stopped withdrawal left. An operator's `purge_withdrawn` removes the earlier versions of the record from history on both stores.
+Withdrawing a file removes its input, with its name, metadata and what was said about it. Its entry in the upload keeps only its position, marked `withdrawn`. When the last saved file of an upload is withdrawn, the upload also drops its title, reason, note and other context and reads `withdrawn`; its row in the link table is emptied in the same step (context and failed files' names), and the link, if it was still open, is closed. A row emptied this way keeps no context, file result, name or hash of the link's secret, and takes no further write: a submission still running when its file was withdrawn can't put anything back, and its answer shows the file as withdrawn, not saved. `purge-withdrawn`, and `serve-uploads` once an hour, empty any such row a stopped withdrawal left.
+
+Operation IDs say nothing about a file. Core keeps an input's operation ID after withdrawal, as a receipt key and in the tombstone. For an uploaded file that ID is a keyed hash under a random key kept only in the link's row, and the receipt's fingerprint is mixed with a value from the same key. The key is deleted when any file of the upload is withdrawn and with the row, so nothing left in the workspace can be matched to a withdrawn file's bytes, its name or what was typed on the page. An operator's `purge_withdrawn` removes the earlier versions of the record from history on both stores.
 
 ## File metadata
 
