@@ -60,8 +60,8 @@ def save_and_cite(command, args, env):
 
 def expand_claude_code(line, env):
     """The arguments `claude` would get from the printed Claude Code command, run by a shell with env."""
-    assert line.startswith("claude mcp add "), line
-    shown = subprocess.run(["sh", "-c", "printf '%s\\0' " + line.removeprefix("claude mcp add ")],
+    assert line.startswith("claude mcp add --scope user "), line
+    shown = subprocess.run(["sh", "-c", "printf '%s\\0' " + line.removeprefix("claude mcp add --scope user ")],
                            capture_output=True, text=True, env=env, check=True).stdout
     return shown.split("\0")[:-1]
 
@@ -84,7 +84,7 @@ class QuickstartTests(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(workspace.stat().st_mode), 0o700)
         server = report["mcp_servers"]["mcpServers"]["gizmo"]
         self.assertEqual(server["args"], ["--workspace", str(workspace), "--write", "serve"])
-        self.assertTrue(report["claude_code"].startswith("claude mcp add gizmo -- "))
+        self.assertTrue(report["claude_code"].startswith("claude mcp add --scope user gizmo -- "))
         self.assertEqual(list(self.root.joinpath("data").iterdir()), [workspace])  # no staging leftovers
 
         source_id, context = save_and_cite(server["command"], server["args"], self.env)
@@ -109,7 +109,11 @@ class QuickstartTests(unittest.TestCase):
                               text=True, env=self.env, stdin=subprocess.DEVNULL, timeout=120)
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertIn('"mcpServers"', done.stdout)
-        self.assertIn("claude mcp add gizmo", done.stdout)
+        self.assertIn("claude mcp add --scope user gizmo -- ", done.stdout)
+        # Where to paste, and exactly what to say to see a fact saved and read back.
+        self.assertIn(str(self.home / ".cursor" / "mcp.json"), done.stdout)
+        self.assertIn("Tell the app a fact of your own and ask for it back", done.stdout)
+        self.assertIn("docs/QUICKSTART.md#if-something-goes-wrong", done.stdout)
         self.assertIn("docs/QUICKSTART.md#moving-to-postgresql", done.stdout)
 
     def test_refuses_folders_it_must_not_write_into(self):

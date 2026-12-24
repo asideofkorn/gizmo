@@ -25,6 +25,7 @@ import workspace_label
 
 MARKER = ".gizmo-workspace"
 MOVE_LATER = "https://github.com/asideofkorn/gizmo/blob/main/docs/QUICKSTART.md#moving-to-postgresql"
+TROUBLESHOOTING = "https://github.com/asideofkorn/gizmo/blob/main/docs/QUICKSTART.md#if-something-goes-wrong"
 
 
 class SetupError(Exception):
@@ -240,10 +241,24 @@ def client_config(workspace, variables=(), label=None, default=False):
     server = {"command": command, "args": args, **({"env": environment} if environment else {})}
     # The name comes before --env, whose values run up to the `--` that ends Claude Code's own options.
     # Variable names are checked identifiers, so "$NAME" is safe to leave for the shell.
-    claude = " ".join([shlex.join(["claude", "mcp", "add", entry]),
+    # --scope user: every project on this machine, not only the folder the command happens to be run in.
+    claude = " ".join([shlex.join(["claude", "mcp", "add", "--scope", "user", entry]),
                        *[f'--env={name}="${name}"' for name in variables], "--", shlex.join([command, *args])])
     return {"command": command, "args": args, "env": environment,
             "mcp_servers": {"mcpServers": {entry: server}}, "claude_code": claude}
+
+
+# An example only: the person says a fact of their own, so nothing invented lands in their workspace.
+FIRST_PROMPT = "Remember that I take my coffee black. Then tell me how I take my coffee."
+
+
+def config_files():
+    """Where the apps people most often connect keep their mcpServers JSON on this system."""
+    home = Path.home()
+    # Claude Desktop has no Linux build, so only macOS gets its path.
+    desktop = (home / "Library/Application Support/Claude/claude_desktop_config.json" if sys.platform == "darwin"
+               else None)
+    return {**({"Claude Desktop": str(desktop)} if desktop else {}), "Cursor": str(home / ".cursor" / "mcp.json")}
 
 
 def main(argv=None):
@@ -293,19 +308,27 @@ def main(argv=None):
                      "to the app. If the database needs that password, put it in a libpq password file.")
     if args.json:
         print(json.dumps({"ok": True, "workspace": str(workspace), "status": status, "store": store,
-                          "revision": revision, "version": DESCRIPTION, **config, "notes": notes}, indent=2))
+                          "revision": revision, "version": DESCRIPTION, **config, "config_files": config_files(),
+                          "first_prompt": FIRST_PROMPT, "notes": notes}, indent=2))
         return
     verb = "Created" if status == "created" else "Using existing"
     private = "" if mode & 0o077 else "private to you, "
     print(f"{verb} Gizmo workspace: {workspace} ({store} store, {private}Gizmo opens no network port)\n")
     for note in notes:
         print(f"Note: {note}\n")
-    print("Add Gizmo to your MCP client. For apps that read an mcpServers JSON file (Claude Desktop, Cursor "
-          "and others), paste:\n")
+    entry = next(iter(config["mcp_servers"]["mcpServers"]))
+    print("Next, connect one app (about a minute). Do one of these:\n")
+    print("Claude Code: run this in a terminal, then start a new session.\n\n  " + config["claude_code"])
+    print(f"\nAn app with an mcpServers JSON file: add the \"{entry}\" entry below to the file, then quit and "
+          "reopen the app.")
+    for app, path in config_files().items():
+        print(f"  {app}: {path}")
+    print("  Create the file with exactly this if it doesn't exist. If it already has \"mcpServers\", add only "
+          f"the \"{entry}\" entry inside it.\n")
     print(json.dumps(config["mcp_servers"], indent=2))
-    print("\nOr, for Claude Code, run:\n\n  " + config["claude_code"])
-    print("\nRestart the app, then ask it to call `discover` and to save something you say. Ask what it "
-          "knows about that and it answers with the saved source ID.")
+    print("\nThen check it works. Tell the app a fact of your own and ask for it back, for example:\n\n"
+          f"  {FIRST_PROMPT}\n\nThe answer should repeat the fact and cite a saved source ID. If the app shows no "
+          f"Gizmo tools, see {TROUBLESHOOTING}")
     if store == "git":
         print(f"\nThis first-try workspace needs no database. For everyday use, move to PostgreSQL: {MOVE_LATER}")
 
