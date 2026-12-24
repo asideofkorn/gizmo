@@ -1,4 +1,4 @@
-POST /u/bMjFp_AaiurB_Bv2hBvOLGM7CYWp3Jug HTTP/1.1
+POST /u/recorded-link-secret-placeholder HTTP/1.1
 Host: 127.0.0.1:18232
 Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8
 Content-Type: multipart/form-data; boundary=----WebKitFormBoundaryjdTU9Boy8YB0WM3y

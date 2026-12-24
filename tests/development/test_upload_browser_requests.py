@@ -3,7 +3,11 @@
 The files in upload_requests/ are requests exactly as two browser engines sent them: each was recorded, byte for
 byte, from a headless browser that opened the real upload page of a throwaway workspace, chose fictional files
 and pressed Upload. Engines: Chromium 161 (Blink) and WebKit 27.2, driven with Playwright; no Gecko capture.
-Each test sends a recorded request to a running page server, changing only the link's secret in it.
+Each test sends a recorded request to a running page server, changing only the link's secret in it. In the
+files the recorded secret (of a link in a workspace that no longer exists) is replaced by a placeholder of the
+same length; no other byte differs from what the browser sent. Everything in them is invented: the file names,
+the generated images and PDF, and the text typed on the page. Those that are not UTF-8 text are listed one by
+one, by SHA-256, in tools/privacy-allow.json.
 """
 import re
 import socket
