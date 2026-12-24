@@ -10,6 +10,7 @@ Core doesn't add, so a PDF's title, author and dates are left out.
 """
 from datetime import datetime
 from io import BytesIO
+from math import isfinite
 import re
 
 from PIL import Image
@@ -62,8 +63,28 @@ def _taken(exif_ifd, ifd0):
     return {"taken": stamp, "utc_offset": "not recorded"}
 
 
+def _number(value):
+    """A finite float, or ValueError: a rational with a zero denominator reads as NaN or infinity, which no
+    store can keep."""
+    number = float(value)
+    if not isfinite(number):
+        raise ValueError("not a finite number")
+    return number
+
+
+def _finite(value):
+    """The same value without any number a store can't keep, at any depth."""
+    if isinstance(value, dict):
+        return {k: v for k, v in ((k, _finite(v)) for k, v in value.items()) if v is not None}
+    if isinstance(value, list):
+        return [v for v in map(_finite, value) if v is not None]
+    if isinstance(value, float) and not isfinite(value):
+        return None
+    return value
+
+
 def _degrees(value, ref):
-    parts = [float(part) for part in value]
+    parts = [_number(part) for part in value]
     if len(parts) != 3:
         raise ValueError("expected degrees, minutes and seconds")
     degrees = parts[0] + parts[1] / 60 + parts[2] / 3600
@@ -76,21 +97,21 @@ def _position(gps):
     try:
         latitude = _degrees(gps[2], _text(gps.get(1), 1))
         longitude = _degrees(gps[4], _text(gps.get(3), 1))
-    except (KeyError, TypeError, ValueError, ZeroDivisionError):
+    except (KeyError, TypeError, ValueError, ZeroDivisionError, OverflowError):
         return None
     if not (-90 <= latitude <= 90 and -180 <= longitude <= 180):
         return None
     found = {"latitude": latitude, "longitude": longitude}
     try:
-        if 0x1F in gps and float(gps[0x1F]) >= 0:
-            found["accuracy_m"] = round(float(gps[0x1F]), 1)
-    except (TypeError, ValueError, ZeroDivisionError):
+        if 0x1F in gps and _number(gps[0x1F]) >= 0:
+            found["accuracy_m"] = round(_number(gps[0x1F]), 1)
+    except (TypeError, ValueError, ZeroDivisionError, OverflowError):
         pass
     try:
         if 6 in gps:
-            altitude = float(gps[6])
+            altitude = _number(gps[6])
             found["altitude_m"] = round(-altitude if gps.get(5) in (1, b"\x01") else altitude, 1)
-    except (TypeError, ValueError, ZeroDivisionError):
+    except (TypeError, ValueError, ZeroDivisionError, OverflowError):
         pass
     return found
 
@@ -205,9 +226,17 @@ def _origin(found, filename, has_exif, markers, camera):
 
 
 def read(raw, mime_type, filename=None, width=None, height=None):
-    """What an image or PDF says about itself. Never raises: anything unreadable is left out."""
+    """What an image or PDF says about itself. Never raises: anything unreadable is left out, and so is any
+    number a store can't keep."""
     if mime_type == "application/pdf":
         return {}
+    try:
+        return _finite(_read(raw, mime_type, filename, width, height))
+    except Exception:  # whatever a malformed file does, its metadata never fails the save
+        return {"note": EVIDENCE_NOTE}
+
+
+def _read(raw, mime_type, filename, width, height):
     found = {"format": "HEIF" if mime_type in ("image/heic", "image/heif") else
              "PNG" if mime_type == "image/png" else "JPEG"}
     if width and height:
@@ -230,7 +259,10 @@ def read(raw, mime_type, filename=None, width=None, height=None):
         taken = None
     if taken:
         found.update(taken)
-    position = _position(gps) if gps else None
+    try:
+        position = _position(gps) if gps else None
+    except Exception:
+        position = None
     if position:
         found["position"] = position
     device = {k: v for k, v in (("make", _text(ifd0.get(_MAKE))), ("model", _text(ifd0.get(_MODEL)))) if v}

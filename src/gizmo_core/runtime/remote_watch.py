@@ -37,7 +37,7 @@ import calllog
 
 WITHDRAW_TOOLS = {"withdraw_input", "withdraw_record"}
 # The call log doesn't list these; everything else counts as a read.
-WRITE_TOOLS = calllog.WRITE_TOOLS | {"capture_image", "create_upload_link", "update_upload"}
+WRITE_TOOLS = calllog.WRITE_TOOLS | {"capture_image", "update_claim", "correct_claim"}
 IDENTITY_REASONS = {"wrong_subject", "wrong_client"}  # only reached past the signature, issuer, audience and expiry
 LIVE_EVENTS = {"start", "heartbeat", "remote_request", "remote_other_path"}
 DEFAULTS = {

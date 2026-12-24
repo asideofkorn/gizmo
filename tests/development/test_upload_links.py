@@ -203,12 +203,18 @@ class LinkTests(UploadCase):
         self.assertEqual(status, 200)
         self.assertEqual(self.core.get_upload(made["upload_id"])["status"], "complete")
 
-    def test_more_than_ten_files_saves_ten(self):
+    def test_more_than_ten_files_are_refused_whole_and_the_link_stays_open(self):
         made, secret = self.link()
         files = [(f"p{i}.png", "image/png", png()) for i in range(11)]
-        self.request(secret, files)
+        status, _, page = self.request(secret, files)
+        self.assertEqual(status, 413)
+        self.assertIn("at most 10 files", page)
         record = self.core.get_upload(made["upload_id"])
-        self.assertEqual([f["result"] for f in record["files"]], ["saved"] * 10 + ["failed"])
+        self.assertEqual((record["status"], record["files"]), ("waiting", []))
+        with self.assertRaises(upload_tools.TooManyFiles):
+            self.core.save_submission(secret, files)
+        self.assertEqual(self.request(secret, files[:10])[0], 200)
+        self.assertEqual(self.core.get_upload(made["upload_id"])["saved"], 10)
 
     def test_without_public_url_the_tool_says_uploads_are_not_set_up(self):
         uploads.Links(self.core.store).configure("public_url", "")
@@ -252,9 +258,12 @@ class LinkTests(UploadCase):
         _, secret = self.link()
         for _ in range(3):
             self.assertEqual(self.request("Zm9yZ2VkLWxpbmstc2VjcmV0LXRoYXQtaXMtbG9uZw")[0], 404)
-        self.assertEqual(self.request(secret)[0], 429)
-        ticks[0] += 61
+        # More wrong links are turned away, but the person's own link still opens: a flood of guesses can't
+        # lock them out.
+        self.assertEqual(self.request("Zm9yZ2VkLWxpbmstc2VjcmV0LXRoYXQtaXMtbG9uZw")[0], 429)
         self.assertEqual(self.request(secret)[0], 200)
+        ticks[0] += 61
+        self.assertEqual(self.request("Zm9yZ2VkLWxpbmstc2VjcmV0LXRoYXQtaXMtbG9uZw")[0], 404)
         self.assertIn({"event": "upload_page", "method": "GET", "outcome": "rate_limited"}, self.lines)
 
 
@@ -271,12 +280,13 @@ class ReasonTests(UploadCase):
         self.assertEqual(record["why_note"], "No reason was given.")
         self.assertIn("offer once", record["reminder"])
 
-    def test_a_reason_given_on_the_page_is_kept_as_the_persons(self):
+    def test_a_reason_given_on_the_page_is_marked_as_from_the_page(self):
         made, secret = self.link()
         self.request(secret, [("a.png", "image/png", png())], {"why": "to compare paint colours", "note": "left wall"})
         record = self.core.get_upload(made["upload_id"])
         self.assertEqual((record["why"], record["why_given_by"], record["note"]),
-                         ("to compare paint colours", "person", "left wall"))
+                         ("to compare paint colours", "upload_page", "left wall"))
+        self.assertEqual(record["note_given_by"], "upload_page")
         self.assertNotIn("reminder", record)
 
     def test_a_reason_is_not_asked_on_the_page_when_the_assistant_gave_one(self):
@@ -375,7 +385,7 @@ class LifecycleTests(UploadCase):
         with self.assertRaises(upload_tools.LinkRefused):
             self.core.save_submission(secret, files)
 
-    def test_an_interrupted_upload_left_to_expire_reports_expired_with_what_was_saved(self):
+    def test_an_interrupted_upload_left_to_expire_reports_what_was_saved(self):
         made, secret = self.link()
         original = upload_tools.UploadTools._save_one
 
@@ -389,7 +399,7 @@ class LifecycleTests(UploadCase):
                 self.core.save_submission(secret, [("a.png", "image/png", png()), ("b.jpg", "image/jpeg", jpeg())])
         self.clock[0] += 8 * 86400
         record = self.core.get_upload(made["upload_id"])
-        self.assertEqual((record["status"], record["saved"]), ("expired", 1))
+        self.assertEqual((record["status"], record["saved"]), ("partly_complete", 1))
         with self.assertRaisesRegex(ValueError, "No upload with this ID"):
             self.core.update_upload("op-why-unknown", "upload-0123456789abcdef", why="fictional")
 

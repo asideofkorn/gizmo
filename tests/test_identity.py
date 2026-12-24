@@ -5,6 +5,7 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from core import Core
+from test_evolution import owner_word
 import entity_domain
 import gateway
 import reconcile
@@ -54,6 +55,8 @@ class Base(unittest.TestCase):
             operation_id="op-obs", domain="people", subject="Lily", text="Lily is Maya's daughter; she is 5.",
             sources=[self.note], entities=[self.maya, self.lily],
             relations=[{"from": self.lily, "type": "daughter of", "to": self.maya}], expected_revision=self.rev())
+        approval = owner_word(self.core)
+        self.yes = {**approval, "approval_sources": [s["source_id"] for s in approval["approval_sources"]]}
         self.file = self.core.capture_file(operation_id="op-file", content=CARDS, filename="contacts.vcf",
                                            expected_revision=self.rev())["result"]["source_id"]
         self.patel = self.one("maya@example.invalid")
@@ -76,6 +79,7 @@ class Base(unittest.TestCase):
 
     def confirm(self, op, entity_id, other_id, answer):
         return self.core.confirm_identity(operation_id=op, expected_revision=self.rev(), basis="the user said so",
+                                          **self.yes,
                                           answers=[{"entity_id": entity_id, "other_id": other_id, "answer": answer}])
 
     def pair(self, a, b):

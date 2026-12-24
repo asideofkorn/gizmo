@@ -5,6 +5,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
+import fixtures
 from core import Core
 
 
@@ -49,18 +50,19 @@ class CoreTests(unittest.TestCase):
         with patch("core.inventory_domain.preview", return_value=preview), patch(
             "core.inventory_domain.apply_operation", return_value=preview
         ) as apply:
-            p = self.writer.propose_operation("p", "move", preview, self.rev)
+            yes = fixtures.approval(self.writer)
+            p = self.writer.propose_operation("p", "move", preview, self.reader.discover()["revision"])
             args = ("run", "p", p["revision"])
             with self.assertRaises(PermissionError):
                 self.writer.execute_operation(*args, confirmed=False)
             with self.assertRaises(PermissionError):
                 Core(self.root, writable=True).execute_operation(*args, confirmed=True)
             apply.assert_not_called()
-            run = self.writer.execute_operation(*args, confirmed=True)
-            self.assertEqual(run, self.writer.execute_operation(*args, confirmed=True))
+            run = self.writer.execute_operation(*args, confirmed=True, **yes)
+            self.assertEqual(run, self.writer.execute_operation(*args, confirmed=True, **yes))
             apply.assert_called_once()
             with self.assertRaises(ValueError):
-                self.writer.execute_operation("different", "p", run["revision"], True)
+                self.writer.execute_operation("different", "p", run["revision"], True, **yes)
 
     def test_empty_workspace_has_no_registered_domain_operations(self):
         discovery = self.reader.discover()
@@ -114,8 +116,9 @@ class CoreTests(unittest.TestCase):
         import evolution
         self.assertEqual(set(self.reader.discover()["capabilities"]), {"discover", "get_context", "list_tasks", "find_tasks", "resolve_entity", "identity_questions", "get_capture_receipt", "find_input_captures", "get_image_original", "get_input_passage", "get_capture_skill", "get_upload", *evolution.READ_TOOLS})
         with patch("core.inventory_domain.preview", return_value={"ok": True}):
-            p = self.writer.propose_operation("p", "move", {"subject": "fixture"}, self.rev)
+            yes = fixtures.approval(self.writer)
+            p = self.writer.propose_operation("p", "move", {"subject": "fixture"}, self.reader.discover()["revision"])
         next_rev = self.writer.record_feedback("f", "other", "fixture", "reviewed",
                                                ["external:fixture"], p["revision"])["revision"]
-        with self.assertRaises(ValueError):
-            self.writer.execute_operation("run", "p", next_rev, True)
+        with self.assertRaisesRegex(ValueError, "stale"):
+            self.writer.execute_operation("run", "p", next_rev, True, **yes)

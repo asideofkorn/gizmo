@@ -82,7 +82,7 @@ class ToolAnnotationTests(unittest.IsolatedAsyncioTestCase):
             "discover", "get_context", "list_tasks", "find_tasks", "resolve_entity", "identity_questions",
             "get_capture_receipt", "find_input_captures", "get_image_original", "get_input_passage",
             "get_capture_skill", "discover_evolution", "query_domain", "get_evolution_worker_skill", "list_claim_repairs",
-            "get_evolution_batch", "get_extraction_coverage", "get_upload",
+            "get_evolution_batch", "get_extraction_coverage", "get_claim_history", "get_upload",
         }
         read = await self.observed_tools(())
         self.check_annotations(read, read_names)

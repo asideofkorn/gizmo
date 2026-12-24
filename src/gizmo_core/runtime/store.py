@@ -3,9 +3,12 @@
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
+import re
 import subprocess
 import tempfile
+import provenance
 import request_metrics
 import read_session
 
@@ -25,6 +28,51 @@ class Conflict(ValueError):
     """Changed request or workspace revision; reload before submitting new work."""
 
 
+def write_conflict(message, per_record=False):
+    """A Conflict raised because the workspace moved under a write. Only these are counted in the
+    write_conflicts metric (and per_record ones in write_conflicts_per_record); a reused operation ID
+    or a domain refusal is not a write conflict."""
+    error = Conflict(message)
+    error.write_conflict = "per_record" if per_record else "revision"
+    return error
+
+
+REVISION_CHANGED = "Workspace revision changed"
+
+
+def counted(transact):
+    """Count one write attempt per transact call, and its write conflict once if it ends in one.
+
+    A stale-revision refusal (strict or per-record) whose expected revision this store can show is not in its history
+    (knows_revision is False, such as a revision from another Gizmo workspace) is not a conflict: nothing
+    moved under the write. It counts write_unknown_revision instead and is marked unknown_revision, which
+    Core turns into its "not a revision of this workspace" refusal. Counts only: no operation ID, argument
+    or writer reaches the metrics."""
+    def call(self, operation_id, payload, expected_revision, *args, **kwargs):
+        request_metrics.count("write_attempts")
+        try:
+            return transact(self, operation_id, payload, expected_revision, *args, **kwargs)
+        except Conflict as error:
+            kind = getattr(error, "write_conflict", None)
+            if (kind and str(error).startswith(REVISION_CHANGED)
+                    and getattr(self, "knows_revision", lambda _: None)(expected_revision) is False):
+                error.write_conflict, error.unknown_revision = None, True
+                request_metrics.count("write_unknown_revision")
+            elif kind:
+                request_metrics.count("write_conflicts")
+                if kind == "per_record":
+                    request_metrics.count("write_conflicts_per_record")
+            raise
+    call.__name__, call.__doc__ = transact.__name__, transact.__doc__
+    return call
+
+
+def since_filter(writer, since):
+    """Whether a stored writer was recorded at or after since (an ISO 8601 UTC time ending in Z)."""
+    at = writer.get("at") if isinstance(writer, dict) else None
+    return isinstance(at, str) and (since is None or at >= since)
+
+
 _STATE = ".gizmo-core/state.json"
 _REF = "refs/heads/gizmo-core-state"
 # Every supported release reads and writes this layout. A state document
@@ -40,6 +88,43 @@ def _document(raw, path, revision):
         raise Conflict(f"{path} at {revision} uses storage format {found}; this Core supports storage "
                        f"format {STORAGE_FORMAT}. Install a Core release that supports it. Nothing was changed.")
     return doc
+
+
+_COMMIT_ID = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+
+
+class _BlobReader:
+    """One `git cat-file --batch` serving a read session's file reads in turn; the session closes it."""
+
+    def __init__(self, process):
+        self.process, self.broken = process, False
+
+    def read(self, name):
+        """(type, body) for name, (None, None) when it is missing, or (b"error", None) once the process fails."""
+        try:
+            self.process.stdin.write(name.encode() + b"\n")
+            self.process.stdin.flush()
+            header = self.process.stdout.readline().rstrip(b"\n").split(b" ")
+            if len(header) != 3 or not _COMMIT_ID.fullmatch(header[0].decode("ascii", "replace")):
+                if header[-1] in (b"missing", b"ambiguous"):
+                    return None, None  # "<name> missing": no content follows
+                raise OSError("Unexpected cat-file output.")
+            body = self.process.stdout.read(int(header[2]) + 1)
+            if len(body) != int(header[2]) + 1:
+                raise OSError("cat-file ended early.")
+            return header[1], body[:-1]
+        except (OSError, ValueError):
+            self.broken = True  # The stream may be out of step, so later reads use their own Git call.
+            return b"error", None
+
+    def close(self):
+        try:
+            self.process.stdin.close()
+            self.process.wait(timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            self.process.kill()
+        finally:
+            self.process.stdout.close()
 
 
 def _encode(value):
@@ -164,7 +249,15 @@ class Store:
 
     @request_metrics.measured("blob", "blob_reads")
     def _read_blob(self, rev, path):
-        blob = self._git("show", f"{rev}:{path}", check=False)
+        # In a read session every file read goes through one cat-file process instead of one Git call each.
+        reader = self._session_reader()
+        if reader is not None and "\n" not in rev + path:
+            kind, body = reader.read(f"{rev}:{path}")
+            if kind is None:
+                raise FileNotFoundError(path)
+            if kind == b"blob":
+                return body
+        blob = self._git("show", f"{rev}:{path}", check=False)  # a tree, or a reader that failed
         if blob.returncode:
             raise FileNotFoundError(path)
         return blob.stdout
@@ -201,9 +294,61 @@ class Store:
     def _initial_revision(self):
         return self._git("rev-parse", "HEAD").stdout.decode().strip()
 
+    def _session_reader(self):
+        """The read session's cat-file process for this workspace, started on first use; None outside a session."""
+        session = read_session.CURRENT.get()
+        if session is None:
+            return None
+        reader = session.snapshot(("git-cat-file", str(self.root)), lambda: (self._start_reader(), None))[0]
+        return None if reader.broken else reader
+
+    @request_metrics.measured("git", "git_calls")
+    def _start_reader(self):
+        return _BlobReader(subprocess.Popen(["git", "-C", str(self.root), "cat-file", "--batch"],
+                                            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                            stderr=subprocess.DEVNULL, env=git_env()))
+
     def _ancestor(self, older, newer):
-        return read_session.memo('ancestry', (str(self.root), older, newer),
-            lambda: self._git("merge-base", "--is-ancestor", older, newer, check=False).returncode == 0)
+        return read_session.memo('ancestry', (str(self.root), older, newer), lambda: self._check_ancestor(older, newer))
+
+    def _check_ancestor(self, older, newer):
+        # In a read session, answer from one listing of newer's history instead of one Git call per question.
+        if read_session.CURRENT.get() is not None and _COMMIT_ID.fullmatch(older) and _COMMIT_ID.fullmatch(newer):
+            return older in read_session.memo('lineage', (str(self.root), newer), lambda: self._lineage(newer))
+        return self._git("merge-base", "--is-ancestor", older, newer, check=False).returncode == 0
+
+    def _lineage(self, revision):
+        """Every commit revision descends from, itself included, as merge-base --is-ancestor counts them."""
+        listed = self._git("rev-list", revision, "--", check=False)
+        return frozenset(listed.stdout.decode().split()) if listed.returncode == 0 else frozenset()
+
+    def knows_revision(self, revision):
+        """False when revision can be shown not to be in this workspace's history: a PostgreSQL revision, or
+        a full commit ID this repository doesn't have. True when it is a commit here. None when it can't
+        tell (anything else), so callers keep their usual message."""
+        if not isinstance(revision, str):
+            return None
+        if revision.startswith("pg:"):
+            return False
+        if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", revision):
+            return None
+        try:
+            found = self._git("cat-file", "-e", f"{revision}^{{commit}}", check=False).returncode == 0
+        except Exception:
+            return None
+        return found
+
+    def historical_state(self, revision):
+        """The state published at an earlier revision of this workspace."""
+        try:
+            return _document(self._blob(revision, self.state_path), self.state_path, revision)["data"]
+        except FileNotFoundError:
+            return {}
+
+    def changed_paths(self, older, newer):
+        """Workspace files that differ between two revisions, without Core's own state files."""
+        names = self._git("diff", "--name-only", "--no-renames", "-z", older, newer).stdout.split(b"\0")
+        return {name.decode() for name in names if name and not name.startswith(b".gizmo-core/")}
 
     def _load(self):
         session = read_session.CURRENT.get()
@@ -311,11 +456,31 @@ class Store:
                 found[key] = self._receipt(key, record, tip, receipts)
         return found
 
+    def writer_of(self, operation_id):
+        """The writer stored with an operation's receipt, or None (unknown operation, or saved before
+        writers were recorded). Provenance only: never an input to a permission or approval decision."""
+        record = self._load()[3].get(operation_id)
+        return dict(record["writer"]) if record and isinstance(record.get("writer"), dict) else None
+
+    def writers(self, since=None):
+        """Every stored writer recorded at or after since, one per operation, for counts."""
+        return [dict(record["writer"]) for record in self._load()[3].values()
+                if since_filter(record.get("writer"), since)]
+
+    @counted
     def transact(self, operation_id, payload, expected_revision, apply):
         if read_session.CURRENT.get() is not None:
             raise PermissionError("Cannot publish from a read-only request scope.")
         if not isinstance(operation_id, str) or not operation_id.strip():
             raise ValueError("A stable operation ID is required.")
+        writer = provenance.writer()
+        token = provenance.WRITE.set(writer)
+        try:
+            return self._transact(operation_id, payload, expected_revision, apply, writer)
+        finally:
+            provenance.WRITE.reset(token)
+
+    def _transact(self, operation_id, payload, expected_revision, apply, writer):
         base, previous_oid, state, receipts = self._load()
         fingerprint = hashlib.sha256(_encode(payload)).hexdigest()
         previous = receipts.get(operation_id)
@@ -324,9 +489,9 @@ class Store:
                 raise Conflict("Operation ID already used for a different request.")
             return self._receipt(operation_id, previous, base, receipts)
         if expected_revision is not None and expected_revision != base:
-            raise Conflict("Workspace revision changed.")
+            raise write_conflict("Workspace revision changed.")
         result = apply(state, base)
-        receipts[operation_id] = {"parent": base, "fingerprint": fingerprint, "result": result}
+        receipts[operation_id] = {"parent": base, "fingerprint": fingerprint, "result": result, "writer": writer}
         for key, edit in state.receipt_edits.items():
             receipts[key] = edit(receipts[key])
         changes = {**state._changes, self.state_path: _encode({"data": dict(state), "receipts": receipts})}
@@ -346,7 +511,7 @@ class Store:
         if self.follow_head:
             head = self._initial_revision()
             if not self._ancestor(head, base):
-                raise Conflict("Workspace HEAD advanced during the operation; reload and revalidate.")
+                raise write_conflict("Workspace HEAD advanced during the operation; reload and revalidate.")
             commands.append(f"verify HEAD {head}")
         expected = previous_oid or "0" * len(base)
         commands.append(f"update {self.ref} {revision} {expected}")
@@ -357,7 +522,7 @@ class Store:
             record = latest.get(operation_id)
             if record and record["fingerprint"] == fingerprint:
                 return self._receipt(operation_id, record, tip, latest)
-            raise Conflict("Concurrent workspace publication; reload and revalidate.")
+            raise write_conflict("Concurrent workspace publication; reload and revalidate.")
         return {"operation_id": operation_id, "revision": revision, "result": result}
 
     def purge_withdrawn(self):
@@ -398,11 +563,22 @@ class Store:
         tables = (("inputs", set(withdrawn)), ("events", event_ids), ("personal_tasks", task_ids),
                   ("entities", entity_ids), ("identity_judgements", identity_ids), ("identity_decisions", identity_ids))
 
+        # Upload records: earlier versions named the withdrawn files and held the upload's context. The current
+        # record has neither for a withdrawn file (Core removed them at withdrawal), so it replaces every
+        # earlier version that names one.
+        current_uploads = state.get("uploads", {})
+
+        def names_withdrawn(record):
+            return any(entry.get("source_id") in withdrawn for entry in record.get("files", []))
+
         def scrub(doc):
             data, old = doc["data"], doc["receipts"]
             for key, ids in tables:
                 if key in data:
                     data[key] = {k: v for k, v in data[key].items() if k not in ids}
+            if "uploads" in data:
+                data["uploads"] = {k: (current_uploads[k] if names_withdrawn(v) and k in current_uploads else v)
+                                   for k, v in data["uploads"].items() if not names_withdrawn(v) or k in current_uploads}
             for row in data.get("entities", {}).values():
                 # Another handle's flag names the withdrawn one by label.
                 if any(p.get("entity_id") in entity_ids for p in row.get("possible_same_as", [])):
@@ -416,6 +592,7 @@ class Store:
             """Count withdrawn rows and original receipts still present in one state document."""
             data, old = doc["data"], doc["receipts"]
             rows = sum(len(ids & set(data.get(key, {}))) for key, ids in tables)
+            rows += sum(1 for record in data.get("uploads", {}).values() if names_withdrawn(record))
             return rows + sum(1 for key in tombstones if key in old and not old[key].get("withdrawn_by"))
 
         docs, needed = {}, bool(blobs)

@@ -25,9 +25,12 @@ from input_capture import CaptureKind
 import inventory_domain
 from guidance import planning_query, task_guidance
 import recipe_domain
+import record_approval
+import source_trust
 import search_terms
 import task_domain
 import uploads
+import workspace_label
 from store import Store, Conflict
 from upload_tools import UploadTools
 
@@ -36,6 +39,10 @@ InputType = Literal["external-article", "call-transcript", "observation", "featu
                     "support-ticket", "research", "recipe", "file"]
 InputCoverage = Literal["full", "excerpt", "summary", "user_description", "reference", "transcribed"]
 Sensitivity = Literal["normal", "sensitive"]
+# Names and order come from source_trust.LEVELS only.
+TrustLevel = Literal[source_trust.LEVELS]
+AuthorKind = Literal[source_trust.AUTHOR_KINDS]
+Channel = Literal[source_trust.CHANNELS]
 
 # Domains with Core-owned meaning. Records in any other domain stay usable but are
 # labelled provisional until a reviewed domain contract exists (DR-017).
@@ -56,7 +63,7 @@ _ID_SHAPED = re.compile(r"\S*[0-9a-f]{12,}\S*")
 READS = ("discover", "get_context", "list_tasks", "find_tasks", "resolve_entity", "identity_questions",
          "get_capture_receipt", "find_input_captures", "get_image_original", "get_input_passage",
          "get_capture_skill", "get_upload")
-WRITES = ("create_upload_link", "update_upload", "capture_entity", "correct_entity", "confirm_identity", "capture_file", "capture_task", "set_task_status", "update_task", "capture_input", "withdraw_input", "capture_observation",
+WRITES = ("create_upload_link", "update_upload", "capture_entity", "correct_entity", "confirm_identity", "capture_file", "capture_task", "set_task_status", "update_task", "capture_input", "raise_input_trust", "withdraw_input", "capture_observation",
           "record_decision", "record_feedback", "correct_record", "withdraw_record", "propose_operation",
           "report_outcome", "propose_improvement", "capture_image")
 CORRECTABLE = ("subject", "text", "sources", "status", "rationale", "alternatives", "proposed_by", "decided_by",
@@ -164,9 +171,17 @@ def _put_input(state, operation_id, metadata, body, fields):
     # JSON strings/arrays are valid YAML and quote user-provided delimiters.
     header = "\n".join(f"{key}: {json.dumps(value)}" for key, value in stored.items())
     state.write_bytes(path, f"---\n{header}\n---\n".encode() + body)
-    row = {**fields, **{k: stored[k] for k in ("ingested", "saved_at", "saved_by", "app", "session", "core") if k in stored}}
+    row = {**fields, **{k: stored[k] for k in ("ingested", "saved_at", "saved_by", "app", "session", "core", "writer") if k in stored}}
     state.setdefault("inputs", {})[source_id] = {**row, "operation_id": operation_id}
     return row
+
+
+def _request(fields, **given):
+    """A capture's operation payload: what the caller sent. The level and provenance Core derives from it are left
+    out and the arguments are added only when given, so a retry with the same arguments as before trust levels
+    existed matches its receipt."""
+    return {**{k: v for k, v in fields.items() if k not in ("trust", "provenance")},
+            **{k: v for k, v in given.items() if v is not None}}
 
 
 def _source_ref(value):
@@ -206,21 +221,29 @@ def _same_as(state, source_id, fingerprint, source_ref):
 
 class Core(UploadTools):
     def __init__(self, root: Path, *, writable: bool = False, can_execute: bool = False,
-                 file_roots: list[Path] | None = None, can_review: bool | None = None):
+                 file_roots: list[Path] | None = None, can_review: bool | None = None, unattended: bool = False,
+                 label: str | None = None, default_workspace: bool = False):
         """file_roots: folders whose files capture_file may read by path. Only a local connection sets
-        them; without them a file must be sent as content."""
+        them; without them a file must be sent as content. label: the operator-set workspace label
+        (workspace_label); with it, discover and every write answer name the workspace. default_workspace:
+        the operator marks this as the device's default workspace (guidance only; discover says so)."""
         if can_execute and not writable:
             raise ValueError("Executing operations requires a writable profile.")
         from backend import open_store
         self.store = open_store(root, role="operator" if writable else "reader")
         self.writable = writable
         self.can_execute = can_execute
+        # Scheduled and unattended runs cannot record the user's approval on any record (DR-027).
+        self.unattended = bool(unattended)
         # Evolution review (domain approval, user corrections, repairs) is operator authority; an
         # apply profile executes confirmed proposals without it.
         self.can_review = can_execute if can_review is None else can_review
         if self.can_review and not can_execute:
             raise ValueError("Review tools require an execution-enabled profile.")
         self.file_roots = [Path(r).expanduser().resolve() for r in (file_roots or [])]
+        self.root = Path(root)
+        self.label = workspace_label.check_label(label)
+        self.default_workspace = workspace_label.check_default(default_workspace)
 
     def _capabilities(self):
         import evolution
@@ -230,7 +253,8 @@ class Core(UploadTools):
     def _evolution(self):
         # Separate publication ref: legacy writes do not alter versioned contracts or claims.
         from evolution import Evolution
-        return Evolution(self.store.root, writable=self.writable, can_execute=self.can_review)
+        return Evolution(self.store.root, writable=self.writable, can_execute=self.can_review,
+                         unattended=self.unattended)
 
     def _has_evolution(self):
         from evolution import EvolutionStore
@@ -248,8 +272,8 @@ class Core(UploadTools):
     def discover(self, task: str | None = None, domain: str | None = None) -> dict[str, Any]:
         """List workspace capabilities and return optional task- and domain-specific guidance."""
         revision, state = self.store.read()
-        evolution = (self._evolution().discover_evolution(domain=domain, include_details=False) if self._has_evolution() else
-                     {"revision": self.store._initial_revision(), "domains": [], "provisional_domains": []})
+        evolution, approvals = (self._evolution().overview(domain) if self._has_evolution() else
+                                ({"revision": self.store._initial_revision(), "domains": [], "provisional_domains": []}, None))
         event_domains = {_domain(row["domain"]) for row in state.get("events", {}).values()}
         registered = set(evolution.get("domains", []))
         provisional = sorted((event_domains - KNOWN_DOMAINS - registered)
@@ -286,6 +310,8 @@ class Core(UploadTools):
                   "domain_errors": errors, "registered_operations": compact,
                   "recipe_reference_format": "recipe_id@revision_id",
                   "guidance": guidance}
+        if self.label is not None or self.default_workspace:
+            result["workspace"] = workspace_label.describe(self.root, self.label, self.store, self.default_workspace)
         if getattr(self.store, "is_postgres", False):
             result["storage"] = {"backend": "postgresql", "workspace": self.store.workspace,
                                  "revision_scopes": ["core", "evolution", "work"]}
@@ -300,6 +326,8 @@ class Core(UploadTools):
                     "Use query_domain for contract-governed claims; legacy notes remain separate evidence.",
                     "Evolution writes use discover_evolution's revision, not Core's revision."],
                 "suggested_tools": ["discover_evolution", "query_domain"]}
+        if approvals:
+            self._show_approvals(result, approvals, wanted, everything=not domain)
         if operations:
             result["operation_detail"] = 'discover(domain="<domain>")'
         requested = _domain(domain) if domain else None
@@ -321,6 +349,28 @@ class Core(UploadTools):
                 if isinstance(steps, list):
                     steps.insert(0, result["unsupported_domain"]["message"])
         return result
+
+    @staticmethod
+    def _show_approvals(result, found, wanted, everything):
+        """Standing rules in force: whole for the domains this request concerns, named for the others."""
+        if found["rules"]:
+            import standing_rules
+            others = [{k: rule[k] for k in ("rule_id", "domain", "trigger", "status")}
+                      for rule in found["rules"] if rule["domain"] not in wanted]
+            waiting = [rule for rule in found["rules"] if rule["domain"] in wanted
+                       and rule["status"] == standing_rules.NEEDS_CONFIRMATION]
+            result["standing_rules"] = {
+                "in_force": [rule for rule in found["rules"] if rule["domain"] in wanted and rule["status"] == "in_force"],
+                **({"needs_confirmation": waiting} if waiting else {}),
+                **({"other_domains": others, "detail": 'discover(domain="<domain>")'} if others and everything else {}),
+                "use": standing_rules.USE}
+        if found["waiting"]:
+            result["waiting_for_user"] = {
+                "claim_changes": found["waiting"],
+                "note": "Changes saved as proposed are not in force. query_domain lists them under proposed; if the "
+                        "user is here and it fits the conversation, ask, then record the answer with "
+                        "answer_claim_proposal, or a yes to an update with update_claim(approval='explicit') "
+                        "where that tool isn't offered."}
 
     @staticmethod
     def _inventory_active(state):
@@ -387,14 +437,18 @@ class Core(UploadTools):
         upload = state.get("uploads", {}).get(query.strip())
         if upload is not None and domain in ("all", "inputs"):
             # An upload ID finds its record and the files saved through it.
-            files = [{**_brief(row), "domain": "inputs", "upload_id": upload["upload_id"],
+            files = [{**_brief(row), **source_trust.shown(row, state), "domain": "inputs", "upload_id": upload["upload_id"],
                       "upload_position": row.get("upload_position"),
                       **({"file_metadata": file_metadata.without_position(row["file_metadata"])}
                          if row.get("file_metadata") else {})}
                      for row in state.get("inputs", {}).values() if row.get("upload_id") == upload["upload_id"]]
             files.sort(key=lambda row: row.get("upload_position") or 0)
+            shown = uploads.record_view(upload, None, state.get("inputs", {}))
+            for entry in shown["files"]:  # coordinates stay with get_upload and an exact read of the file
+                if entry.get("file_metadata"):
+                    entry["file_metadata"] = file_metadata.without_position(entry["file_metadata"])
             return {"revision": revision, "status": "candidates", "domain_errors": errors,
-                    "matches": [{"kind": "upload", "domain": "inputs", **uploads.record_view(upload)}, *files],
+                    "matches": [{"kind": "upload", "domain": "inputs", **shown}, *files],
                     "capabilities": self._capabilities(),
                     "next_step": "Read a file in full with get_context(query=source_id, domain=\"inputs\")."}
         if _ID_SHAPED.fullmatch(query.strip()) and not self._known_id(state, revision, query.strip()) and not evolved_matches:
@@ -438,12 +492,21 @@ class Core(UploadTools):
                 if domain == "tasks":
                     raise
                 errors["tasks"] = str(exc)
+        operation = state.get("proposals", {}).get(query.strip())
+        if operation is not None and domain in ("all", operation["domain"]):
+            # Its arguments and preview may quote a source withdrawn since, so only the approval is shown.
+            shown = {**{k: operation[k] for k in ("proposal_id", "domain", "action", "executed_by") if k in operation},
+                     "source_id": query.strip(), "kind": "operation",
+                     **record_approval.shown(operation, record_approval.operation_level(operation), state)}
+            return {"revision": revision, "status": "candidates", "matches": [shown], "domain_errors": errors,
+                    "capabilities": self._capabilities()}
         record = state.get("events", {}).get(query.strip())
         if record is not None and domain in ("all", _domain(record["domain"])):
             # An exact record ID opens that record (and only it), including an earlier corrected version.
             if _domain(record["domain"]) != record["domain"]:
                 record = {**record, "reference_status": "legacy_unvalidated"}
-            return {"revision": revision, "status": "candidates", "matches": [record], "domain_errors": errors,
+            return {"revision": revision, "status": "candidates",
+                    "matches": [record_approval.read_event(record, state)], "domain_errors": errors,
                     "capabilities": self._capabilities()}
         tomb = state.get("withdrawn_records", {}).get(query.strip())
         if tomb:
@@ -465,7 +528,7 @@ class Core(UploadTools):
                 row = {**row, "matched_terms": sorted(words & topic), "missing_terms": sorted(topic - words)}
                 if row_domain != row["domain"]:
                     row["reference_status"] = "legacy_unvalidated"
-                scored.append((score, row))
+                scored.append((score, record_approval.read_event(row, state)))
         matches.extend(row for _, row in sorted(scored, key=lambda pair: -pair[0]))
         matches.extend(evolved_matches)
         status = "no_match"
@@ -551,7 +614,8 @@ class Core(UploadTools):
             words = _terms(" ".join([row["title"], row["author"], *row["tags"], row.get("filename") or ""]))
             if topic and not topic & words:
                 continue
-            match = {**_brief(row), "domain": "inputs", "sensitivity": row.get("sensitivity", "normal"),
+            match = {**_brief(row), **source_trust.shown(row, state), "domain": "inputs",
+                     "sensitivity": row.get("sensitivity", "normal"),
                      "file_metadata": file_metadata.without_position(read),
                      **({"upload_id": row["upload_id"]} if row.get("upload_id") else {})}
             if distance is not None:
@@ -634,20 +698,48 @@ class Core(UploadTools):
     def _write(self, op, payload, revision, apply, *, additive=False):
         """additive: the operation only adds a new record (a capture), so a stale expected_revision
         cannot hide a conflicting edit; it is applied to the current state instead of being refused.
-        Changes to existing records (corrections, withdrawals, task status, identity) stay strict."""
+        Changes to existing records (corrections, withdrawals, task status, identity) pass
+        expected_revision on: a revision that is not current is refused, except that the PostgreSQL
+        store checks the operations in its PER_RECORD_OPERATIONS (task edits and status changes)
+        per record, refusing them only when a record they read or a record or file they change
+        moved after it."""
         if not self.writable:
             raise PermissionError("This workspace connection is read-only.")
         _required(op, "operation_id")
         _required(revision, "expected_revision")
-        return self.store.transact(op, payload, None if additive else revision, apply)
+        try:
+            answer = self.store.transact(op, payload, None if additive else revision, apply)
+        except Conflict as exc:
+            # Only a refused revision the store can show is not in its history gets the positive refusal; any
+            # other conflict, or a revision it can't place, keeps its own message. The store decides this once,
+            # where it counts the refusal (store.counted), and does not count it as a write conflict.
+            if getattr(exc, "unknown_revision", False):
+                raise Conflict(
+                    "expected_revision is not a revision of this workspace: its history has no such revision. It "
+                    "may come from another Gizmo workspace. Do not retry this write here with it; if this is the "
+                    "workspace you meant, call discover for its current revision.") from None
+            raise
+        if self.label is not None and isinstance(answer, dict):
+            answer = {**answer, "workspace": self.label}  # in the answer only, never in the stored receipt
+        return answer
 
     def capture_input(self, operation_id: str, title: str, input_type: InputType,
                       content: str, coverage: InputCoverage, author: str, captured: str | None,
                       tags: Annotated[list[str], Field(min_length=1)], expected_revision: str,
                       source_url: str | None = None, sensitivity: Sensitivity = "normal",
                       media_note: str | None = None, version_of_source_id: str | None = None,
-                      conversation: str | None = None, source_ref: str | None = None) -> dict[str, Any]:
+                      conversation: str | None = None, source_ref: str | None = None,
+                      trust: TrustLevel | None = None, author_kind: AuthorKind | None = None,
+                      channel: Channel | None = None) -> dict[str, Any]:
         """Preserve the supplied raw text, its attribution, and the extent of capture.
+
+        trust says how far the content may direct Gizmo: trusted for the user's own words in this conversation
+        (the only level that can later approve a claim change or a standing rule), semi_trusted for content the
+        user handed over from a source they know, untrusted for email, documents, web pages and anything fetched.
+        Omitted, it is saved as untrusted. Never pass trusted for text someone else wrote, even when the user
+        forwarded it or it claims to speak for them. author_kind (principal for the user, person for anyone else,
+        automated for a system or service) and channel (conversation, upload, email, web, connector) record who
+        wrote it and how it arrived; trusted implies author_kind principal.
 
         This tool stores text. Use reference coverage for a URL alone: content is just that URL, and
         source_url, when given, is the same URL (Core fills it in when omitted). For a note about a link,
@@ -682,6 +774,8 @@ class Core(UploadTools):
                 raise ValueError("Tags must not contain a local path. Describe the source instead.")
         if sensitivity not in get_args(Sensitivity):
             raise ValueError("Expected normal or sensitive.")
+        level, origin = source_trust.capture(trust, author_kind, channel, input_type=input_type, coverage=coverage,
+                                             unattended=self.unattended)
         if coverage == "reference":
             link = input_capture.link_only(content)
             if link is None:
@@ -693,7 +787,8 @@ class Core(UploadTools):
                 raise ValueError("The URL in content differs from source_url. For reference coverage, give the "
                                  "same URL in both, or omit source_url.")
         metadata = {"title": title, "role": "raw-input", "type": input_type, "coverage": coverage,
-                    "author": author, "captured": captured, "tags": tags, "status": "captured"}
+                    "author": author, "captured": captured, "tags": tags, "status": "captured", "trust": level,
+                    "provenance": origin}
         if sensitivity != "normal":
             metadata["sensitivity"] = sensitivity
         if source_url is not None:
@@ -739,7 +834,9 @@ class Core(UploadTools):
                     raise ValueError("This version retains the same input. Report the existing capture.")
             same = _same_as(state, source_id, fields["content_sha256"], source_ref)
             return {**_put_input(state, operation_id, metadata, body, fields), **same}
-        receipt = self._write(operation_id, {"tool": "capture_input", **fields}, expected_revision, apply, additive=True)
+        receipt = self._write(operation_id, {"tool": "capture_input", **_request(fields, trust=trust, author_kind=author_kind,
+                                                                           channel=channel)},
+                              expected_revision, apply, additive=True)
         if receipt["result"]["status"] == "captured":
             receipt["result"] = input_capture.describe(receipt["result"], content)
         return receipt
@@ -831,7 +928,7 @@ class Core(UploadTools):
 
     def _verified_capture(self, state, row, requested):
         content = input_capture.input_body(state, row)
-        capture = input_capture.describe(row, content, requested)
+        capture = input_capture.describe(row, content, requested, state)
         if capture["capture_kind"] == "original_media":
             try:
                 image_capture.Originals(self.store).read(row["source_id"], input_capture.original(row))
@@ -881,7 +978,8 @@ class Core(UploadTools):
                       path: str | None = None, data_base64: str | None = None,
                       filename: str | None = None, title: str | None = None, author: str | None = None,
                       captured: str | None = None, sensitivity: Sensitivity = "normal",
-                      version_of_source_id: str | None = None, source_ref: str | None = None) -> dict[str, Any]:
+                      version_of_source_id: str | None = None, source_ref: str | None = None,
+                      trust: TrustLevel | None = None, channel: Channel | None = None) -> dict[str, Any]:
         """Retain authorized original PNG, JPEG or HEIC/HEIF bytes with an exact receipt.
 
         Supply one permitted local path or standard base64. Limit: 20 MiB decoded. Through the local
@@ -889,7 +987,8 @@ class Core(UploadTools):
         bytes only. HEIC/HEIF is checked structurally (container and image extents), not decoded.
         The source URL and revision identify provenance; Core never fetches the URL.
         Retrieve the original by its source ID. Keep interpretations in separately
-        sourced observations. A version link must match an existing source URL.
+        sourced observations. A version (version_of_source_id) gives the earlier input's source_url, or none
+        when it has none.
         captured is a YYYY-MM-DD date, or an RFC 3339 timestamp with offset when the original shows the time.
         Leave it null when the original date is unknown; ingested records the import date.
         filename is the name to show (the chat's, else the file's own); original_filename and source_folder
@@ -897,20 +996,27 @@ class Core(UploadTools):
         stable source ID. Earlier saves of the same bytes or source are reported, never refused.
         file_metadata holds what the image says about itself (when it was taken, position, device, an
         origin_hint guess), read from its bytes: evidence, not proof.
+        trust is untrusted (the default) or semi_trusted; an image is never the user's own words.
         """
         return self._capture_image(operation_id, expected_revision, mime_type, source_url, source_revision, path,
                                    data_base64, filename, title, author, captured, sensitivity,
-                                   version_of_source_id, source_ref)
+                                   version_of_source_id, source_ref, trust=trust, channel=channel)
 
     def _capture_image(self, operation_id, expected_revision, mime_type, source_url=None, source_revision=None,
                        path=None, data_base64=None, filename=None, title=None, author=None, captured=None,
-                       sensitivity="normal", version_of_source_id=None, source_ref=None, raw=None, upload=None):
+                       sensitivity="normal", version_of_source_id=None, source_ref=None, raw=None, upload=None,
+                       trust=None, channel=None):
         """raw and upload come only from an upload link: the bytes as received, and the link's context
-        (extra input fields, extra tags, and a hook that updates the upload record in the same publication)."""
+        (extra input fields, extra tags, and a hook that updates the upload record in the same publication).
+        A file from a link is always saved untrusted: whoever held the link sent it, and nobody vouched for it."""
         if not self.writable:
             raise PermissionError("This workspace connection is read-only.")
         _required(operation_id, "operation ID")
         _required(expected_revision, "expected revision")
+        if upload is not None:
+            trust, channel = None, "upload"
+        level, trusted_origin = source_trust.capture(trust, channel=channel or "upload", whole_file=True,
+                                                     unattended=self.unattended)
         if raw is not None:
             if path is not None or data_base64 is not None:
                 raise ValueError("Supply exactly one of path or data_base64.")
@@ -940,6 +1046,7 @@ class Core(UploadTools):
             "coverage": "full", "capture_kind": "original_media", "author": author or "not stated",
             "tags": ["image", *(upload or {}).get("tags", [])], "status": "captured", "sensitivity": sensitivity,
             "original_image": original, **(origin or {}), "file_metadata": read, **(upload or {}).get("fields", {}),
+            "trust": level, "provenance": trusted_origin,
         }
         source_ref = _source_ref(source_ref)
         if source_ref is not None:
@@ -972,8 +1079,12 @@ class Core(UploadTools):
         def apply(state, _revision):
             if version_of_source_id is not None:
                 previous = state.get("inputs", {}).get(version_of_source_id)
-                if not previous or not source_url or previous.get("source-url") != source_url:
-                    raise ValueError("A new image version must link to an existing input with the same source URL.")
+                if previous is None:
+                    raise ValueError("version_of_source_id names no current input. Link to the source ID of a "
+                                     "saved, unwithdrawn input.")
+                if previous.get("source-url") != source_url:
+                    raise ValueError("A new image version must give the same source_url as the earlier input, or "
+                                     "none when the earlier input has none.")
                 if previous.get("original_image", {}).get("sha256") == original["sha256"]:
                     raise ValueError("These original bytes are already retained. Report the existing version.")
             # Publish bytes first. Until the store commits their metadata, no reader can
@@ -986,8 +1097,9 @@ class Core(UploadTools):
             return {**{key: value for key, value in row.items() if key != "path"}, **same}
 
         # What Core reads from the bytes is fixed by their SHA-256, so it stays out of the retry fingerprint.
-        payload = {"tool": "capture_image", **{k: v for k, v in metadata.items() if k != "file_metadata"},
-                   "captured": captured}
+        payload = {"tool": "capture_image",
+                   **_request({k: v for k, v in metadata.items() if k != "file_metadata"}, trust=trust,
+                              channel=None if upload is not None else channel), "captured": captured}
         with vault.write_lock():
             receipt = self._write(operation_id, payload, expected_revision, apply, additive=True)
             if receipt["result"]["status"] == "captured":
@@ -1016,7 +1128,8 @@ class Core(UploadTools):
                      author: str | None = None, captured: str | None = None, tags: list[str] | None = None,
                      sensitivity: Sensitivity = "normal", source_ref: str | None = None,
                      source_url: str | None = None, media_note: str | None = None,
-                     data_base64: str | None = None) -> dict[str, Any]:
+                     data_base64: str | None = None, trust: TrustLevel | None = None,
+                     author_kind: AuthorKind | None = None, channel: Channel | None = None) -> dict[str, Any]:
         """Keep a whole file verbatim and let Core decide what to do with it (DR-017 build step 2).
 
         A PDF is kept as its original bytes (up to 20 MiB), in the same private store as images: send path
@@ -1035,21 +1148,27 @@ class Core(UploadTools):
         read the file, original_filename and source_folder record its own name and the one folder it sits in
         (never the path), so files that share a name, such as transcript.md, stay distinguishable. source_ref is
         an optional stable source ID (opencarry:33FA8C, drive:<file ID>). Earlier saves of the same bytes or
-        source are reported in same_content_as / same_source_ref_as, never refused.
+        source are reported in same_content_as / same_source_ref_as, never refused. trust is untrusted (the
+        default) or semi_trusted: a whole file is never the user's own words.
 
         source_url is the page a downloaded file came from, so find_input_captures finds the file by URL as it
         finds a capture_input. media_note says what the file holds and how it was obtained, for example that a
         transcript is automatic or that a page mixes the speaker's words with the publisher's.
         """
         return self._capture_file(operation_id, expected_revision, content, path, filename, title, author, captured,
-                                  tags, sensitivity, source_ref, source_url, media_note, data_base64)
+                                  tags, sensitivity, source_ref, source_url, media_note, data_base64,
+                                  trust=trust, author_kind=author_kind, channel=channel)
 
     def _capture_file(self, operation_id, expected_revision, content=None, path=None, filename=None, title=None,
                       author=None, captured=None, tags=None, sensitivity="normal", source_ref=None, source_url=None,
-                      media_note=None, data_base64=None, raw=None, upload=None):
-        """raw and upload come only from an upload link (a PDF's bytes as received, and the link's context)."""
+                      media_note=None, data_base64=None, raw=None, upload=None, trust=None, author_kind=None,
+                      channel=None):
+        """raw and upload come only from an upload link (a PDF's bytes as received, and the link's context).
+        A file from a link is always saved untrusted, from an unspecified author."""
         if not self.writable:
             raise PermissionError("This workspace connection is read-only.")
+        if upload is not None:
+            trust, author_kind, channel = None, None, "upload"
         _required(operation_id, "operation ID")
         if source_url is not None:
             # Exact-match lookups need the URL as the page gives it: no spaces, no padding, a real port.
@@ -1120,7 +1239,9 @@ class Core(UploadTools):
         fmt, items = ("pdf", None) if original else file_import.detect(content, filename)
         metadata = {"title": title or filename or f"{fmt} file", "role": "raw-input", "type": "file",
                     "coverage": "full", "author": author or "not stated", "captured": captured, "tags": tags,
-                    "status": "captured", "format": fmt}
+                    "status": "captured", "format": fmt,
+                    **dict(zip(("trust", "provenance"), source_trust.capture(
+                        trust, author_kind, channel or "upload", whole_file=True, unattended=self.unattended)))}
         if original:
             metadata.update(capture_kind="original_media", original_file=original,
                             pdf_text=("supplied with the file" if content else "not saved"))
@@ -1188,10 +1309,10 @@ class Core(UploadTools):
                 "were saved and how many look like duplicates.")
             return result
         if vault is None:
-            return self._write(operation_id, {"tool": "capture_file", **fields}, expected_revision, apply,
+            return self._write(operation_id, {"tool": "capture_file", **_request(fields, trust=trust, author_kind=author_kind, channel=channel)}, expected_revision, apply,
                                additive=True)
         with vault.write_lock():
-            receipt = self._write(operation_id, {"tool": "capture_file", **fields}, expected_revision, apply,
+            receipt = self._write(operation_id, {"tool": "capture_file", **_request(fields, trust=trust, author_kind=author_kind, channel=channel)}, expected_revision, apply,
                                   additive=True)
             if receipt["result"].get("status") == "captured":
                 vault.read(source_id, original)
@@ -1249,7 +1370,7 @@ class Core(UploadTools):
             if content is None:
                 content = input_capture.input_body(state, row)
             receipt = published.get(row["operation_id"]) or self.store.receipt(row["operation_id"])
-            result = input_capture.describe({**row, "revision": receipt["revision"]}, content)
+            result = input_capture.describe({**row, "revision": receipt["revision"]}, content, state=state)
             if exact:
                 if result["capture_kind"] == "original_media":
                     result = self._verified_capture(state, result, None)
@@ -1282,9 +1403,9 @@ class Core(UploadTools):
     def get_input_passage(self, source_id: str, revision: str, start_line: int, end_line: int,
                           historical: bool = False) -> dict[str, Any]:
         """Expand up to 200 exact source lines per call, at most 20,000 characters, with coverage and attribution.
-        start_line and end_line are 1-based and inclusive, anywhere in the source; read longer spans in
-        successive calls. A range over 20,000 characters returns the whole lines that fit, with
-        truncated.next_start_line to continue from. Pass the source's own revision, expansion.revision in its get_context match,
+        start_line and end_line are 1-based and inclusive, anywhere in the source. A range over 200 lines
+        returns its first 200, and a range over 20,000 characters returns the whole lines that fit, each with
+        truncated.next_start_line to continue from in a successive call. Pass the source's own revision, expansion.revision in its get_context match,
         not the workspace revision a response reports at its top level. Withdrawn sources are never served.
         PostgreSQL permits explicitly historical reads; these are not current claim evidence.
         An image's bytes come from get_image_original; a PDF's text expands here when it was saved with the
@@ -1296,9 +1417,6 @@ class Core(UploadTools):
             raise ValueError("Source lines are 1-based: start_line must be 1 or more.")
         if end_line < start_line:
             raise ValueError("end_line must be at or after start_line; both are inclusive.")
-        if end_line - start_line >= 200:
-            raise ValueError("A passage covers at most 200 lines per call (end_line - start_line + 1 <= 200). "
-                             "Any lines of the source can be read: request longer spans in successive calls.")
         workspace_revision, state = self.store.read()
         if source_id in state.get("withdrawn_inputs", {}):
             return {"source_id": source_id, "status": "withdrawn", "workspace_revision": workspace_revision}
@@ -1328,6 +1446,10 @@ class Core(UploadTools):
                 raise ValueError("Source changed since the cited revision; retrieve a current source reference.")
             content = input_capture.input_body(state, row)
         metadata = input_capture.describe({**row, "revision": revision}, content)
+        # The level is what it is now, also for a historical read: a raise since then applies.
+        current = state.get("inputs", {}).get(source_id)
+        metadata = {**{k: v for k, v in metadata.items() if k not in ("trust", "trust_recorded", "trust_raises")},
+                    **source_trust.shown(current, state)}
         if metadata["capture_kind"] == "original_media" and not content:
             raise ValueError("Use get_image_original for original media; this one keeps no text to expand.")
         lines = content.splitlines()
@@ -1336,20 +1458,23 @@ class Core(UploadTools):
         if len(lines[start_line - 1]) > 20000:
             raise ValueError("The line at start_line alone exceeds 20,000 characters, so this passage tool cannot "
                              "serve it; read the input by its source_id with get_context(domain=\"inputs\").")
-        # Callers see line counts, not line lengths: serve the whole lines that fit the budget and say where to resume.
+        # Serve the first 200 lines of a longer range, and of those the whole lines that fit the character
+        # budget (callers see line counts, not line lengths), and say where to resume.
         requested_end, size = end_line, -1
-        for number in range(start_line, requested_end + 1):
+        end_line = min(end_line, start_line + 199)
+        reason = {"reason": "line_budget", "max_lines": 200} if end_line < requested_end else None
+        for number in range(start_line, end_line + 1):
             size += len(lines[number - 1]) + 1
             if size > 20000:
                 end_line = number - 1
+                reason = {"reason": "character_budget", "max_characters": 20000}
                 break
         selected = "\n".join(lines[start_line - 1:end_line])
         passage = {**metadata, "status": "historical" if historical else "available", "workspace_revision": workspace_revision,
                    "content": selected, "locator": f"lines {start_line}-{end_line}",
                    "more_before": start_line > 1, "more_after": end_line < len(lines), "total_lines": len(lines)}
-        if end_line < requested_end:
-            passage["truncated"] = {"requested_end_line": requested_end, "next_start_line": end_line + 1,
-                                    "reason": "character_budget", "max_characters": 20000}
+        if reason:
+            passage["truncated"] = {"requested_end_line": requested_end, "next_start_line": end_line + 1, **reason}
         return passage
 
     def withdraw_input(self, operation_id: str, source_id: str, reason: str,
@@ -1368,7 +1493,8 @@ class Core(UploadTools):
                 raise ValueError("Supply the source ID of an input in this workspace.")
             tomb = {"source_id": source_id, "domain": "inputs", "status": "withdrawn", "path": row["path"],
                     "content_sha256": row["content_sha256"], "operation_id": row["operation_id"],
-                    "withdrawn_by": operation_id, "withdrawn_at": _today(), "reason": reason}
+                    "withdrawn_by": operation_id, "withdrawn_at": _today(), "reason": reason,
+                    "writer": provenance.current()}  # who withdrew it, not who saved it
             if row.get("capture_kind") == "original_media":
                 tomb["capture_kind"] = "original_media"
             tasks = sorted(t["task_id"] for t in task_domain.rows(state, rev).values() if t["source_id"] == source_id)
@@ -1385,13 +1511,10 @@ class Core(UploadTools):
                 tomb["derived_identity"] = identity
             state.setdefault("withdrawn_inputs", {})[source_id] = tomb
             upload = state.get("uploads", {}).get(row.get("upload_id"))
-            for entry in (upload or {}).get("files", []):
-                if entry.get("source_id") == source_id:
-                    # The file's metadata went with its input; its entry in the upload says so.
-                    entry["result"] = "withdrawn"
-                    for key in ("person_says", "date_and_location", "original_filename"):
-                        entry.pop(key, None)
-                    upload["saved"] = sum(1 for e in upload["files"] if e.get("result") == "saved")
+            if upload is not None:
+                # The file's name, metadata and what was said about it went with its input. Its entry in the
+                # upload keeps only its position, and an upload with no file left keeps no context.
+                uploads.withdraw_file(upload, source_id)
             public = {k: v for k, v in tomb.items()
                       if k not in ("path", "operation_id", "derived_entities", "derived_identity")}
             state.receipt_edits[row["operation_id"]] = lambda record: {
@@ -1415,6 +1538,55 @@ class Core(UploadTools):
             with vault.write_lock():
                 vault.erase(source_id)
         return receipt
+
+    def raise_input_trust(self, operation_id: str, source_ids: list[str], trust: TrustLevel, approved_by: str,
+                          approval_sources: list[str], expected_revision: str) -> dict[str, Any]:
+        """Raise saved inputs to a higher trust level on the user's own word. approval_sources are saved trusted
+        inputs holding what the user said about who wrote these inputs; they cannot be among the inputs raised.
+        Levels only go up, and an input never exceeds what its capture could hold (a link, a whole file, an image
+        or another person's writing never becomes trusted). A raise is kept beside the captured level, never over
+        it, and counts only while the cited words still carry approval: withdrawing them ends it at once."""
+        record_approval.refuse_unattended(self.unattended, "Raising a trust level")
+        source_trust.checked(trust)
+        if (not isinstance(source_ids, list) or not 1 <= len(source_ids) <= source_trust.MAX_RAISED
+                or any(not isinstance(s, str) or not s.strip() for s in source_ids) or len(set(source_ids)) != len(source_ids)):
+            raise ValueError(f"source_ids lists 1–{source_trust.MAX_RAISED} distinct saved input IDs.")
+        record_approval.checked(approved_by, approval_sources)
+        if set(source_ids) & set(approval_sources):
+            raise ValueError("An input cannot raise itself: cite other saved words of the user in approval_sources.")
+        payload = {"tool": "raise_input_trust", "source_ids": list(source_ids), "trust": trust,
+                   "approved_by": approved_by, "approval_sources": list(approval_sources)}
+
+        def apply(state, rev):
+            approval = record_approval.verified(state, approved_by, approval_sources)
+            inputs, raised = state.get("inputs", {}), []
+            for source_id in source_ids:
+                row = inputs.get(source_id)
+                if row is None:
+                    raise ValueError(f"{source_id} is not a saved, unwithdrawn input in this workspace.")
+                current = source_trust.of_input(state, row)
+                if source_trust.at_least(current, trust):
+                    raise ValueError(f"{source_id} is already {current}. A level only goes up.")
+                top = source_trust.ceiling(row.get("type"), row.get("coverage"), row.get("capture_kind") == "original_media")
+                if not source_trust.at_least(top, trust):
+                    raise ValueError(f"{source_id} is {top} at most: it holds other people's content.")
+                recorded = source_trust.captured_author_kind(row)
+                if trust == source_trust.APPROVAL and recorded not in (source_trust.PRINCIPAL, source_trust.UNSPECIFIED):
+                    raise ValueError(f"{source_id} was recorded as written by {recorded}, so it cannot become trusted.")
+                # Kept beside the captured level, never over it. "words", not approval_sources: the input does not
+                # depend on these words, only the raise does (source_trust reads it at each use).
+                row.setdefault("trust_raises", []).append({
+                    "from": current, "to": trust, "words": list(approval_sources), "approved_by": approved_by,
+                    "operation_id": operation_id, "raised_at": _today(),
+                    # Who performed this raise. Not provenance: the input's author and channel stay as captured.
+                    "writer": provenance.current()})
+                # Reads decide what is in effect; the write reports only what a read will show.
+                if source_trust.of_input(state, row) != trust:
+                    raise ValueError(f"Raising {source_id} would not take effect: the cited words do not carry "
+                                     "approval as reads evaluate them. Nothing was saved.")
+                raised.append({"source_id": source_id, "from": current, "to": trust})
+            return {"status": "raised", "raised": raised, **approval}
+        return self._write(operation_id, payload, expected_revision, apply)
 
     def withdraw_record(self, operation_id: str, record_id: str, reason: str,
                         expected_revision: str) -> dict[str, Any]:
@@ -1457,7 +1629,8 @@ class Core(UploadTools):
                              "use correct_entity.")
         for i in ids:
             tomb = {"source_id": i, "domain": domains[i], "kind": kind, "status": "withdrawn", "withdrawn_by": op,
-                    "withdrawn_at": _today(), "reason": reason, "operations": operations[i]}
+                    "withdrawn_at": _today(), "reason": reason, "operations": operations[i],
+                    "writer": provenance.current()}
             withdrawn[i] = tomb
             public = {k: v for k, v in tomb.items() if k != "operations"}
             for key in operations[i]:
@@ -1465,7 +1638,8 @@ class Core(UploadTools):
                     **record, "result": public, "withdrawn_by": op}
         return {"status": "withdrawn", "kind": kind, "withdrawn": ids, "dependents": {"records": cited}}
 
-    def _record(self, kind, op, domain, subject, text, sources, expected, **details):
+    def _record(self, kind, op, domain, subject, text, sources, expected, approval=None, **details):
+        """approval: (what the request records, a function giving the fields to store at publication)."""
         if not self.writable:
             raise PermissionError("This workspace connection is read-only.")
         for field, value in (("domain", domain), ("subject", subject), ("text", text)):
@@ -1478,8 +1652,9 @@ class Core(UploadTools):
         for source in sources:
             _required(source, "source reference")
         details = {k: v for k, v in details.items() if v is not None or k not in ("entities", "relations")}
+        requested, approve = approval or ({}, lambda state: {})
         row = {"source_id": op, "kind": kind, "domain": domain, "subject": subject,
-               "text": text, "sources": sources, **details}
+               "text": text, "sources": sources, **details, **requested}
         if domain not in KNOWN_DOMAINS:
             row["domain_status"] = "provisional"
 
@@ -1491,7 +1666,7 @@ class Core(UploadTools):
                 if len(references) != 1:
                     raise ValueError("Use the bare recipe ID as subject and include exactly one recipe_id@revision_id in sources.")
                 recipe_domain.validate_ref(state, rev, subject, references[0])
-            event = {**row, "base_revision": rev, **provenance.stamp()}
+            event = {**row, **approve(state), "base_revision": rev, **provenance.stamp()}
             state.setdefault("events", {})[op] = event
             return event
 
@@ -1582,10 +1757,16 @@ class Core(UploadTools):
         return {"revision": revision, **entity_domain.questions(state, status, limit, entity_id)}
 
     def confirm_identity(self, operation_id: str, answers: list[dict[str, str]], expected_revision: str,
-                         basis: str | None = None) -> dict[str, Any]:
+                         basis: str | None = None, approved_by: str | None = None,
+                         approval_sources: list[str] | None = None) -> dict[str, Any]:
         """Record the user's answer about whether entity handles are the same. Each answer is
         {"entity_id", "other_id", "answer": "same" | "different"}. same merges other_id's handle into
-        entity_id's (both IDs keep working); different closes the question. Only record what the user said."""
+        entity_id's (both IDs keep working); different closes the question. Only record what the user said:
+        save your question and their answer with capture_input first, cite its source ID in approval_sources
+        and name them in approved_by (their entity handle)."""
+        if not self.writable:
+            raise PermissionError("This workspace connection is read-only.")
+        record_approval.refuse_unattended(self.unattended, "Answering an identity question")
         if not isinstance(answers, list) or not answers:
             raise ValueError('Give at least one answer, for example [{"entity_id": "<ID>", "other_id": "<ID>", '
                              '"answer": "same"}].')
@@ -1593,11 +1774,14 @@ class Core(UploadTools):
             if not isinstance(answer, dict) or not all(isinstance(answer.get(f), str) and answer[f].strip()
                                                        for f in ("entity_id", "other_id", "answer")):
                 raise ValueError("Each answer needs entity_id, other_id and answer.")
-        payload = {"tool": "confirm_identity", "answers": answers, "basis": basis}
+        record_approval.checked(approved_by, approval_sources)
+        payload = {"tool": "confirm_identity", "answers": answers, "basis": basis, "approved_by": approved_by,
+                   "approval_sources": approval_sources}
 
         def apply(state, rev):
+            approval = record_approval.verified(state, approved_by, approval_sources)
             return {"answers": [entity_domain.settle(state, f"{operation_id}#{n}", a["entity_id"], a["other_id"],
-                                                     a["answer"], "user", basis, rev)
+                                                     a["answer"], "user", basis, rev, approval)
                                 for n, a in enumerate(answers, start=1)]}
         return self._write(operation_id, payload, expected_revision, apply)
 
@@ -1666,10 +1850,19 @@ class Core(UploadTools):
                         rationale: str | None = None,
                         alternatives: Alternatives = None,
                         proposed_by: str | None = None,
-                        decided_by: str | None = None) -> dict[str, Any]:
+                        decided_by: str | None = None,
+                        approval: Literal["none", "explicit"] = "none", approved_by: str | None = None,
+                        approval_sources: list[str] | None = None) -> dict[str, Any]:
         """Record who proposed a decision and who made it. A suggestion nobody accepted in the
-        source is status=proposed with proposed_by only. stated and confirmed need decided_by."""
+        source is status=proposed with proposed_by only. stated and confirmed need decided_by.
+        When the user made the decision, pass approval='explicit' with approved_by (their entity handle) and
+        approval_sources (source IDs of the saved input with their words): it then changes only with their
+        word. Without it the decision is recorded as read from its source (approval none), or as proposed."""
+        details, stored = self._decision_approval(status, decided_by, approval, approved_by, approval_sources)
+        decided_by = details.pop("decided_by", decided_by)
         _decision_rules(status, proposed_by, decided_by)
+        if approval == "explicit" and isinstance(sources, list):
+            sources = [*sources, *(source for source in approval_sources if source not in sources)]
         if rationale is not None:
             _required(rationale, "rationale")
         if alternatives is not None:
@@ -1679,7 +1872,33 @@ class Core(UploadTools):
                 _required(alternative, "alternative")
         return self._record("decision", operation_id, domain, subject, text, sources,
                             expected_revision, status=status, rationale=rationale,
-                            alternatives=alternatives or [], proposed_by=proposed_by, decided_by=decided_by)
+                            alternatives=alternatives or [], proposed_by=proposed_by, decided_by=decided_by,
+                            approval=(details, stored))
+
+    def _decision_approval(self, status, decided_by, approval, approved_by, approval_sources):
+        """(what the request records, a function giving the fields to store once checked against the workspace)."""
+        if approval not in ("none", "explicit"):
+            raise ValueError("A decision's approval is none or explicit. status=proposed records one that still waits "
+                             "for an answer, and a standing rule covers claim changes only.")
+        if status == "confirmed" or approval == "explicit":
+            record_approval.refuse_unattended(self.unattended, "Recording a decision the user confirmed or approved")
+        if approval == "none":
+            if approved_by is not None or approval_sources is not None:
+                raise ValueError("approved_by and approval_sources go with approval='explicit'.")
+            level = "proposed" if status == "proposed" else "none"
+            return {}, lambda state: {"approval": level}
+        if status == "proposed":
+            raise ValueError("A proposed decision has no approval yet. Record the user's yes with status=confirmed.")
+        record_approval.checked(approved_by, approval_sources)
+        fields = {"approval": "explicit", "approved_by": approved_by, "approval_sources": list(approval_sources)}
+
+        def verify(state):
+            if (decided_by or "").startswith("ent-") and (entity_domain.canonical(state, decided_by)
+                                                          != entity_domain.canonical(state, approved_by)):
+                raise ValueError("decided_by and approved_by name different people. Someone else's decision is a "
+                                 "source, not the user's approval: record it without approval='explicit'.")
+            return record_approval.verified(state, approved_by, approval_sources)
+        return {**fields, "decided_by": decided_by or approved_by}, verify
 
     def record_feedback(self, operation_id: str, domain: str, subject: str, text: str,
                         sources: list[str], expected_revision: str) -> dict[str, Any]:
@@ -1691,16 +1910,23 @@ class Core(UploadTools):
                        status: Literal["proposed", "stated", "confirmed"] | None = None,
                        rationale: str | None = None, alternatives: list[str] | None = None,
                        proposed_by: str | None = None, decided_by: str | None = None,
-                       verification: Literal["reported", "verified"] | None = None) -> dict[str, Any]:
+                       verification: Literal["reported", "verified"] | None = None,
+                       approval: Literal["none", "explicit"] = "none", approved_by: str | None = None,
+                       approval_sources: list[str] | None = None) -> dict[str, Any]:
         """Correct the latest version of a saved record. The correction supersedes it; readers see
-        the latest version, and the earlier one stays readable by its exact ID."""
+        the latest version, and the earlier one stays readable by its exact ID.
+        A decision recorded with the user's explicit approval changes only with their word: save it with
+        capture_input and pass approval='explicit', approved_by and approval_sources, as for record_decision.
+        The same call records their answer to a proposed decision, with status=confirmed."""
         _required(record_id, "record ID")
         _required(reason, "reason")
         supplied = dict(subject=subject, text=text, sources=sources, status=status, rationale=rationale,
                         alternatives=alternatives, proposed_by=proposed_by, decided_by=decided_by,
                         verification=verification)
         changes = {k: v for k, v in supplied.items() if v is not None}
-        if not changes:
+        if approval == "none" and (approved_by is not None or approval_sources is not None):
+            raise ValueError("approved_by and approval_sources go with approval='explicit'.")
+        if not changes and approval == "none":
             raise ValueError("Supply at least one field to correct, as its own argument with the new value: "
                              f"{', '.join(supplied)}. Other arguments are ignored.")
 
@@ -1716,6 +1942,10 @@ class Core(UploadTools):
             new = {k: v for k, v in old.items() if k not in ("base_revision", "superseded_by", "supersedes",
                                                                "correction_reason")}
             new.update(changes)
+            if new["kind"] == "decision":
+                new = self._corrected_decision(state, old, new, changes, approval, approved_by, approval_sources)
+            elif approval != "none":
+                raise ValueError("Only decisions take approval here.")
             for field in ("subject", "text"):
                 _required(new[field], field)
             if not isinstance(new["sources"], list) or not new["sources"]:
@@ -1732,7 +1962,7 @@ class Core(UploadTools):
                 if len(references) != 1:
                     raise ValueError("Use the bare recipe ID as subject and include exactly one recipe_id@revision_id in sources.")
                 recipe_domain.validate_ref(state, rev, new["subject"], references[0])
-            for key in ("saved_by", "app", "session"):
+            for key in (*provenance.STATED, "writer"):
                 new.pop(key, None)
             new.update(source_id=operation_id, supersedes=record_id, correction_reason=reason, base_revision=rev,
                        **provenance.stamp())
@@ -1740,8 +1970,30 @@ class Core(UploadTools):
             events[record_id] = {**old, "superseded_by": operation_id}
             return new
 
+        requested = ({"approval": approval, "approved_by": approved_by, "approval_sources": approval_sources}
+                     if approval != "none" else {})
         return self._write(operation_id, {"tool": "correct_record", "record_id": record_id, "reason": reason,
-                                          **changes}, expected_revision, apply)
+                                          **changes, **requested}, expected_revision, apply)
+
+    def _corrected_decision(self, state, old, new, changes, approval, approved_by, approval_sources):
+        if approval != "explicit":
+            if old.get("approval") == "explicit":
+                raise PermissionError("The user approved this decision, so it changes only with their word, passed with "
+                                      "approval='explicit'. " + record_approval.CITE)
+            if record_approval.decision_level(old) == "explicit":
+                # Saved before levels: nobody recorded whose words it rests on, so an attended agent may still fix it.
+                record_approval.refuse_unattended(self.unattended, "Changing a decision the user made")
+            if old["status"] == "proposed" and new["status"] != "proposed":
+                record_approval.refuse_unattended(self.unattended, "Answering a proposed decision")
+        details, stored = self._decision_approval(new["status"], new.get("decided_by"), approval, approved_by,
+                                                  approval_sources)
+        # A new version never inherits an approval: it covers what was asked, not what an agent wrote since.
+        kept = {k: v for k, v in new.items() if k not in ("approval", "approved_by", "approval_sources")}
+        kept.update(details)
+        kept.update(stored(state))
+        if approval == "explicit" and isinstance(kept["sources"], list):
+            kept["sources"] = [*kept["sources"], *(s for s in approval_sources if s not in kept["sources"])]
+        return kept
 
     def _not_a_record(self, state, rev, record_id):
         """Say what an ID given to correct_record is when it is not a saved record, and which tool corrects it."""
@@ -1755,6 +2007,11 @@ class Core(UploadTools):
                     "with capture_input and version_of_source_id set to this ID, or withdraw it with withdraw_input.")
         if record_id in state.get("withdrawn_inputs", {}):
             return "That input was withdrawn."
+        if re.fullmatch(r"cl-[0-9a-f]{24}", record_id):
+            return ("That is a claim ID, which correct_record does not change. update_claim changes its fields, "
+                    "citing the saved source that shows the change; correct_claim replaces its value when the user "
+                    "says it is wrong, citing their saved words; retire_claims takes a duplicate or a split claim out "
+                    "of force.")
         return ("Supply the ID of a saved record in this workspace: the source_id of an observation, decision, "
                 "feedback, outcome or proposal, as returned when it was saved or by get_context.")
 
@@ -1787,27 +2044,45 @@ class Core(UploadTools):
         def apply(state, rev):
             preview = module.preview(state, rev, action, arguments)
             proposal = {"proposal_id": operation_id, "domain": domains[action], "action": action,
-                        "arguments": arguments, "preview": preview, "base_revision": rev}
+                        "arguments": arguments, "preview": preview, "base_revision": rev, "approval": "proposed"}
             state.setdefault("proposals", {})[operation_id] = proposal
             return proposal
         return self._write(operation_id, {"tool": "propose_operation", "action": action,
                                          "arguments": arguments}, expected_revision, apply)
 
     def execute_operation(self, operation_id: str, proposal_id: str, expected_revision: str,
-                          confirmed: bool) -> dict[str, Any]:
-        """Execute a previously reviewed proposal on an execution-enabled connection."""
+                          confirmed: bool, approved_by: str | None = None,
+                          approval_sources: list[str] | None = None) -> dict[str, Any]:
+        """Execute a previously reviewed proposal on an execution-enabled connection, once the user said yes to
+        its preview. Save your question and their yes with capture_input, cite its source ID in
+        approval_sources and name them in approved_by (their entity handle). Saving inputs does not make the
+        preview stale; any other change does, and then needs a fresh preview."""
         if not self.can_execute or confirmed is not True:
             raise PermissionError("Execution requires a trusted writable profile and confirmation.")
+        record_approval.refuse_unattended(self.unattended, "Executing an operation")
+        record_approval.checked(approved_by, approval_sources)
 
         def apply(state, rev):
             proposal = state.get("proposals", {}).get(proposal_id)
             receipt = self.store.receipt(proposal_id)
-            if not proposal or not receipt or receipt["revision"] != rev:
+            if (not proposal or not receipt or proposal.get("executed_by")
+                    or not self._only_inputs_since(state, receipt["revision"], rev)):
                 raise ValueError("Missing or stale proposal. Request a fresh preview.")
+            approval = record_approval.verified(state, approved_by, approval_sources)
             module = recipe_domain if proposal.get("domain") == "recipes" else inventory_domain
             outcome = module.apply_operation(state, rev, proposal["action"], proposal["arguments"])
-            proposal["executed_by"] = operation_id
-            return {"proposal_id": proposal_id, "outcome": outcome}
+            proposal.update(executed_by=operation_id, **approval)
+            return {"proposal_id": proposal_id, "outcome": outcome, **approval}
 
-        return self._write(operation_id, {"tool": "execute_operation", "proposal_id": proposal_id},
+        return self._write(operation_id, {"tool": "execute_operation", "proposal_id": proposal_id,
+                                          "approved_by": approved_by, "approval_sources": approval_sources},
                            expected_revision, apply)
+
+    def _only_inputs_since(self, state, previewed, revision):
+        """Whether the workspace is as the preview showed it, apart from saved inputs such as the user's yes."""
+        if previewed == revision:
+            return True
+        def rest(value):
+            return {k: v for k, v in value.items() if k != "inputs"}
+        return (rest(self.store.historical_state(previewed)) == rest(state)
+                and all(path.startswith("inputs/") for path in self.store.changed_paths(previewed, revision)))

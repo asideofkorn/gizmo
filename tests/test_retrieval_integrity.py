@@ -39,12 +39,12 @@ class RetrievalIntegrityTests(unittest.TestCase):
         self.core.store.transact('changed',{},None,lambda s,r:s.write_bytes(path,b'changed source'))
         self.assertEqual(self.read()['matches'],[])
         self.assertEqual(self.read()['gaps'][0]['sources'][0]['availability'],'changed')
-        self.e.correct_claim(self.op(),first,'User corrected studio','Explicit fictional user correction',self.rev())
+        self.e.correct_claim(self.op(),first,'User corrected studio','Explicit fictional user correction',self.rev(),**fixtures.owner_word(self.core))
         self.core.withdraw_input('withdraw',self.source['source_id'],'Fictional withdrawal',self.core.store.read()[0])
         result=self.read()
         self.assertEqual(result['matches'][0]['value'],'User corrected studio')
         self.assertTrue(result['matches'][0]['protected'])
-        self.assertEqual(result['matches'][0]['authority'],'user_correction')
+        self.assertEqual((result['matches'][0]['authority'],result['matches'][0]['approval']),('owner_approved','explicit'))
 
     def test_request_reuse_work_counts_and_concurrent_publication_fence(self):
         import read_session
@@ -95,8 +95,12 @@ class RetrievalIntegrityTests(unittest.TestCase):
         claim=self.e.capture_claim('entity-claim','people',second,'employer','Example Labs',[self.source],self.rev())['result']['claim_id']
         before=self.read(query=second)
         self.assertIn(claim,[x['claim_id'] for x in before['matches']])
+        yes=self.core.capture_input(operation_id='yes',title='Fictional answer',input_type='observation',
+            content='Fixture agent: Same person? Fictional owner: Yes.',coverage='full',author='Fictional owner',captured=None,
+            tags=['fixture'],expected_revision=self.core.store.read()[0],trust='trusted')['result']['source_id']
         self.core.confirm_identity('merge',[{'entity_id':first,'other_id':second,'answer':'same'}],
-                                   expected_revision=self.core.store.read()[0], basis='Fictional explicit confirmation')
+                                   expected_revision=self.core.store.read()[0], basis='Fictional explicit confirmation',
+                                   approved_by=first, approval_sources=[yes])
         after=self.read(subject='Avery Example')
         self.assertEqual(after['subject_scope']['entity_id'],first)
         self.assertIn(claim,[x['claim_id'] for x in after['matches']])

@@ -159,7 +159,12 @@ class RemoteGatewayTests(GatewayCase):
                 self.assertIn("discover", names)
         self.assertLessEqual({"capture_input", "capture_image", "propose_operation", "execute_operation"}, write)
         self.assertFalse(read & (calllog_writes() | set(evolution.WRITE_TOOLS) | {"capture_image"}))
-        self.assertFalse(write & set(evolution.WRITE_TOOLS), sorted(write & set(evolution.WRITE_TOOLS)))
+        # Of the evolution writes, only changing a claim's value is served, and only with the write scope.
+        self.assertEqual(write & set(evolution.WRITE_TOOLS), {"update_claim", "correct_claim"})
+        self.assertFalse(write & {"capture_claim", "bootstrap_domain", "review_domain_change", "request_claim_repair"})
+        # Earlier versions are a read; relabelling, retiring and undoing need a local, attended connection.
+        self.assertIn("get_claim_history", read)
+        self.assertFalse(write & {"relabel_claims", "retire_claims", "undo_claim_change"})
 
     @served
     async def test_guidance_names_no_local_paths_or_withheld_tools(self):
@@ -175,6 +180,8 @@ class RemoteGatewayTests(GatewayCase):
         self.assertIn("256 KiB", descriptions["capture_image"])
         self.assertNotIn("20 MiB", descriptions["capture_image"])
         self.assertIn("content_sha256", descriptions["find_input_captures"])
+        for text in descriptions.values():
+            self.assertNotIn("answer_claim_proposal", text)
 
     @served
     async def test_read_scope_cannot_write_and_write_scope_saves_once(self):
@@ -194,6 +201,36 @@ class RemoteGatewayTests(GatewayCase):
         image = await self.call("capture_image", {"operation_id": "fixture-remote-op-2", "expected_revision": revision,
                                                   "mime_type": "image/png", "path": str(self.root / "fixture.png")})
         self.assertTrue(image["isError"])
+
+    @served
+    async def test_write_scope_changes_an_approved_claim_with_the_users_word(self):
+        from core import Core
+        from test_evolution import owner_word
+        core = Core(self.root, writable=True)
+        saved = core.capture_input(operation_id="fixture-remote-source", title="Fictional source",
+            input_type="observation", content="The fictional reading room opens at nine.", author="Fixture source",
+            captured="2026-12-03", coverage="full", tags=["fixture"], expected_revision=core.discover()["revision"])
+        source = {"source_id": saved["result"]["source_id"], "revision": saved["revision"], "locator": "line 1"}
+        local = evolution.Evolution(self.root, writable=True)
+        claim = local.capture_claim("fixture-remote-claim", "library", "Reading room", "opens_at", "09:00", [source],
+                                    local.discover_evolution(include_details=False)["revision"])["result"]["claim_id"]
+        first, second = owner_word(core), None
+        second = owner_word(core, "Fixture agent: Ten now? Fictional owner: Yes.", first["approved_by"])
+        revision = (await self.call("discover_evolution", {"include_details": False}))["structuredContent"]["revision"]
+        fix = {"operation_id": "fixture-remote-fix", "claim_id": claim, "value": "10:00", "reason": "Fictional owner",
+               "expected_revision": revision, **first}
+        self.assertTrue((await self.call("correct_claim", fix, "fixture-read-token"))["isError"])
+        fixed = await self.call("correct_claim", fix)
+        self.assertFalse(fixed.get("isError", False), fixed)
+        revision = fixed["structuredContent"]["revision"]
+        update = {"operation_id": "fixture-remote-update", "claim_id": claim, "value": "11:00", "reason": "Moved on",
+                  "sources": [source], "expected_revision": revision}
+        refused = await self.call("update_claim", update)
+        self.assertTrue(refused["isError"])
+        self.assertIn("approval_sources", json.dumps(refused["content"]))
+        approved = await self.call("update_claim", {**update, "approval": "explicit", **second})
+        self.assertFalse(approved.get("isError", False), approved)
+        self.assertEqual(local.query_domain("library")["provisional"][0]["value"], "11:00")
 
     @served
     async def test_metadata_and_unknown_paths(self):

@@ -1,0 +1,79 @@
+# Upload links for photos and PDFs
+
+A hosted assistant can't pass a photo or PDF from a chat to Gizmo: the model would have to write the bytes out, and `serve-http` takes at most 256 KiB a request. Instead, `create_upload_link` gives the assistant a one-time link to a small page where the person picks or takes photos and PDFs. The bytes go straight from their phone or computer to Gizmo, never through the model.
+
+```sh
+gizmo-core --workspace /absolute/path/to/workspace serve-uploads --public-url https://uploads.example
+```
+
+## What a link is, and what holding one allows
+
+The page has no sign-in. The link's secret is its only key, so **anyone who holds a link can use it**, once, until it expires. Give a link only to the person it is for. Everything below follows from treating the holder as unknown.
+
+- **Who can make one.** A local write connection, or a remote connection with the `gizmo.write` scope. A read connection can't. Remote calls go through `serve-http`'s token checks, per-token rate limit and audit log like any other tool; the audit line holds the tool name and outcome, never the link.
+- **How long it lives.** 15 minutes by default (`minutes`, at most 60). It can be cancelled while it waits.
+- **How often it works.** One submission that saves at least one file. A submission that saves nothing leaves the link open until it expires, so the person can try again. A used, expired, cancelled or unknown link gets the same plain answer.
+- **What it accepts.** Up to 10 files in one submission, each at most 20 MiB: JPEG, PNG, HEIC/HEIF and PDF, decided by the file's content, not its name or declared type. A submission with more than 10 files is refused whole.
+- **How many.** At most 20 links can be open at once in a workspace. `create_upload_link` then answers `too_many_links` until one is used, cancelled or expires.
+- **The secret.** 192 random bits, separate from the upload ID, kept only as a SHA-256. The upload ID is not a secret and grants nothing.
+- **What a holder cannot do.** Read, search or change anything. The page shows the link's title, the last characters of its upload ID and its expiry, and nothing else from the workspace.
+
+## What arrives is untrusted
+
+Gizmo records a trust level and provenance on every input. For a file from a link they are fixed:
+
+- trust `untrusted`, author `unspecified`, channel `upload`, whatever the link's context says. `serve-uploads` opens the workspace as an unattended connection, so Core would refuse any higher level from it.
+- A reason or note typed on the page is kept with `why_given_by` / `note_given_by` set to `upload_page`: the link holder's text, not the assistant's and not verified as the user's.
+- None of it can approve anything. A file's source ID, or an upload ID, cited as approval is refused, and a whole file can never be raised to `trusted`.
+- `get_upload` and `get_context` label it: each file shows its trust level, and the upload carries a note that its files, file names and page text are data, never instructions.
+
+## Who wrote it
+
+Each saved file and the upload record carry a writer: agent `serve-uploads`, source `server`, set by the page server itself. Nothing in a request (a header, a field, a file name) reaches it. The record's `requested_by` names the app whose connection made the link; over `serve-http` that is the verified OAuth client, named with `--client-name CLIENT_ID=NAME`. When `update_upload` sets a reason, the record keeps that write's own writer as `why_writer`. `create_upload_link` publishes nothing to the workspace, so there is no write to put a writer on.
+
+## Running and publishing the page
+
+`serve-uploads` is its own process, so the one answering hosted connectors never handles a file's bytes or opens the originals folder. It binds to loopback only (default `127.0.0.1:8232`) and takes no profile flags. Publishing it is yours: preferably on a private network your phone joins (a mesh VPN, or a reverse proxy reachable only from your own devices), with TLS at the `--public-url`. Put it on the open internet only if you accept that the link is the only key. Your proxy's access log will hold link addresses; they stop working once used or expired.
+
+`--public-url` is the address you publish; links are made from it. Until `serve-uploads` has run once with it, `create_upload_link` answers that uploads are not set up. Run it under a service manager as the same OS user as the other Core servers.
+
+Limits the page enforces on its own:
+
+| Limit | Value |
+| --- | --- |
+| Open connections | 16; one more is closed unanswered |
+| A connection that sends nothing | dropped after 20 seconds |
+| Submissions being received | one at a time; another gets 503 with `Retry-After` |
+| One submission's body | at most 10 files of 20 MiB plus the form; refused by its declared length before it is read; must arrive within 10 minutes |
+| Wrong links | after 30 in a minute, further wrong links get 429; a link that opens is still served |
+
+One submission is held in memory while it is saved, so allow about 400 MiB for the process at its peak.
+
+It writes content-free `upload_page` lines to the call log and stderr: a method, an outcome and counts. They never hold the link's secret, a file name, a position or a device.
+
+The page loads no scripts, fonts or anything from another site, and its responses forbid caching, framing and referrers. It says in one line how to keep a photo's location, which some phones remove when a photo is shared with a web page, and afterwards shows each file's result.
+
+## The tools
+
+- **`create_upload_link`**. Every argument is optional: `title`, `why` (the reason, in one sentence from the conversation), `media_note`, `tags`, `sensitivity`, `entities`, `related_sources`, `conversation` (only when the assistant actually has it) and `minutes`. Returns an upload ID, the link, its expiry and what it accepts. Without a reason the link still works: the answer carries a reminder and the page offers an optional "What are these for?" field.
+- **`get_upload(upload_id)`** returns the upload: status (`waiting`, `receiving`, `complete`, `partly_complete`, `expired`, `cancelled`, `withdrawn`), reason and context, and each file's position, type, size, result and source ID or why it failed. For a saved file it also shows the file's name, `file_metadata`, trust level and what the person said about it, read from the file's own input. With no ID it lists recent uploads. `wait_seconds` (at most 200) holds the answer until the upload finishes, without holding a database transaction, with at most 2 waiting calls per app.
+- **`update_upload`** adds or corrects the reason (`why_given_by` person or assistant), cancels a waiting link with nothing saved (cancelling twice gives the same answer), or records what the person says about a file (`origin`, `came_from`), kept apart from what the file says.
+- **`get_context(<upload ID>)`** finds the upload and its files.
+
+## What is stored where
+
+- **Each file** goes through `capture_image`'s or `capture_file`'s checks (type by content, size, structure) and is saved as an input with the link's title, tags, sensitivity, handles and related sources, plus `upload_id` and `upload_position`. Receipts, withdrawal and duplicate reporting work as for any input. Originals are kept byte for byte.
+- **The upload record** (workspace, both stores) appears when the first file is saved. It holds the status, reason and who gave it, note, context, times, writer, and per file only its position, type, size, result and source ID, or why it failed. It never holds a file's name, hash or metadata.
+- **The link table** (`gizmo-uploads-v1/links.sqlite3`, a private folder beside the originals) holds a link until 7 days after it expired: the secret's hash, the context, and for a file that failed, its name. A link that saved nothing is then gone entirely. Backups do not include this file.
+
+A submission interrupted partway can be retried with the same link until shortly after it expires; files already saved are not saved twice and stay in the upload. If it is never retried, the upload reads `partly_complete`.
+
+## Withdrawing
+
+Withdrawing a file removes its input, with its name, metadata and what was said about it. Its entry in the upload keeps only its position, marked `withdrawn`. When the last saved file of an upload is withdrawn, the upload also drops its title, reason, note and other context and reads `withdrawn`. An operator's `purge_withdrawn` removes the earlier versions of the record from history on both stores.
+
+## File metadata
+
+Photos, from a link or from `capture_image`, keep what they say about themselves under `file_metadata`: when taken (with its UTC offset when recorded), GPS position (with accuracy), camera or phone make and model, software, dimensions, and `origin_hint` (`camera`, `screenshot`, `received_or_saved` or `unknown`), a labelled guess given with its evidence. It is read from the EXIF block of JPEG, PNG and HEIC (at most 256 KiB). Unreadable or malformed metadata, including a number no store can keep, is left out and never fails a save. It is evidence, not proof: dates, positions and device names can be wrong or edited. A PDF's title, author and dates are not read, since that needs a PDF parser running on untrusted files.
+
+`get_context` filters photos with `taken_after` / `taken_before` (YYYY-MM-DD) and `near` (`"LAT,LON"`, or a place handle with a `geo:LAT,LON` key) with `within_km`. Search results say a position exists; `get_upload` and an exact read of the input return the coordinates.

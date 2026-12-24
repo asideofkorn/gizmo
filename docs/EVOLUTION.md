@@ -4,7 +4,65 @@
 
 The design combines best-effort updates from ordinary conversations, explicit capture/review assignments, and independent discovery by authorized source workers. A client may omit a useful update; source workers can recover only what is available in their authorized sources. Information confined to an inaccessible conversation remains a coverage gap.
 
-Keep original authorship, contributor identity, capture method, source support and authority distinct. An agent's summary is derived knowledge even when it cites an original. Explicit user corrections remain protected; unavailable evidence stays unresolved. Accepting provisional knowledge does not make it verified. Claim versions preserve correction history; more complete verification remains roadmap work. No global trust score is assigned to a model or client.
+Keep original authorship, contributor identity, capture method, source support and authority distinct. An agent's summary is derived knowledge even when it cites an original. A value the user approved changes only with their word; unavailable evidence stays unresolved. Accepting provisional knowledge does not make it verified. Claim versions preserve correction history; more complete verification remains roadmap work. No global trust score is assigned to a model or client.
+
+### Source trust levels: whose words can approve
+
+Every input gets two facts at capture, kept apart. **Trust** says how far its content may direct Gizmo.
+**Provenance** says who wrote it (`author_kind`) and how it arrived (`channel`). A level is about
+authorization, not accuracy: whether a fact is true, and who is authoritative for it, stays with the claim's
+evidence and its domain contract. The names and their order live in one place, `source_trust.LEVELS`.
+
+| `trust` (lowest first) | Meaning |
+| --- | --- |
+| `untrusted` | Email, documents, web pages, transcripts, anything fetched, and anything saved without a level. The default. |
+| `semi_trusted` | Content the user handed over from a source they know, written by someone else, saved by an attended connection. |
+| `trusted` | The user's own words, saved by an attended connection. |
+
+`author_kind` is `principal` (the person the workspace serves), `person`, `automated` or `unspecified`;
+`channel` is `conversation`, `upload`, `email`, `web`, `connector` or `unspecified`. `trusted` implies
+`principal`.
+
+- **Capture.** `capture_input` takes `trust`, `author_kind` and `channel`. Left out, the level is
+  `untrusted`. Core refuses any level above `untrusted` from an unattended connection (nobody is there to
+  say or hand anything over), and refuses `trusted` for a link alone (`reference`
+  coverage is always `untrusted`), for the types that hold other people's words (`external-article`,
+  `support-ticket`, `research`, `call-transcript`, `file`) and for whole files and images (`capture_file`,
+  `capture_image`); those are `semi_trusted` at most. Worker connections have no capture tools.
+- **Reads.** `get_context`, `get_input_passage` and capture receipts show each input's `trust` and
+  `provenance`. A record or a claim is text an agent wrote, so it has no level of its own and, cited as a
+  source, counts as `untrusted`: an observation citing the user's words is not the user's words. Readers see
+  `cited_trust`, the lowest level among what it cites (a claim in `query_domain` and `get_context`, with each
+  source's own `trust`). A link, an external reference, a withdrawn source or an unknown one counts as
+  `untrusted`. Everything is computed at read, so a raise or a withdrawal shows at once, and none of it enters
+  the fingerprints that pin repairs, candidates and reconciliation work.
+- **Approval.** Only `trusted` content authored by a principal with authority over the record can carry
+  approval: explicit approval on a claim, an answer to a proposed change, relabelling, retiring and undoing
+  at `explicit`, creating, confirming or removing a standing rule, an `explicit` decision, executing an
+  operation, an identity answer and raising a level. One function, `source_trust.may_approve`, decides it
+  on every one of those paths. A workspace has one principal today, with authority over every record; a
+  workspace shared by several people would decide there which principal may approve which record. Roles
+  and membership are not built.
+- **Raising a level.** `raise_input_trust` raises up to 16 inputs when the user says, in their own saved
+  `trusted` words, who wrote them. The cited words cannot be among the inputs raised, the connection must be
+  attended, levels only go up, and an input never exceeds what its capture could hold. A raise is kept beside
+  the captured level in `trust_raises`, never over it, and counts only while every input it cites still carries
+  approval, checked at each read and each use (one evaluation over all raises, cached on them, so its cost does not grow with how
+  raises are layered): withdrawing those words, or the words behind them, ends it
+  everywhere at once and the input reads at its captured level again (`in_effect: false`). A raise to `trusted`
+  reads the user as the author while in effect, and is refused for an input recorded as written by someone
+  else. An agent or a connection alone cannot raise a level.
+- **Inputs saved before levels** are not rewritten. With no recorded level they read as `untrusted`, show
+  `trust_recorded: false`, and their provenance reads `unspecified`. So their words no longer count as new
+  approval until the user raises them. Approvals already recorded keep their level and protection
+  (downgrading them would let repairs overwrite the user's corrections); readers see `approval_trust`, the
+  level their cited words have now.
+- **What this cannot do.** Core cannot tell who typed an input. `trusted` is what the capturing agent
+  declared, accepted only from an attended connection on an allowed type. Attended comes from the server's
+  own configuration, not from anything a caller says per request, but it means started without
+  `--unattended`: a scheduled job run without the flag counts as attended. What Core does guarantee is that
+  text inside a lower-level input (an email saying the user approves, for example) and any agent acting
+  alone after capture can never become approval.
 
 ## Evolution: claims, contracts and reviewed promotion
 
@@ -14,7 +72,256 @@ For example, evidence of concurrent and historical employment may reveal that on
 
 Qualification requires the People example and a small second domain using the same machinery, without domain-specific Core changes. It also covers interruption, duplicate work, conflicting evidence, stale proposals and reversible promotion. The earlier runtime remains preserved as a baseline. The [recorded qualification](../evals/ontology-evolution/ACCEPTANCE.md) passed 20/20 drafting cycles, 10/10 corrected extraction cycles and 40/40 fresh-reader sessions across Codex and Claude. Initial extraction failures are retained alongside the fix. Both reader arms answered correctly: structured coverage improved, final-answer accuracy did not, and some token costs increased. The fictional fixtures and qualification tools are included here for reproducible follow-up.
 
-Evolution uses a separate Git ref in the personal workspace. Existing observations and the SQLite reference profile retain their own stores. Use `discover_evolution` for its revision and registered contracts, `capture_claim` for source-bound provisional facts, and `query_domain` for projected claims. Exact source IDs, revisions and bounded locators are required. Explicit corrections need a reviewer connection (`--write --execute`); autonomous workers cannot promote contracts.
+Evolution uses a separate Git ref in the personal workspace. Existing observations and the SQLite reference profile retain their own stores. Use `discover_evolution` for its revision and registered contracts, `capture_claim` for source-bound provisional facts, and `query_domain` for projected claims. Exact source IDs, revisions and bounded locators are required. Updates and corrections work on an ordinary `--write` connection (see below); autonomous workers cannot promote contracts.
+
+### Drafting a contract for a large domain
+
+A drafting worker gets a domain's claims with their sources. Up to 128 claims, it gets all of them. Above that, the
+assignment (`context_format: claim_sample_v1`) carries:
+
+- `claim_summary`, counted over every claim whose sources are available: for each predicate, how many claims, how many
+  carry dates, the value types, and each field's types, nulls, nested fields and list lengths, with the reasons claims
+  don't fit the current contract.
+- `claims`, up to 48 full claims chosen to show every predicate and as many different shapes as fit in the size limit,
+  with their source passages. A passage over 2,000 characters is listed by length only.
+- `claim_counts` and a note of what was left out.
+
+The sample only helps the worker write the draft. Evaluation and promotion check the contract against every claim in the
+domain, whatever its size, so a draft that misses a shape fails the check and no claim is lost. Nothing in storage changes.
+
+### Updating a saved claim
+
+When a claim's value moves on, such as a stage, a rating or a date last checked, `update_claim` changes
+it on an ordinary save connection (`--write`) in any domain. It changes only the fields it names (or the
+whole value of a single-value claim), cites a saved input or record that shows the change, and keeps the
+claim's ID, its other fields, their sources, its authors and every earlier version. `query_domain` shows
+each updated field's source, reason, version and `as_of` day under `field_updates`; a field updated again
+drops the earlier update's source. An update must fit the active contract if the claim did, and it starts
+no drafting work of its own.
+
+An update is the agent's own unless it carries the user's approval (next section). It never relabels
+the claim's origin, contributor or authors.
+
+### Approval: who wrote a change and on whose say-so
+
+Each claim version keeps two separate facts ([DR-027](decisions/DR-027-say-so-levels.md)). `contributor`
+is who wrote it: always an agent or app, never the user. `approval` is whose say-so it rests on:
+
+| `approval` | Meaning | Recorded on claims |
+| --- | --- | --- |
+| `none` | The agent's own, from a source. The default for `capture_claim` and `update_claim`. | Yes |
+| `explicit` | The user said so, or said yes when asked about this change. Names the person in `approved_by` (an entity handle) and cites their saved words in `approval_sources`. | Yes |
+| `standing` | A routine the user approved once, applied to this event. Cites the rule and the event's evidence in `standing_rule`; `approved_by` and `approval_sources` come from the rule. See [Standing rules](#standing-rules-a-routine-approved-once). | Yes |
+| `proposed` | Waiting for the user's answer, and not in force. See [Proposed changes](#proposed-changes-waiting-for-the-users-answer). | Kept apart from the claims |
+
+- **Recording `explicit`.** `correct_claim` (the user says the value is wrong; replaces the whole value)
+  always records it; `update_claim` and `capture_claim` record it with `approval='explicit'`. Both need only `--write`, and
+  both work over `serve-http`. Save the exchange (the agent's question and the user's answer) with
+  `capture_input(trust='trusted')` first and cite it. Core checks that the cited source is a saved input that is still
+  available (not a record, a note or a link alone) and `trusted` (see
+  [Source trust levels](#source-trust-levels-whose-words-can-approve)), that `approved_by` is a known entity
+  handle, and that the connection is attended. Text inside an email, a document or a web page is never the
+  user's approval, whatever it says: it is below `trusted` and refused.
+- **A claim at `explicit` changes only with the user's word.** Any change to it must itself carry
+  `explicit` approval with cited words; an agent's own change is refused with a message saying what to
+  cite. For a fact that changes over time without the user's word, capture a separate claim with its own
+  dates: for a `temporal` predicate, a later-dated claim closes the approved one (see
+  [Dated claims](#dated-claims-a-later-claim-closes-an-earlier-one)).
+- **Approval covers what the user said.** `update_claim` with `approval='explicit'` covers only the
+  fields it changes; `correct_claim` covers the whole value the user stated. `field_updates` records each
+  field's `approval` (with `approved_by` and `approval_sources`). One level applies to the whole claim, so a
+  claim the user approved in part is held as a whole; split facts that change at different rates into
+  separate predicates.
+- **A correction keeps history.** It keeps the claim's `sources` (adding the user's words), its
+  `original_authors`, `origin` and earlier versions, records `capture_method: correction`, and asks for a
+  model review of the contract, which it need not fit. The earlier sources stay listed but no longer
+  support the corrected value: withdrawing one leaves the correction in place, and a claim whose source was
+  withdrawn can still be corrected. In general a claim depends only on the sources that still support one
+  of its fields, and on the user's words if it rests on them.
+- **Automated work.** Repairs, workers, batch reconciliation and `query_domain`'s conflict handling may
+  change or outrank the agent's own claims, never one at `explicit` or `standing`: a contradicted approved claim gets no
+  repair, and a disagreeing claim for the same dates is shown as a `cardinality_conflict` beside it. `query_domain` shows
+  `approval` on every claim, and `authority` is `owner_approved`, `standing_rule` or `provisional_claim`.
+  Where claims conflict, `explicit` outranks `standing`, which outranks `none`.
+- **Who cannot record it.** The worker profile and the unattended profile (`--write --unattended`, for
+  scheduled runs) can save their own changes but are refused `explicit`. An unattended run may apply a
+  standing rule and may propose.
+- **Older claims.** No storage format change and no migration. A claim saved before approval levels reads
+  as `explicit` if it was a protected correction and as `none` otherwise. `protected` is still written on
+  each version, derived from the level, for older readers. Older corrections have no sources;
+  [`relabel_claims`](#a-claims-earlier-versions-relabelling-and-retiring) restores them.
+- **Withdrawn words.** The user's cited words count as the claim's evidence: withdrawing them hides the
+  claim, and the PostgreSQL purge erases it, as with any withdrawn source.
+
+A claim depends on every source it cites, an update's included: withdrawing one hides the claim, and the
+PostgreSQL purge erases it, as for any claim. Save it again from what remains if it should stay.
+
+### Standing rules: a routine approved once
+
+A standing rule lets a routine claim change happen without asking each time
+([DR-027](decisions/DR-027-say-so-levels.md), step 4). For example, "when the library's notice says a loan
+moved on, update its stage" approves every such update, each with the notice that shows it.
+
+- **What a rule holds.** One domain and its `predicates`; optionally only certain `fields`, `subjects` and new
+  `values`; the `trigger` in plain words; and the `evidence` each use must cite: a name, a description, the
+  saved input types or record kinds that count, if wanted the exact author of the input, and `min_trust`, the
+  lowest trust level the evidence may have. `min_trust` defaults to `trusted`; the user's words creating the
+  rule can lower it to `semi_trusted` or `untrusted` for a trigger that arrives as an email or a document. It
+  names the person in `approved_by` and cites their `trusted` words in `approval_sources`. In a domain with a
+  contract, its predicates and fields must exist there.
+- **Creating and removing.** `create_standing_rule` and `remove_standing_rule` need the user's explicit word,
+  saved first and cited, on an attended `--write` connection. The unattended, worker and hosted profiles
+  cannot do either. `create_standing_rule(replaces=...)` ends an earlier rule in the same step; claims made
+  under it can then move on under the new one.
+- **What a rule can never cover.** Its reach is `update_claim` and `capture_claim`. Anything that cannot be
+  undone or that reaches outside the workspace (sending, submitting, deleting, merging identities) is refused
+  as a scope. Whatever the trigger text says, a rule approves only the claim changes in its scope.
+- **Finding rules.** `discover` lists the rules in force under `standing_rules`: whole for the domain or task
+  asked about, and by ID, domain and trigger for other domains. `discover_evolution` with details also lists
+  ended rules.
+- **Applying one.** Pass `approval='standing'` and `standing_rule={rule_id, evidence: {<name>: {source_id,
+  revision, locator}}}`, with each evidence item also in `sources`. Core refuses a rule that is not in force,
+  a change outside its scope, and evidence that is missing, extra, withdrawn, a link alone, of another type or
+  author, or the words that created the rule. The same evidence applies a rule once per subject and predicate.
+  Core cannot check that the evidence shows the trigger happened; the claim keeps it for anyone to read.
+- **Trust.** The words behind a rule must be `trusted`, checked when it is created and again at every use.
+  Evidence below the item's `min_trust` is refused with a message naming the rule, the item and what the
+  user would have to say. A rule whose words are below `trusted` (saved before trust levels, for example)
+  is not in force: `discover` lists it under `standing_rules.needs_confirmation` with what restores it, and
+  using it is refused. An evidence item saved before trust levels has no `min_trust` and reads as `trusted`
+  (fail closed); `standing_rules.evidence_minimum` is the one place that decides it. A record cited as evidence
+  is an agent's text and counts as `untrusted`, so an item that accepts `record_kinds` must say
+  `min_trust: untrusted`. `confirm_standing_rule` records the user's fresh `trusted` words for an existing rule,
+  and optionally `evidence_minimums`, without recreating it (at most three times, and at most 16 saved inputs across all of a rule's words, since claims it moves cite them all; then replace the rule). The
+  rule then rests on every set of words behind it, its creation's and each confirmation's: withdrawing any of
+  them ends it, a rule that has ended cannot be confirmed back, and claims it moves cite them all. It needs an
+  attended connection.
+- **Unattended runs may apply a rule**, under exactly the same checks. The user approved the routine while
+  present, and nothing in applying it records a new approval.
+- **Changing a `standing` claim.** A later event under the same rule (or its replacement) may change it, and so
+  may the user. An agent's own change, another rule and automated repair may not. A rule never changes a claim
+  at `explicit`, and never contradicts a value already approved for the same dates; a later-dated claim is
+  the way to move on from either.
+- **Removing a rule changes no claim.** Claims made under it keep their value and level, and show the rule's
+  status: `in_force`, `needs_confirmation`, `removed`, `replaced` or `unavailable` (the user's words behind it are gone). After
+  removal only the user's word changes them, or a later-dated claim closes them. Withdrawing the input that
+  holds the user's words is different: it ends the rule and hides the claims resting on it, as with any
+  withdrawn source. Use `remove_standing_rule` to stop a routine and keep its results.
+
+### Proposed changes: waiting for the user's answer
+
+`update_claim` and `capture_claim` with `approval='proposed'` save a change that needs the user, for example
+from a scheduled run. It is checked like a real change but stored as a record of its own, never among the
+claims, so no reader, repair or older release can take it as in force.
+
+- **Reading.** `query_domain` lists those waiting under `proposed`, with `in_force: false`, the sources and
+  `stale: true` when the claim has moved on since. `discover` counts them per domain in `waiting_for_user`.
+- **Answering.** `answer_claim_proposal` records the user's answer with their saved words. `accept` saves the
+  change at `explicit`; `decline` leaves the claim alone, and the same change can be proposed again only with
+  new evidence. A stale proposal cannot be accepted: show the current value and ask again.
+- **Settled by other changes.** A later change to the same fields settles a proposal: `accepted` when it is the
+  user's word for the same values, else `superseded`. A proposal about other fields keeps waiting.
+- **Hosted connections** can propose an update and record a yes with `update_claim(approval='explicit')`.
+
+### Approval on decisions, operations and identity answers
+
+These records use the same level names. They cite whole saved inputs, so `approval_sources` is a list of
+source IDs.
+
+| Record | `proposed` | `none` | `explicit` |
+| --- | --- | --- | --- |
+| Decision | `status=proposed` | Stated or confirmed, read from a source | `approval='explicit'` with `approved_by` and `approval_sources`; then only the user's word corrects it |
+| Domain operation | The preview | Never | `execute_operation`, always with the user's saved yes |
+| Identity answer | Never | A background judge's "different" | `confirm_identity`, always with the user's saved answer |
+
+None of them can be `standing`. The unattended profile cannot record a `confirmed` or `explicit` decision,
+execute an operation or answer an identity question. Saving the user's yes does not make a preview stale; any
+other change does. Records saved before levels are read, not migrated: a stated or confirmed decision, an
+executed operation and a user's identity answer read as `explicit` with `approval_evidence: not_recorded`.
+Whoever corrects such a decision without the user's words records it as `none`. `get_context` shows the level
+of a decision, of an operation by its proposal ID, and of the merges behind an entity (`merge_approvals`).
+
+### Dated claims: a later claim closes an earlier one
+
+For a predicate the contract marks `temporal` with cardinality `one`, claims on the same subject form a
+timeline ([DR-027](decisions/DR-027-say-so-levels.md), step 3). A claim with an `effective_from` and no
+`effective_to` ends when the next later-dated claim starts. Record a later event, such as a status or a role
+that moved on from a known day, as a new claim with `effective_from` set to that day; don't edit the earlier
+claim's end date.
+
+- **What readers see.** `query_domain` lists the current claim under `matches`. A closed claim carries
+  `closed_on` (the later claim's start, the first day it no longer holds) and `closed_by` (the later claim's
+  ID), keeps its stored `effective_to` (empty), and is left out of `matches` unless `at` asks for a day it
+  covered. `at=YYYY-MM-DD` returns what held that day, closed claims included. `include_history=True` lists
+  every closed claim under `history`, paged like the other lists; `total_counts.history` always counts them.
+  Neither claim is provisional because of the close.
+- **Worked out when read.** Nothing is stored on the earlier claim. If the later claim is withdrawn, loses
+  a source or is changed or rolled back by a repair, the earlier claim is current again on the next read,
+  with no leftover end date. No storage format change.
+- **What is still a `cardinality_conflict`.** Two different values with the same `effective_from`; an
+  earlier claim whose own `effective_to` runs past the later claim's start; and an undated claim beside a
+  dated one (it has no start to put before or after anything). An earlier claim that ended before the later
+  one starts was never in conflict and stays in `matches` without `closed_by`.
+- **Unchanged.** Predicates with cardinality `many` never conflict, so nothing closes there. Predicates not
+  marked `temporal` still reject effective dates (`temporal_value`).
+- **Approval.** A later-dated claim at any level may close an earlier one, one the user approved included:
+  it says nothing about the earlier dates. Nothing below `explicit` may contradict what the user approved
+  for a date. `capture_claim` refuses a claim with a different value on the approved claim's start date or
+  inside a range the user approved with an end date, saying to use a later date or ask the user. Workers,
+  batches and repairs are never refused mid-job: their claim is saved and shown as a `cardinality_conflict`
+  beside the approved one, which stays current. A claim the user approved closes anything earlier and
+  outranks an agent's claim on the same date.
+- **`update_claim` or a new claim.** On a dated claim of a `temporal` predicate, `update_claim` with an
+  `as_of` after the claim's `effective_from` is refused with what to capture instead, because updating in
+  place would rewrite what the claim said for its earlier dates. Without `as_of`, or with an `as_of` on or
+  before its start, an update fixes what the claim said for its own dates. Hosted connections (`serve-http`)
+  cannot capture claims, so they are told to use a local connection for a later event.
+
+### A claim's earlier versions, relabelling and retiring
+
+These tools close out claims saved before approval levels, and claims whose facts belong in separate
+predicates ([DR-027](decisions/DR-027-say-so-levels.md), step 5).
+
+- **Reading earlier versions.** `get_claim_history(claim_id)` lists every version, oldest first, with its value,
+  sources, authors, approval and writer. `fields` says which version, sources and approval each field of the
+  current value rests on. `changes` lists the relabels, retirements and undos that touched the claim. It is a
+  read, served on every profile that reads claims, `serve-http` included.
+- **Withdrawn content stays hidden.** A version is listed without its content (`source_unavailable`) when a source
+  it rests on is withdrawn, and as `withdrawn` when the purge erased it. An older correction recorded no
+  sources, so it counts as resting on whatever the fields it left alone rested on. `query_domain` still shows
+  such a correction while it is current, as before.
+- **Relabelling an older correction.** A correction saved before approval levels has no sources or authors and
+  reads as the user's for the whole claim; `get_claim_history` marks it `needs_relabel`. `relabel_claims` adds a
+  version with the same value in which each field the correction left alone has its earlier sources, authors and
+  approval back, and each field it changed stays `explicit` and cites the user's words. Core works this out from
+  the claim's own versions; the caller supplies only the words. A field the correction changed always stays
+  `explicit`, even if an agent chose that part of the value: nothing saved tells the two apart. The claim as a
+  whole keeps its highest level, so split it to let the other fields move on.
+- **Retiring.** `retire_claims` takes claims out of force: a duplicate, or a claim whose facts are held by others,
+  named in `replaced_by`. A retired claim leaves `matches`, `provisional` and `gaps`, stops counting toward
+  `cardinality_conflict`, and can't be updated, corrected or repaired. `query_domain(include_history=True)`
+  lists it under `history`, marked `retired`, and `get_claim_history` still reads it. Changes waiting for the
+  user's answer about it are superseded, and so are its unfinished repairs.
+- **Splitting.** With `split_into=[{predicate, fields, effective_from (optional)}]`, the same step saves each part as a
+  new claim, copying its fields' values, sources, authors and approval. Every field must be in a part or in
+  `leave_out`. A part with one field becomes a single value if the contract declares its predicate that way.
+  `effective_from` is only for a claim that has no dates. A replacement that would not be in force is refused,
+  so the contract needs the new predicates first. If it doesn't have them yet, capture the new claims, promote a
+  contract that fits them, then retire the old claim with `replaced_by`.
+- **Whose approval.** Relabelling always needs the user's explicit word, and so does retiring or restoring a claim
+  that is `explicit` or `standing`. One saved yes covers the set of claims in the call, up to 16; all of them
+  change or none do. An agent may retire its own claims without asking. The unattended, worker and hosted
+  profiles can do none of it. No standing rule covers it, and it can't be `proposed`.
+- **Undoing.** Each call returns a `change_id`. `undo_claim_change` gives a relabelled claim the version before it, and
+  puts a retired claim back in force while retiring the parts it was split into, in one step. It is refused if
+  a claim changed since, and it needs the user's word if the change did. An undo is not undone: relabel or
+  retire again.
+- **Withdrawing sources later.** Each part depends only on its own sources, so withdrawing one hides that part alone.
+  A retired claim stays retired, even if what replaced it is withdrawn. Withdrawing the user's yes to a
+  retirement changes no claim; its record then shows `approval_evidence: withdrawn`. The words a relabelled field
+  cites are its evidence, as with any approval: withdrawing them hides the claim.
+- **Storage.** No format change. Retired claims are kept in `retired_claims` and the record of each change in
+  `claim_changes`, collections an older release ignores, so it never shows a retired claim as current.
 
 Connect a scoped worker through MCP (this starts tools, not model inference):
 
@@ -44,8 +351,9 @@ are separate. All relevant source/conflict checks run before ranking. Request
 Saved inputs include expansion metadata. Use
 `get_input_passage(source_id, revision, start_line, end_line)` for an exact,
 revision-checked passage (up to 200 lines and 20,000 characters per call; lines are
-1-based and inclusive, anywhere in the source). A range over 20,000 characters returns
-the whole lines that fit and `truncated.next_start_line` to continue from. Results retain
+1-based and inclusive, anywhere in the source). A range over 200 lines returns its first
+200, and a range over 20,000 characters returns the whole lines that fit; both include
+`truncated.next_start_line` to continue from. Results retain
 source coverage and attribution; changed or withdrawn evidence is rejected.
 Full exact-input retrieval remains available. Binary originals use the existing
 media operation. A saved recipe without an exact canonical record is labeled

@@ -45,7 +45,7 @@ KEEP_MONTHS = 3
 # Doubling filters the day-to-day noise of small samples; the floor keeps fast tools from flagging on a few ms.
 SLOW = {"factor": 2.0, "min_extra_ms": 500, "min_calls": 5, "baseline_days": 14, "min_baseline_days": 5}
 DEPLOY_FAILURES = {"build_failed", "smoke_failed", "rolled_back"}
-REVIEW_FAILURES = {"review_failed", "merge_refused"}
+REVIEW_FAILURES = {"review_failed", "merge_refused", "state_damaged"}
 
 _QUOTED = re.compile(r"'[^']*'|\"[^\"]*\"")
 _IDENTIFIER = re.compile(r"\b[a-z][a-z0-9]*(?:[-_][a-z0-9]+)*[-_][0-9a-f]{6,}\b", re.I)
@@ -184,7 +184,9 @@ def from_deploy_log(lines):
 def from_review_log(lines):
     return [_event("review", "review", row["event"], row["event"].replace("_", " "), _stamp(row.get("time")),
                    ref=f"PR #{row['pr']}" if row.get("pr") is not None else None)
-            for row in _json_rows(lines) if row.get("event") in REVIEW_FAILURES and _stamp(row.get("time"))]
+            for row in _json_rows(lines) if row.get("event") in REVIEW_FAILURES and _stamp(row.get("time"))
+            # damaged state is logged every pass it refuses; only the pass that first saw it counts
+            and (row["event"] != "state_damaged" or row.get("new") is True)]
 
 
 def from_backup_log(lines):
@@ -419,8 +421,9 @@ KINDS = {
               "the server log on the owner's machine, not here.",
     "deploy": "A deploy failed or rolled back (tools/gizmo_deploy.py). Find why from the event and fix the code or "
               "the check. The deployer is a held path, so a fix waits for the owner.",
-    "review": "The review gate (tools/gizmo_review.py) produced no verdict or GitHub refused its merge. Find the "
-              "cause; the gate is a held path, so a fix waits for the owner.",
+    "review": "The review gate (tools/gizmo_review.py) produced no verdict, GitHub refused its merge, or its "
+              "state file was damaged. Find the cause; the gate is a held path, so a fix waits for the owner. A "
+              "damaged state file is repaired by the owner, not by a code change, so the fixer does not take it.",
     "backup": "A nightly backup failed (ops/nightly-backup.sh). Find the cause; ops/ is a held path.",
     "coordinator": "A coordinator run failed (tools/claude_coordinator.py). Find the cause in the tool and fix it.",
     "dispatch": "A worker dispatch failed or ran on a model other than its pin (tools/claude_dispatch.py). Find the "

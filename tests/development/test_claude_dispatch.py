@@ -149,10 +149,23 @@ class DispatchTests(unittest.TestCase):
         config = dispatch.load_config(self.config())
         env = dispatch.session_env(config, {'PATH': '/bin', 'FICTION_DSN': 'dsn', 'GIZMO_CLAUDE_DISPATCH_ENABLED': '1',
                                             'MAX_MCP_OUTPUT_TOKENS': '5'}, {'EXTRA': 'x'})
-        self.assertEqual(env, {'PATH': '/bin', 'FICTION_DSN': 'dsn', 'MAX_MCP_OUTPUT_TOKENS': '100000', 'EXTRA': 'x'})
+        self.assertEqual(env, {'PATH': '/bin', 'FICTION_DSN': 'dsn', 'MAX_MCP_OUTPUT_TOKENS': '100000', 'EXTRA': 'x',
+                               'ANTHROPIC_DEFAULT_HAIKU_MODEL': config['model']})
         for bad in (24999, 200001, '100000'):
             with self.subTest(tokens=bad), self.assertRaises(SystemExit):
                 dispatch.load_config(self.config(max_mcp_output_tokens=bad))
+
+    def test_background_calls_use_the_pinned_model_whatever_the_parent_exports(self):
+        config = dispatch.load_config(self.config())
+        env = dispatch.session_env(config, {'CLAUDE_CODE_EMIT_TOOL_USE_SUMMARIES': '1', 'ANTHROPIC_SMALL_FAST_MODEL': 'claude-small',
+                                            'ANTHROPIC_DEFAULT_HAIKU_MODEL': 'claude-small'})
+        self.assertEqual(env, {'MAX_MCP_OUTPUT_TOKENS': '100000', 'ANTHROPIC_DEFAULT_HAIKU_MODEL': config['model']})
+
+    def test_a_second_model_beside_the_pin_is_still_a_violation(self):
+        stream = '\n'.join(json.dumps(row) for row in (
+            {'type': 'system', 'subtype': 'init', 'model': 'claude-opus-5-5'},
+            {'type': 'result', 'subtype': 'success', 'modelUsage': {'claude-opus-5-5': {}, 'claude-small': {}}}))
+        self.assertFalse(dispatch.summarize(stream, 'claude-opus-5-5')['model_pin_honoured'])
 
     def test_reported_model_mismatch_is_a_violation(self):
         stream = '\n'.join(json.dumps(row) for row in (
@@ -161,6 +174,29 @@ class DispatchTests(unittest.TestCase):
         self.assertFalse(dispatch.summarize(stream, 'claude-opus-5-5')['model_pin_honoured'])
         ok = stream.replace('claude-other', 'claude-opus-5-5')
         self.assertTrue(dispatch.summarize(ok, 'claude-opus-5-5')['model_pin_honoured'])
+        # Another model in the usage counts even when the session never reported its own.
+        usage_only = json.dumps({'type': 'result', 'subtype': 'success', 'modelUsage': {'claude-other': {}}})
+        self.assertFalse(dispatch.summarize(usage_only, 'claude-opus-5-5')['model_pin_honoured'])
+
+    def test_session_that_never_started_fails_without_a_pin_violation(self):
+        # Claude Code exits before its init event: no model ran, so nothing ran on another model.
+        for stream in ('', 'Error: could not start\n'):
+            with self.subTest(stream=stream):
+                self.assertIsNone(dispatch.summarize(stream, 'claude-opus-5-5')['model_pin_honoured'])
+        ledger = self.root / 'ledger'
+        claude = self.root / 'claude'
+        claude.write_text('#!/bin/sh\necho "could not start" >&2\nexit 1\n')
+        claude.chmod(0o700)
+        env = {**os.environ, 'GIZMO_CLAUDE_DISPATCH_ENABLED': '1', 'FICTION_DSN': 'host=/nonexistent', 'HOME': str(self.root)}
+        env.pop('GIZMO_COORDINATOR_RUN_ID', None)
+        result = subprocess.run([sys.executable, str(Path(dispatch.__file__)), 'run', '--config', str(self.config(claude=str(claude))),
+                                 '--work-id', 'ew-fiction', '--dispatch-id', 'dispatch-unstarted', '--ledger', str(ledger)],
+                                capture_output=True, text=True, env=env)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        record = json.loads((ledger / 'dispatch-unstarted' / 'dispatch.json').read_text())
+        self.assertEqual(record['status'], 'failed', result.stderr)
+        self.assertIsNone(record['model_pin_honoured'])
+        self.assertNotIn('violation', record)
 
 
 class UsageTests(unittest.TestCase):

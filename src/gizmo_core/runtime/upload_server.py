@@ -6,6 +6,12 @@ shows only the link's title, the last characters of its upload ID and its expiry
 and a reason to its own upload and nothing else. Responses forbid caching, framing and referrers, and the page
 loads no scripts, fonts or anything from another site. Log lines carry outcomes and counts only: never the
 secret, a file name, a position or a device.
+
+The page has no sign-in: the link's secret is its only key, so whoever holds a link can use it. What that lets
+them do is bounded here. Connections are capped and time out, so idle or slow ones can't hold the server; a
+body is read only for a link that can take a submission, one at a time, within a deadline; a submission with
+more files than a link takes is refused whole; and a flood of wrong links slows only wrong links. This process
+opens the workspace as an unattended connection, so every file it saves is untrusted whatever a link says.
 """
 from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -14,6 +20,7 @@ import json
 import re
 import sys
 import threading
+import time
 from urllib.parse import urlsplit
 
 import calllog
@@ -25,6 +32,11 @@ import upload_tools
 DEFAULT_PORT = 8232
 MAX_BODY = uploads.MAX_FILES * 20 * 1024 * 1024 + 2 * 1024 * 1024
 FAILED_PER_MINUTE = 30
+MAX_CONNECTIONS = 16      # open connections at once; more are closed unanswered
+HEADER_SECONDS = 20       # a connection that sends nothing for this long is dropped
+BODY_SECONDS = 600        # one submission's whole body must arrive within this
+MAX_PARTS = uploads.MAX_FILES + 8  # form parts read from one submission: the files and a few fields
+AGENT = "serve-uploads"   # the writer recorded on what this process saves, set by the server itself
 LINK_PATH = re.compile(r"/u/([A-Za-z0-9_-]{1,100})\Z")
 REFUSED = ("This upload link can't be used: it was already used, has expired or was cancelled, or isn't a link "
            "Gizmo made. Ask for a new link.")
@@ -61,19 +73,50 @@ def check_public_url(url):
     return url.rstrip("/")
 
 
+class TooManyParts(ValueError):
+    """More form parts than one submission may carry."""
+
+
+def _parts(body, delimiter):
+    """Each part between delimiters, sliced out one at a time so the body is never copied whole."""
+    start = 0 if body.startswith(delimiter[2:]) else None
+    at = len(delimiter) - 2 if start == 0 else body.find(delimiter)
+    if start is None:
+        if at < 0:
+            return
+        at += len(delimiter)
+    count = 0
+    while True:
+        if body[at:at + 2] == b"--":
+            return
+        end = body.find(delimiter, at)
+        if end < 0:
+            raise ValueError("malformed part")
+        count += 1
+        if count > MAX_PARTS:
+            raise TooManyParts("too many parts")
+        yield at, end
+        at = end + len(delimiter)
+
+
 def parse_multipart(content_type, body):
-    """(fields, files) from a multipart/form-data body: files as [(file name, declared type, bytes)]."""
+    """(fields, files) from a multipart/form-data body: files as [(file name, declared type, bytes)].
+    Raises TooManyParts past MAX_PARTS parts or uploads.MAX_FILES files, before copying their bytes."""
     match = re.search(r'boundary="?([^";]{1,200})"?', content_type or "")
     if not (content_type or "").lower().startswith("multipart/form-data") or not match:
         raise ValueError("expected multipart/form-data")
     delimiter = b"\r\n--" + match.group(1).encode("latin-1")
     fields, files = {}, []
-    for part in (b"\r\n" + body).split(delimiter)[1:]:
-        if part.startswith(b"--"):
-            break
-        head, separator, content = part[2:].partition(b"\r\n\r\n")
-        if not separator:
+    for start, end in _parts(body, delimiter):
+        if body[start:start + 2] != b"\r\n":
             raise ValueError("malformed part")
+        split = body.find(b"\r\n\r\n", start + 2, min(end, start + 8192))
+        if split < 0:
+            raise ValueError("malformed part")
+        head = body[start + 2:split]
+        if b"filename=" in head and len(files) >= uploads.MAX_FILES:
+            raise TooManyParts("too many files")
+        content = body[split + 4:end]
         headers = {}
         for line in head.decode("utf-8", "replace").split("\r\n"):
             key, _, value = line.partition(":")
@@ -85,6 +128,8 @@ def parse_multipart(content_type, body):
             continue
         if filename is not None:
             if filename.group(1) or content:
+                if len(files) >= uploads.MAX_FILES:
+                    raise TooManyParts("too many files")
                 files.append((filename.group(1), headers.get("content-type"), content))
         elif len(content) <= 4096:
             fields[name.group(1)] = content.decode("utf-8", "replace")
@@ -161,17 +206,45 @@ class Limiter:
             return sum(1 for t in self.seen if t > now - 60) >= self.limit
 
 
+class Server(ThreadingHTTPServer):
+    """At most MAX_CONNECTIONS connections at once. One more is closed unanswered, so connections that say
+    nothing or trickle can use up neither threads nor memory."""
+    daemon_threads = True
+    request_queue_size = MAX_CONNECTIONS
+
+    def __init__(self, *args, connections=MAX_CONNECTIONS, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.slots = threading.BoundedSemaphore(connections)
+
+    def process_request(self, request, client_address):
+        if not self.slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self.slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.slots.release()
+
+
 def build_server(core, host="127.0.0.1", port=DEFAULT_PORT, log=None, limiter=None):
     """An HTTP server for the upload page. core is a writable Core for the workspace."""
     require_loopback(host)
     limiter = limiter or Limiter()
-    saving = threading.Lock()
+    receiving = threading.Lock()
     log = log or (lambda line: None)
 
     class Handler(BaseHTTPRequestHandler):
         server_version = "gizmo-uploads"
         sys_version = ""
         protocol_version = "HTTP/1.1"
+        timeout = HEADER_SECONDS  # socket timeout: a silent connection is dropped
 
         def log_message(self, *_args):
             pass  # the default line holds the path, which holds the secret
@@ -197,58 +270,100 @@ def build_server(core, host="127.0.0.1", port=DEFAULT_PORT, log=None, limiter=No
             match = LINK_PATH.fullmatch(urlsplit(self.path).path)
             return match.group(1) if match else None
 
+        def _limited(self):
+            """Too many wrong links in the last minute. Only another wrong link is turned away: a link that opens
+            is still served, so a flood of guesses can't lock the person out of their own link."""
+            if not limiter.blocked():
+                return False
+            log({"event": "upload_page", "method": self.command, "outcome": "rate_limited"})
+            self._send(429, _page("Upload link", "<p>Too many attempts. Wait a minute.</p>"),
+                       extra={"Retry-After": "60"})
+            return True
+
+        def _read_body(self, length):
+            """The request body, or None when it doesn't arrive whole within BODY_SECONDS."""
+            deadline, chunks, left = time.monotonic() + BODY_SECONDS, [], length
+            while left:
+                if time.monotonic() > deadline:
+                    return None
+                try:
+                    chunk = self.rfile.read(min(left, 1024 * 1024))
+                except OSError:  # includes the socket timeout
+                    return None
+                if not chunk:
+                    return None
+                chunks.append(chunk)
+                left -= len(chunk)
+            return b"".join(chunks)
+
         def do_GET(self):
-            if limiter.blocked():
-                log({"event": "upload_page", "method": "GET", "outcome": "rate_limited"})
-                return self._send(429, _page("Upload link", "<p>Too many attempts. Wait a minute.</p>"),
-                                  extra={"Retry-After": "60"})
             secret = self._secret()
             link = uploads.Links(core.store).by_secret(secret) if secret else None
             if link is None:
-                return self._refuse("refused")
+                return None if self._limited() else self._refuse("refused")
             log({"event": "upload_page", "method": "GET", "outcome": "ok"})
             self._send(200, form_page(link))
 
         do_HEAD = do_GET
 
         def do_POST(self):
-            if limiter.blocked():
-                log({"event": "upload_page", "method": "POST", "outcome": "rate_limited"})
-                return self._send(429, _page("Upload link", "<p>Too many attempts. Wait a minute.</p>"),
-                                  extra={"Retry-After": "60"})
             secret = self._secret()
             length = self.headers.get("Content-Length", "")
             if secret is None or uploads.Links(core.store).by_secret(secret) is None:
-                return self._refuse("refused")
+                return None if self._limited() else self._refuse("refused")
             if not length.isdigit():
                 return self._send(411, _page("Upload link", "<p>Send the form again.</p>"))
             if int(length) > MAX_BODY:
                 log({"event": "upload_page", "method": "POST", "outcome": "too_large"})
                 return self._send(413, _page("Upload link", f"<p>That is more than {uploads.MAX_FILES} files of "
                                                             "20 MB. Choose fewer files.</p>"))
-            body = self.rfile.read(int(length))
+            # One submission at a time, from its first byte to its last save, so only one is ever in memory.
+            if not receiving.acquire(blocking=False):
+                log({"event": "upload_page", "method": "POST", "outcome": "busy"})
+                return self._send(503, _page("Upload link", "<p>Another upload is arriving. Try again in a "
+                                                            "minute.</p>"), extra={"Retry-After": "30"})
+            try:
+                self._receive(secret, int(length))
+            finally:
+                receiving.release()
+
+        def _receive(self, secret, length):
+            too_many = _page("Upload link", f"<p>A link takes at most {uploads.MAX_FILES} files. Go back and "
+                                            "choose fewer; nothing was saved.</p>")
+            body = self._read_body(length)
+            if body is None:
+                log({"event": "upload_page", "method": "POST", "outcome": "incomplete"})
+                return self._send(408, _page("Upload link", "<p>The files didn't arrive whole. Try again.</p>"))
             try:
                 fields, files = parse_multipart(self.headers.get("Content-Type"), body)
+            except TooManyParts:
+                log({"event": "upload_page", "method": "POST", "outcome": "too_many_files"})
+                return self._send(413, too_many)
             except ValueError:
                 log({"event": "upload_page", "method": "POST", "outcome": "bad_request"})
                 return self._send(400, _page("Upload link", "<p>The form didn't arrive whole. Try again.</p>"))
+            finally:
+                del body
             if not files:
                 link = uploads.Links(core.store).by_secret(secret)
                 return self._send(200, result_page((link["context"].get("title") if link else None) or "Upload",
                                                    {"files": []}))
-            with saving:
-                token = provenance.CLIENT.set({"saved_by": "upload link"})
-                try:
-                    result = core.save_submission(secret, files, note=fields.get("note"), why=fields.get("why"))
-                except upload_tools.LinkRefused:
-                    return self._refuse("refused")
-                except Exception as exc:
-                    log({"event": "upload_page", "method": "POST", "outcome": "error",
-                         "error_category": type(exc).__name__})
-                    return self._send(500, _page("Upload link", "<p>Gizmo couldn't save the files. Try again; "
-                                                                "files already saved won't be saved twice.</p>"))
-                finally:
-                    provenance.CLIENT.reset(token)
+            # The writer is this process, named by the server itself, never by anything a request says.
+            token = provenance.CLIENT.set({provenance.CONFIGURED_AGENT: AGENT})
+            try:
+                result = core.save_submission(secret, files, note=fields.get("note"), why=fields.get("why"))
+            except upload_tools.LinkRefused:
+                return self._refuse("refused")
+            except upload_tools.TooManyFiles:
+                log({"event": "upload_page", "method": "POST", "outcome": "too_many_files"})
+                return self._send(413, too_many)
+            except Exception as exc:
+                log({"event": "upload_page", "method": "POST", "outcome": "error",
+                     "error_category": type(exc).__name__})
+                return self._send(500, _page("Upload link", "<p>Gizmo couldn't save the files. Try again; "
+                                                            "files already saved won't be saved twice.</p>"))
+            finally:
+                provenance.CLIENT.reset(token)
             saved = sum(1 for e in result["files"] if e["result"] == "saved")
             log({"event": "upload_page", "method": "POST", "outcome": "ok", "files": len(result["files"]),
                  "saved": saved, "status": result["status"]})
@@ -260,9 +375,7 @@ def build_server(core, host="127.0.0.1", port=DEFAULT_PORT, log=None, limiter=No
 
         do_PUT = do_DELETE = do_PATCH = do_OPTIONS = _other
 
-    server = ThreadingHTTPServer((host, port), Handler)
-    server.daemon_threads = True
-    return server
+    return Server((host, port), Handler)
 
 
 def serve(args):
@@ -270,7 +383,8 @@ def serve(args):
     import gateway
     host = require_loopback(args.host)
     url = check_public_url(args.public_url)
-    core = Core(args.workspace, writable=True)
+    # Unattended: nobody at this process vouches for what arrives, so Core refuses any level above untrusted.
+    core = Core(args.workspace, writable=True, unattended=True)
     uploads.Links(core.store).configure("public_url", url)
     call_log = calllog.CallLog(args.workspace, workspace=gateway.workspace_id(args.workspace),
                                profile="serve-uploads", core_version=VERSION, client_label="serve-uploads")

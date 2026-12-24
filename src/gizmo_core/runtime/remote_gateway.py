@@ -5,8 +5,9 @@ proxy. Every MCP request carries a bearer token, checked one of two ways. Signat
 verifies a signed JWT access token locally against the issuer's published keys: no secret and no call
 per token. Introspection mode (--introspection-url) asks the authorization server about each token
 (RFC 7662), for providers whose access tokens are opaque. A token's scope selects an existing profile: gizmo.read the read profile,
-gizmo.write the --write --apply profile. Operator review, worker, evolution write, administrative and
-path-based file tools are never served. Only POST is accepted.
+gizmo.write the --write --apply profile. Operator review, worker, administrative and
+path-based file tools are never served; of the evolution writes, only update_claim and correct_claim
+are. Only POST is accepted.
 
 Abuse limits: in introspection mode, tokens the server has never accepted share one introspection
 budget, so made-up tokens can't flood the authorization server; accepted tokens are re-checked once a
@@ -101,10 +102,14 @@ def _reject(reason):
     return None
 
 
+# Evolution writes the write scope serves: changing a claim's value, with the user's approval when it needs it.
+REMOTE_CLAIM_TOOLS = {"update_claim", "correct_claim"}
+
+
 def withheld_tools():
-    """Tools no remote scope serves: operator review, workers, evolution writes, administration and
+    """Tools no remote scope serves: operator review, workers, other evolution writes, administration and
     path-based files."""
-    return (set(evolution.REVIEW_TOOLS) | set(evolution.WORKER_TOOLS) | set(evolution.WRITE_TOOLS)
+    return (set(evolution.REVIEW_TOOLS) | set(evolution.WORKER_TOOLS) | set(evolution.WRITE_TOOLS) - REMOTE_CLAIM_TOOLS
             | set(gateway.WORK_TOOLS) | ADMIN_TOOLS | PATH_FILE_TOOLS)
 
 
@@ -112,8 +117,9 @@ def withheld_tools():
 # change to the local wording fails the tests instead of leaving stale advice for hosted assistants.
 REMOTE_INSTRUCTIONS = (
     ("For a whole file, such as a contacts export, use capture_file once. ", ""),
-    ("Evolution mutations use their own evolution revision, not the Core revision. ", ""),
     (" capture_claim may nominate a genuine contract gap; promotion is a separate reviewed operation.", ""),
+    (" For a predicate the contract marks temporal, capture a later event as a new claim with effective_from "
+     "instead: it closes the earlier one.", ""),
 )
 REMOTE_DESCRIPTIONS = {
     "capture_image": (("original bytes up to 20 MiB. Send the original file as uploaded: don't resize, compress or "
@@ -130,6 +136,14 @@ REMOTE_DESCRIPTIONS = {
                              "those bytes, so skip those.",
                              "Before importing files, look each one up by content_sha256 and skip those already "
                              "saved; this connection can't read local paths."),),
+    "update_claim": (("(capture_claim with effective_from)",
+                      "(capture_claim with effective_from, which this connection can't save; ask the user to "
+                      "save it through a local Gizmo connection)"),
+                     ("When they answer, record it with answer_claim_proposal.",
+                      "This connection can't record a no; that needs a local Gizmo connection."),),
+    "query_domain": (("Record their answer with answer_claim_proposal.",
+                      "Record a yes to an update with update_claim(approval='explicit') and the same values; a new "
+                      "claim, or a no, needs a local Gizmo connection."),),
 }
 
 
@@ -584,11 +598,13 @@ class _OtherPaths:
         await self.app(scope, receive, send)
 
 
-def build_servers(root):
-    """The read and write profiles keyed by scope, without file roots or withheld tools."""
+def build_servers(root, *, label=None, server_name=None):
+    """The read and write profiles keyed by scope, without file roots or withheld tools. label and
+    server_name are the operator's --label and --server-name, the same for every token."""
+    naming = dict(label=label, server_name=server_name)
     servers = {
-        READ_SCOPE: gateway.build_server(root, False, False, client_label="remote-http"),
-        WRITE_SCOPE: gateway.build_server(root, True, True, client_label="remote-http", can_review=False),
+        READ_SCOPE: gateway.build_server(root, False, False, client_label="remote-http", **naming),
+        WRITE_SCOPE: gateway.build_server(root, True, True, client_label="remote-http", can_review=False, **naming),
     }
     for server in servers.values():
         tools = server._tool_manager._tools
@@ -677,7 +693,7 @@ def _jsonrpc(message_id, **fields):
 
 def build_app(root, *, resource_url, issuer, verifier, servers=None, limiter=None, introspections=None,
               unverified_log=None, log=None, audit=None, proxy_header=None, other_log=None, identity_log=None,
-              heartbeat_seconds=HEARTBEAT_SECONDS):
+              heartbeat_seconds=HEARTBEAT_SECONDS, label=None, server_name=None):
     """The Starlette app: metadata, the authenticated /mcp endpoint and 404 for anything else.
 
     limiter counts requests per verified token; introspections is the budget shared by tokens not
@@ -686,7 +702,7 @@ def build_app(root, *, resource_url, issuer, verifier, servers=None, limiter=Non
     proxy_header names the header that carries the caller's address."""
     resource_url = _check_url(resource_url, "--resource-url", path=MCP_PATH)
     proxy_header = check_proxy_header(proxy_header)
-    servers = servers or build_servers(root)
+    servers = servers or build_servers(root, label=label, server_name=server_name)
     limiter = limiter or RateLimiter()
     introspections = introspections or RateLimiter(limit=INTROSPECTION_LIMIT)
     unverified_log = unverified_log or RateLimiter(limit=UNVERIFIED_LOG_LIMIT)
@@ -928,7 +944,8 @@ def serve(args):
         raise ValueError("--audit-log must be a file in an existing folder the watcher's group can read.")
     app = build_app(args.workspace, resource_url=args.resource_url, issuer=args.issuer, verifier=verifier,
                     audit=AuditFile(audit_log) if audit_log else None,
-                    proxy_header=getattr(args, "trusted_proxy_header", None))
+                    proxy_header=getattr(args, "trusted_proxy_header", None),
+                    label=getattr(args, "label", None), server_name=getattr(args, "server_name", None))
     app.state.call_log.write({"event": "start", "mode": "serve-http"})
     gateway._emit({"event": "start", "workspace": gateway.workspace_id(args.workspace), "profile": "remote-http",
                    "version": gateway.DESCRIPTION, "mode": "serve-http"})

@@ -18,7 +18,7 @@ import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
-from test_evolution import EvolutionTests
+from test_evolution import EvolutionTests, owner_word
 from test_evolution_identity import IdentityEvolutionTests
 from core import Core
 from evolution import Evolution
@@ -26,6 +26,10 @@ from postgres_store import PostgresStore
 import evolution_identity
 from test_evolution_batch import SealedBatchTests
 from test_evolution_repair import RepairTests
+import test_claim_history
+import test_claim_updates
+import test_standing_approval
+import test_source_trust
 from store import Conflict
 
 
@@ -59,6 +63,175 @@ class PostgreSQLFixture:
         self.git_guard = patch("subprocess.run", side_effect=runtime_without_git)
         self.git_guard.start()
         self.addCleanup(self.git_guard.stop)
+
+
+class PostgresDatedClaimTests(PostgreSQLFixture, test_claim_updates.DatedClaimTests):
+    def test_erasing_the_later_claims_source_reopens_the_earlier_claim(self):
+        requested = self.dated('requested', '2026-01-05')
+        source = self.note('Private fixture note: ready.')
+        ready = self.dated('private-ready', '2026-02-01', source=source)
+        self.assert_current([ready], [requested])
+        self.withdraw(source)
+        self.core.store.purge_withdrawn()
+        self.assertNotIn(ready, self.e.store.read()[1].get('claims', {}))
+        view = self.assert_current([requested])
+        self.assertFalse({'closed_on', 'closed_by'} & set(view['matches'][0]))
+        with self.e.store._connect() as conn:
+            rows = conn.execute('SELECT version FROM gizmo_pg_claim_versions WHERE workspace=%s AND claim_id=%s',
+                                (self.e.store.workspace, requested)).fetchall()
+        self.assertEqual(len(rows), 1)  # the close was never stored on the earlier claim
+
+
+class PostgresClaimUpdateTests(PostgreSQLFixture, test_claim_updates.ClaimUpdateTests):
+    def test_erasing_an_updates_source_erases_the_claim(self):
+        claim = self.loan(); source = self.note('Private fixture note.')
+        self.agent.update_claim('erased-update', claim, [source], 'Private fixture reason', self.rev(),
+                                changes={'stage':'private-stage'})
+        self.withdraw(source)
+        self.core.store.purge_withdrawn()
+        self.assertNotIn(claim, self.e.store.read()[1].get('claims', {}))
+        with self.e.store._connect() as conn:
+            for table in ('gizmo_pg_records', 'gizmo_pg_record_versions', 'gizmo_pg_claim_versions'):
+                kept = conn.execute(f'SELECT payload::text FROM {table} WHERE workspace=%s', (self.e.store.workspace,)).fetchall()
+                self.assertNotIn('private-stage', str(kept), table)
+
+    def test_claim_version_rows_keep_protection_in_step_with_approval(self):
+        claim = self.loan(); self.update(claim, {'stage':'ready'})
+        approval = self.owner(); self.correct(claim, {**test_claim_updates.VALUE, 'stage':'ready', 'shelf':'Mine'}, **approval)
+        self.legacy(claim)
+        with self.e.store._connect() as conn:
+            rows = conn.execute('SELECT version, protected, payload->>\'approval\' FROM gizmo_pg_claim_versions '
+                                'WHERE workspace=%s AND claim_id=%s ORDER BY version', (self.e.store.workspace, claim)).fetchall()
+        self.assertEqual([tuple(row) for row in rows], [(1, False, 'none'), (2, False, 'none'), (3, True, 'explicit'),
+                                                         (4, True, None)])
+
+    def test_erasing_the_users_words_erases_the_claim(self):
+        claim = self.loan(); approval = self.owner('Fictional owner: the private shelf, yes.')
+        self.correct(claim, {**test_claim_updates.VALUE, 'shelf':'private-shelf'}, **approval)
+        self.withdraw(approval['approval_sources'][0])
+        self.core.store.purge_withdrawn()
+        self.assertNotIn(claim, self.e.store.read()[1].get('claims', {}))
+
+    def test_undoing_a_repair_over_an_erased_version_is_refused(self):
+        claim = self.loan(); source, other = self.note('Ready.'), self.note('Replacement.')
+        self.update(claim, {'stage':'ready'}, source)
+        repair = self.repair(claim, other, {**test_claim_updates.VALUE, 'title':'Replaced'})
+        self.withdraw(source); self.core.store.purge_withdrawn()
+        with self.assertRaisesRegex(ValueError, 'erased'):
+            self.e.rollback_claim_repair(self.op(), repair, 'Undo', self.rev())
+
+
+class PostgresClaimHistoryTests(PostgreSQLFixture, test_claim_history.ClaimHistoryTests):
+    def test_history_lists_an_erased_version_without_its_content(self):
+        claim = self.loan(); source = self.note('Private fixture note.')
+        self.update(claim, {'stage': 'private-stage'}, source); self.update(claim, {'stage': 'lent'})
+        self.withdraw(source); self.core.store.purge_withdrawn()
+        seen = self.history(claim)
+        self.assertEqual([v['status'] for v in seen['versions']], ['available', 'withdrawn', 'available'])
+        self.assertNotIn('private-stage', str(seen))
+        self.assertEqual({e['approval'] for e in seen['fields'].values()}, {'none'})
+
+    def test_a_correction_over_an_erased_version_cannot_be_relabelled(self):
+        claim = self.loan(); source = self.note('Private fixture note.'); self.update(claim, {'stage': 'private-stage'}, source)
+        test_claim_updates.legacy_correction(self.e, self.op(), claim, {**test_claim_updates.VALUE, 'shelf': 'Mine'}, 'Shelf')
+        self.withdraw(source); self.core.store.purge_withdrawn()
+        self.rejected(ValueError, 'erased', lambda: self.relabel(claim))
+        self.assertEqual(self.history(claim)['versions'][-1]['status'], 'source_unavailable')
+
+
+class PostgresRelabelTests(PostgreSQLFixture, test_claim_history.RelabelTests):
+    pass
+
+
+class PostgresRetireTests(PostgreSQLFixture, test_claim_history.RetireTests):
+    def split(self, **call):
+        claim = self.shelve(); source = self.note('Private fixture note.')
+        self.update(claim, {'stage': 'private-stage'}, source)
+        change = self.retire({'claim_id': claim, 'split_into': test_claim_history.PARTS}, **call)
+        return claim, source, change, change['claims'][0]['replaced_by']
+
+    def stored(self):
+        with self.e.store._connect() as conn:
+            return {table: str(conn.execute(f'SELECT payload::text FROM {table} WHERE workspace=%s', (self.e.store.workspace,)).fetchall())
+                    for table in ('gizmo_pg_records', 'gizmo_pg_record_versions', 'gizmo_pg_claim_versions')}
+
+    def test_erasing_a_source_erases_it_from_the_split_claim_and_its_part_only(self):
+        claim, source, _, (place, stage) = self.split()
+        self.withdraw(source); self.core.store.purge_withdrawn()
+        for table, kept in self.stored().items():
+            self.assertNotIn('private-stage', kept, table)
+        state = self.e.store.read()[1]
+        self.assertEqual((list(state['claims']), list(state['retired_claims'])), ([place], []))
+        self.assertEqual(self.matched(), {place})
+
+    def test_erasing_an_earlier_source_of_a_retired_claim_keeps_its_other_versions(self):
+        claim = self.loan(); source = self.note('Private fixture note.')
+        self.update(claim, {'stage': 'private-stage'}, source); self.update(claim, {'stage': 'lent'})
+        self.retire({'claim_id': claim}); self.withdraw(source); self.core.store.purge_withdrawn()
+        self.assertEqual([v['status'] for v in self.history(claim)['versions']], ['available', 'withdrawn', 'available'])
+        for table, kept in self.stored().items():
+            self.assertNotIn('private-stage', kept, table)
+
+    def test_erasing_the_yes_behind_a_split_keeps_it_and_undo_then_needs_the_user(self):
+        words = self.owner('Fictional owner: the private yes.')
+        claim, _, change, parts = self.split(approval=words)
+        self.withdraw(words['approval_sources'][0]); self.core.store.purge_withdrawn()
+        self.assertEqual((self.matched(), self.history(claim)['changes']), (set(parts), []))
+        self.rejected(PermissionError, 'their word', lambda: self.undo(change))
+        self.undo(change, approval=self.owner())
+        self.assertEqual(self.matched(), {claim})
+
+
+class PostgresStandingRuleTests(PostgreSQLFixture, test_standing_approval.StandingRuleTests):
+    def test_erasing_the_words_behind_a_rule_erases_it_and_its_claims_only(self):
+        approval = self.owner('Fictional owner: the private routine, yes.')
+        claim = self.loan(); kept = self.loan(boot=False, value={**test_claim_updates.VALUE, 'title': 'Kept'})
+        rule = self.rule(approval=approval, trigger='Private fixture trigger'); other = self.rule()
+        self.move(claim, rule); self.withdraw(approval['approval_sources'][0])
+        self.core.store.purge_withdrawn()
+        state = self.e.store.read()[1]
+        self.assertEqual((list(state['standing_rules']), list(state['claims'])), ([other], [kept]))
+        with self.e.store._connect() as conn:
+            for table in ('gizmo_pg_records', 'gizmo_pg_record_versions'):
+                rows = conn.execute(f'SELECT payload::text FROM {table} WHERE workspace=%s', (self.e.store.workspace,)).fetchall()
+                self.assertNotIn('Private fixture trigger', str(rows), table)
+
+
+class PostgresProposedChangeTests(PostgreSQLFixture, test_standing_approval.ProposedChangeTests):
+    def test_erasing_a_proposals_source_erases_the_proposal_only(self):
+        claim = self.loan(); source = self.notice('Private fixture note.')
+        self.propose(claim, {'stage': 'private-stage'}, source)
+        waiting = self.propose(claim, {'shelf': 'B2'})['proposal_id']
+        self.withdraw(source); self.core.store.purge_withdrawn()
+        self.assertEqual([p['proposal_id'] for p in self.proposed()], [waiting])
+        with self.e.store._connect() as conn:
+            for table in ('gizmo_pg_records', 'gizmo_pg_record_versions'):
+                rows = conn.execute(f'SELECT payload::text FROM {table} WHERE workspace=%s', (self.e.store.workspace,)).fetchall()
+                self.assertNotIn('private-stage', str(rows), table)
+
+
+class PostgresRecordApprovalTests(PostgreSQLFixture, test_standing_approval.RecordApprovalTests):
+    pass
+
+
+class PostgresTrustCaptureTable(PostgreSQLFixture, test_source_trust.CaptureTable):
+    pass
+
+
+class PostgresTrustRaiseTable(PostgreSQLFixture, test_source_trust.RaiseTable):
+    pass
+
+
+class PostgresTrustApprovalTable(PostgreSQLFixture, test_source_trust.ApprovalTable):
+    pass
+
+
+class PostgresTrustStandingEvidenceTable(PostgreSQLFixture, test_source_trust.StandingEvidenceTable):
+    pass
+
+
+class PostgresTrustReadTable(PostgreSQLFixture, test_source_trust.ReadTable):
+    pass
 
 
 class PostgresEvolutionTests(PostgreSQLFixture, EvolutionTests):
@@ -113,9 +286,10 @@ class PostgresEvolutionTests(PostgreSQLFixture, EvolutionTests):
     def test_claim_save_loads_source_authorization_once_however_many_inputs_are_cited(self):
         import read_session
         claim, source = self.cite_new_inputs(6)
+        approval = owner_word(self.core)
         for label, save in (
                 ('capture', lambda: self.e.capture_claim('last', 'fiction', 'ledger-x', 'kept', True, [source], self.rev())),
-                ('correct', lambda: self.e.correct_claim('fix', claim, False, 'Fictional correction', self.rev()))):
+                ('correct', lambda: self.e.correct_claim('fix', claim, False, 'Fictional correction', self.rev(), **approval))):
             with self.subTest(label):
                 calls = {'_denied_uncached':0, '_path_bindings_uncached':0, '_open_snapshot':0}
                 def counted(name):
@@ -134,6 +308,7 @@ class PostgresEvolutionTests(PostgreSQLFixture, EvolutionTests):
     def test_withdrawal_during_evidence_checks_refuses_the_claim_save(self):
         import read_session
         claim, _ = self.cite_new_inputs(3)
+        approval = owner_word(self.core)
         revision = self.rev()
         original = Evolution._input_check
         fired = []
@@ -146,13 +321,14 @@ class PostgresEvolutionTests(PostgreSQLFixture, EvolutionTests):
                     'Fixture withdrawal', self.core.store.read()[0])
             return result
         with patch.object(Evolution, '_input_check', race), self.assertRaisesRegex(Conflict, 'Source changed'):
-            self.e.correct_claim('fix-midway', claim, False, 'Fictional correction', revision)
+            self.e.correct_claim('fix-midway', claim, False, 'Fictional correction', revision, **approval)
         self.assertTrue(fired)
         self.assertEqual(self.rev(), revision)
         self.assertIsNone(self.e._core_pin)
 
     def test_evidence_snapshot_is_closed_before_publication(self):
         claim, _ = self.cite_new_inputs(2)
+        approval = owner_word(self.core)
         opened, at_commit = [], []
         original_open, original_fence = PostgresStore._open_snapshot, PostgresStore._lease_fence
         def opening(store):
@@ -164,7 +340,7 @@ class PostgresEvolutionTests(PostgreSQLFixture, EvolutionTests):
             return original_fence(store, *args)
         revision = self.rev()
         with patch.object(PostgresStore, '_open_snapshot', opening), patch.object(PostgresStore, '_lease_fence', fence):
-            self.e.correct_claim('fix-closed', claim, False, 'Fictional correction', revision)
+            self.e.correct_claim('fix-closed', claim, False, 'Fictional correction', revision, **approval)
         self.assertEqual(at_commit, [True])
 
 
@@ -706,6 +882,7 @@ class PostgresEndToEndTests(unittest.TestCase):
 
 
 def load_tests(loader, tests, pattern):
-    # Imported base classes are covered separately by the unchanged Git suite.
-    return unittest.TestSuite(loader.loadTestsFromTestCase(cls) for cls in
-        (PostgresEvolutionTests, PostgresBatchTests, PostgresRepairTests, PostgresIdentityTests, PostgresEndToEndTests))
+    # Every PostgreSQL class defined here, so a new one can't be left out. Imported base classes are covered
+    # separately by the unchanged Git suite.
+    return unittest.TestSuite(loader.loadTestsFromTestCase(cls) for _, cls in sorted(globals().items())
+                              if isinstance(cls, type) and issubclass(cls, unittest.TestCase) and cls.__module__ == __name__)

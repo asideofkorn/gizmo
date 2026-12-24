@@ -500,11 +500,14 @@ def pending(state, judge, repeats=REPEATS):
     return out
 
 
-def settle(state, key, entity_id, other_id, answer, by, basis, revision):
+def settle(state, key, entity_id, other_id, answer, by, basis, revision, approval=None):
     """Record an identity answer. same: other_id's handle joins entity_id's (both IDs keep working).
-    different: each is marked distinct from the other, so the question closes."""
+    different: each is marked distinct from the other, so the question closes. approval holds the user's
+    recorded approval (see record_approval); without it the answer is a judge's own, which may not merge."""
     if answer not in ("same", "different"):
         raise ValueError('An identity answer is "same" or "different".')
+    if answer == "same" and not approval:
+        raise PermissionError("Only the user's explicit answer merges two handles.")
     a, b = canonical(state, entity_id), canonical(state, other_id)
     if a is None or b is None:
         raise ValueError(f"Unknown entity {entity_id if a is None else other_id}. Use resolve_entity to find it.")
@@ -529,7 +532,8 @@ def settle(state, key, entity_id, other_id, answer, by, basis, revision):
             if y not in rows[x].setdefault("distinct_from", []):
                 rows[x]["distinct_from"].append(y)
     state.setdefault("identity_decisions", {})[key] = {"pair": [a, b], "answer": answer, "by": by,
-                                                       "basis": basis, "revision": revision}
+                                                       "basis": basis, "revision": revision,
+                                                       **(approval or {"approval": "none"})}
     return {"entity_id": a, "other_id": b, "answer": answer, "status": "merged" if answer == "same" else "distinct"}
 
 
@@ -621,6 +625,14 @@ def _facts(state, ids):
     return facts
 
 
+def _merge_approvals(state, ids):
+    """On whose say-so the handles in this one were joined."""
+    import record_approval
+    return [{"pair": row["pair"], **record_approval.shown(row, record_approval.identity_level(row), state)}
+            for _, row in sorted((state.get("identity_decisions") or {}).items())
+            if row["answer"] == "same" and set(row["pair"]) <= ids]
+
+
 def view(state, entity_id, revision, known=None):
     known = active(state) if known is None else known
     row = known[entity_id]
@@ -642,7 +654,8 @@ def view(state, entity_id, revision, known=None):
               "entity_kind": row.get("kind"), "label": row["label"], "aliases": row.get("aliases", []),
               "keys": row.get("keys", []), "revision": revision, "facts": _facts(state, ids),
               **({"evidence": _evidence(state, row)} if row.get("evidence") else {}),
-              **({"merged_from": row["merged_from"]} if row.get("merged_from") else {}),
+              **({"merged_from": row["merged_from"], "merge_approvals": _merge_approvals(state, ids)}
+                 if row.get("merged_from") else {}),
               "related": [{"entity_id": other, "label": known[other]["label"], "type": kind, "direction": direction,
                            "evidence": evidence, "facts": _facts(state, {other, *known[other].get("merged_from", [])})}
                           for (other, kind, direction), evidence in related.items()]}
