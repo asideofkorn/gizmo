@@ -101,6 +101,27 @@ def _parts(body, delimiter):
         at = end + len(delimiter)
 
 
+_FORM_DATA = re.compile(r'form-data\s*;\s*name="([^"]*)"(?:\s*;\s*filename="(.*)")?\s*', re.S)
+_ESCAPED = re.compile(r'%22|%0D|%0A|\\"', re.I)
+
+
+def _disposition(value):
+    """(field name, file name or None) from a part's Content-Disposition. Browsers write the field name first
+    and the file name last, with a double quote in the file name sent as %22 and a line break as %0D or %0A
+    (older ones wrote a backslash before the quote), so the file name runs to the last quote of the line, not
+    to the first."""
+    match = _FORM_DATA.fullmatch(value)
+    if match is None:  # another order or other parameters: take each as far as its closing quote
+        name = re.search(r'\bname="([^"]*)"', value)
+        filename = re.search(r'\bfilename="([^"]*)"', value)
+        return (name.group(1) if name else None), (filename.group(1) if filename else None)
+    filename = match.group(2)
+    if filename is not None:
+        plain = {"%22": '"', "%0d": " ", "%0a": " ", '\\"': '"'}
+        filename = _ESCAPED.sub(lambda found: plain[found.group(0).lower()], filename)
+    return match.group(1), filename
+
+
 def parse_multipart(content_type, body):
     """(fields, files) from a multipart/form-data body: files as [(file name, declared type, bytes)].
     Raises TooManyParts past MAX_PARTS parts or uploads.MAX_FILES files, before copying their bytes."""
@@ -116,25 +137,23 @@ def parse_multipart(content_type, body):
         if split < 0:
             raise ValueError("malformed part")
         head = body[start + 2:split]
-        if b"filename=" in head and len(files) >= uploads.MAX_FILES:
-            raise TooManyParts("too many files")
-        content = body[split + 4:end]
         headers = {}
         for line in head.decode("utf-8", "replace").split("\r\n"):
             key, _, value = line.partition(":")
             headers[key.strip().lower()] = value.strip()
         disposition = headers.get("content-disposition", "")
-        name = re.search(r'\bname="([^"]*)"', disposition)
-        filename = re.search(r'\bfilename="([^"]*)"', disposition)
+        name, filename = _disposition(disposition)
         if name is None:
             continue
+        size = end - (split + 4)
         if filename is not None:
-            if filename.group(1) or content:
-                if len(files) >= uploads.MAX_FILES:
+            # A browser sends a file input nobody used as a part with no name and no bytes: not a file.
+            if filename or size:
+                if len(files) >= uploads.MAX_FILES:  # before its bytes are copied
                     raise TooManyParts("too many files")
-                files.append((filename.group(1), headers.get("content-type"), content))
-        elif len(content) <= 4096:
-            fields[name.group(1)] = content.decode("utf-8", "replace")
+                files.append((filename, headers.get("content-type"), body[split + 4:end]))
+        elif size <= 4096:
+            fields[name] = body[split + 4:end].decode("utf-8", "replace")
     return fields, files
 
 
@@ -371,7 +390,7 @@ def build_server(core, host="127.0.0.1", port=DEFAULT_PORT, log=None, limiter=No
             if secret is None or uploads.Links(core.store).by_secret(secret) is None:
                 return None if self._limited() else self._refuse("refused")
             if not (length.isascii() and length.isdigit() and len(length) <= 12):
-                return self._send(411, _page("Upload link", "<p>Send the form again.</p>"))
+                return self._send(400, _page("Upload link", "<p>Send the form again.</p>"))
             if int(length) > MAX_BODY:
                 log({"event": "upload_page", "method": "POST", "outcome": "too_large"})
                 return self._send(413, _page("Upload link", f"<p>That is more than {uploads.MAX_FILES} files of "

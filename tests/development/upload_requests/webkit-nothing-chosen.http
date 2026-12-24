@@ -1,0 +1,35 @@
+POST /u/MGASVB5UyNlWFosMP5mH1OYL9YBw9mco HTTP/1.1
+Host: 127.0.0.1:18232
+Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8
+Content-Type: multipart/form-data; boundary=----WebKitFormBoundaryfcP1HBA84duxceH7
+Origin: null
+Sec-Fetch-Site: same-origin
+Upgrade-Insecure-Requests: 1
+Sec-Fetch-Mode: navigate
+User-Agent: Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.2 Safari/605.1.15
+Content-Length: 515
+Sec-Fetch-Dest: document
+Accept-Language: en-US,en;q=0.9
+Priority: u=0, i
+Accept-Encoding: gzip, deflate
+Connection: keep-alive
+
+------WebKitFormBoundaryfcP1HBA84duxceH7
+Content-Disposition: form-data; name="files"; filename=""
+Content-Type: application/octet-stream
+
+
+------WebKitFormBoundaryfcP1HBA84duxceH7
+Content-Disposition: form-data; name="files"; filename=""
+Content-Type: application/octet-stream
+
+
+------WebKitFormBoundaryfcP1HBA84duxceH7
+Content-Disposition: form-data; name="why"
+
+
+------WebKitFormBoundaryfcP1HBA84duxceH7
+Content-Disposition: form-data; name="note"
+
+
+------WebKitFormBoundaryfcP1HBA84duxceH7--

@@ -1,0 +1,42 @@
+POST /u/bMjFp_AaiurB_Bv2hBvOLGM7CYWp3Jug HTTP/1.1
+Host: 127.0.0.1:18232
+Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8
+Content-Type: multipart/form-data; boundary=----WebKitFormBoundaryjdTU9Boy8YB0WM3y
+Origin: null
+Sec-Fetch-Site: same-origin
+Upgrade-Insecure-Requests: 1
+Sec-Fetch-Mode: navigate
+User-Agent: Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.2 Safari/605.1.15
+Content-Length: 596
+Sec-Fetch-Dest: document
+Accept-Language: en-US,en;q=0.9
+Priority: u=0, i
+Accept-Encoding: gzip, deflate
+Connection: keep-alive
+
+------WebKitFormBoundaryjdTU9Boy8YB0WM3y
+Content-Disposition: form-data; name="files"; filename="statement.pdf"
+Content-Type: application/pdf
+
+%PDF-1.4
+1 0 obj
+<< /Type /Catalog >>
+endobj
+trailer
+<< /Root 1 0 R >>
+%%EOF
+
+------WebKitFormBoundaryjdTU9Boy8YB0WM3y
+Content-Disposition: form-data; name="files"; filename=""
+Content-Type: application/octet-stream
+
+
+------WebKitFormBoundaryjdTU9Boy8YB0WM3y
+Content-Disposition: form-data; name="why"
+
+
+------WebKitFormBoundaryjdTU9Boy8YB0WM3y
+Content-Disposition: form-data; name="note"
+
+
+------WebKitFormBoundaryjdTU9Boy8YB0WM3y--

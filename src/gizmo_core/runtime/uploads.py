@@ -119,12 +119,26 @@ def folder(store):
     return image_capture.Originals(store).root.parent / "gizmo-uploads-v1"
 
 
+def workspace_identity(store):
+    """What tells this workspace's link table from another's. The folder alone does not: on PostgreSQL the
+    originals directory is set by the operator, and two workspaces whose directories are siblings share the
+    folder. The identity is the store kind, the PostgreSQL workspace name and the originals directory, which
+    every process serving one workspace has in common."""
+    import image_capture
+    postgres = bool(getattr(store, "is_postgres", False))
+    parts = ["postgres" if postgres else "git", store.workspace if postgres else "",
+             str(image_capture.Originals(store).root)]
+    return hashlib.sha256(json.dumps(parts).encode()).hexdigest()[:24]
+
+
 class Links:
     """The operational link table. Each call opens its own short connection: nothing waits holding one."""
 
     def __init__(self, store, *, create=True):
         self.folder = folder(store)
-        self.path = self.folder / "links.sqlite3"
+        # One table file for each workspace, and each row names its workspace as well.
+        self.workspace = workspace_identity(store)
+        self.path = self.folder / f"links-{self.workspace}.sqlite3"
         self.create = create
 
     @contextmanager
@@ -143,10 +157,14 @@ class Links:
             db.execute("PRAGMA secure_delete=ON")
             db.execute("CREATE TABLE IF NOT EXISTS links (upload_id TEXT PRIMARY KEY, secret_hash TEXT UNIQUE NOT NULL, "
                        "created REAL NOT NULL, expires REAL NOT NULL, status TEXT NOT NULL, context TEXT NOT NULL, "
-                       "attempt TEXT, claimed REAL, finished REAL, saved INTEGER NOT NULL DEFAULT 0, op_key TEXT)")
-            if "op_key" not in [column[1] for column in db.execute("PRAGMA table_info(links)")]:
-                db.execute("ALTER TABLE links ADD COLUMN op_key TEXT")
+                       "attempt TEXT, claimed REAL, finished REAL, saved INTEGER NOT NULL DEFAULT 0, op_key TEXT, "
+                       "workspace TEXT NOT NULL)")
             db.execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+            # Every statement on the link table names this workspace: mine() is its identity.
+            db.create_function("mine", 0, lambda: self.workspace, deterministic=True)
+            db.execute("INSERT OR IGNORE INTO settings (key, value) VALUES ('workspace', ?)", (self.workspace,))
+            if db.execute("SELECT value FROM settings WHERE key = 'workspace'").fetchone()[0] != self.workspace:
+                raise PermissionError("This upload link table belongs to another workspace.")
             yield db
 
     def setting(self, key):
@@ -172,13 +190,13 @@ class Links:
             self._purge(db)
             db.execute("BEGIN IMMEDIATE")
             try:
-                open_links = db.execute("SELECT COUNT(*) FROM links WHERE status IN ('waiting', 'receiving') AND "
+                open_links = db.execute("SELECT COUNT(*) FROM links WHERE workspace = mine() AND status IN ('waiting', 'receiving') AND "
                                         "expires > ?", (created,)).fetchone()[0]
                 if open_links >= MAX_OPEN_LINKS:
                     db.execute("ROLLBACK")
                     return None
-                db.execute("INSERT INTO links (upload_id, secret_hash, created, expires, status, context) "
-                           "VALUES (?, ?, ?, ?, 'waiting', ?)",
+                db.execute("INSERT INTO links (upload_id, secret_hash, created, expires, status, context, "
+                           "workspace) VALUES (?, ?, ?, ?, 'waiting', ?, mine())",
                            (upload_id, secret_hash(secret), created, created + minutes * 60, json.dumps(context)))
                 db.execute("COMMIT")
             except BaseException:
@@ -199,15 +217,16 @@ class Links:
     def _purge(db):
         """Delete every link KEEP_UNUSED_DAYS after it expired. One with files saved lives on as its workspace
         record; one with nothing saved is gone, with its reason, context and failed files' names."""
-        db.execute("DELETE FROM links WHERE expires < ?", (now() - KEEP_UNUSED_DAYS * 86400,))
+        db.execute("DELETE FROM links WHERE workspace = mine() AND expires < ?", (now() - KEEP_UNUSED_DAYS * 86400,))
 
-    @staticmethod
-    def _row(found):
+    def _row(self, found):
         if found is None:
             return None
         keys = ("upload_id", "secret_hash", "created", "expires", "status", "context", "attempt", "claimed",
-                "finished", "saved", "op_key")
+                "finished", "saved", "op_key", "workspace")
         row = dict(zip(keys, found))
+        if row.pop("workspace") != self.workspace:
+            return None
         row["context"] = json.loads(row["context"])
         row["attempt"] = json.loads(row["attempt"]) if row["attempt"] else None
         if row["status"] == "waiting" and now() >= row["expires"]:
@@ -222,7 +241,7 @@ class Links:
         try:
             with self._db() as db:
                 self._purge(db)
-                return self._row(db.execute("SELECT * FROM links WHERE upload_id = ?", (upload_id,)).fetchone())
+                return self._row(db.execute("SELECT * FROM links WHERE workspace = mine() AND upload_id = ?", (upload_id,)).fetchone())
         except FileNotFoundError:
             return None
 
@@ -232,7 +251,7 @@ class Links:
         if not well_formed_secret(secret):
             return None
         with self._db() as db:
-            row = self._row(db.execute("SELECT * FROM links WHERE secret_hash = ?", (secret_hash(secret),)).fetchone())
+            row = self._row(db.execute("SELECT * FROM links WHERE workspace = mine() AND secret_hash = ?", (secret_hash(secret),)).fetchone())
         if row is None or not self._open(row):
             return None
         return row
@@ -250,13 +269,13 @@ class Links:
         with self._db() as db:
             db.execute("BEGIN IMMEDIATE")
             try:
-                row = self._row(db.execute("SELECT * FROM links WHERE secret_hash = ?",
+                row = self._row(db.execute("SELECT * FROM links WHERE workspace = mine() AND secret_hash = ?",
                                            (secret_hash(secret),)).fetchone()) if well_formed_secret(secret) else None
                 if row is None or not self._open(row):
                     db.execute("ROLLBACK")
                     return None
                 row["op_key"] = row["op_key"] or secrets.token_hex(32)
-                db.execute("UPDATE links SET status = 'receiving', claimed = ?, op_key = ? WHERE upload_id = ?",
+                db.execute("UPDATE links SET status = 'receiving', claimed = ?, op_key = ? WHERE workspace = mine() AND upload_id = ?",
                            (now(), row["op_key"], row["upload_id"]))
                 db.execute("COMMIT")
             except BaseException:
@@ -269,12 +288,12 @@ class Links:
         """Give up a claim: a submission that failed leaves its link open for another try. A link that has
         ended since, or was emptied by a withdrawal, is left as it is."""
         with self._db() as db:
-            db.execute("UPDATE links SET status = 'waiting', claimed = NULL WHERE upload_id = ? AND "
+            db.execute("UPDATE links SET status = 'waiting', claimed = NULL WHERE workspace = mine() AND upload_id = ? AND "
                        "status = 'receiving'", (upload_id,))
 
     def progress(self, upload_id, files, saved):
         with self._db() as db:
-            db.execute("UPDATE links SET attempt = ?, saved = ? WHERE upload_id = ? AND status != 'withdrawn'",
+            db.execute("UPDATE links SET attempt = ?, saved = ? WHERE workspace = mine() AND upload_id = ? AND status != 'withdrawn'",
                        (json.dumps(files), int(saved), upload_id))
 
     def finish(self, upload_id, status, files, saved, page=None):
@@ -284,13 +303,13 @@ class Links:
         with self._db() as db:
             db.execute("BEGIN IMMEDIATE")
             try:
-                found = db.execute("SELECT context FROM links WHERE upload_id = ? AND status != 'withdrawn'",
+                found = db.execute("SELECT context FROM links WHERE workspace = mine() AND upload_id = ? AND status != 'withdrawn'",
                                    (upload_id,)).fetchone()
                 if found is not None:
                     context = json.loads(found[0])
                     context = {**context, **page_context(context, page or {})}
                     db.execute("UPDATE links SET status = ?, attempt = ?, saved = ?, finished = ?, context = ? "
-                               "WHERE upload_id = ?", (status, json.dumps(files), int(saved),
+                               "WHERE workspace = mine() AND upload_id = ?", (status, json.dumps(files), int(saved),
                                                        now() if status != "waiting" else None, json.dumps(context),
                                                        upload_id))
                 db.execute("COMMIT")
@@ -305,7 +324,7 @@ class Links:
             with self._db() as db:
                 for upload_id in upload_ids:
                     db.execute("UPDATE links SET context = '{}', attempt = NULL, status = 'withdrawn', op_key = NULL, "
-                               "claimed = NULL, secret_hash = ? WHERE upload_id = ? AND (status != 'withdrawn' OR "
+                               "claimed = NULL, secret_hash = ? WHERE workspace = mine() AND upload_id = ? AND (status != 'withdrawn' OR "
                                "context != '{}' OR attempt IS NOT NULL OR op_key IS NOT NULL)",
                                ("withdrawn-" + secrets.token_hex(16), upload_id))
         except FileNotFoundError:
@@ -317,19 +336,19 @@ class Links:
         try:
             with self._db() as db:
                 for upload_id in upload_ids:
-                    db.execute("UPDATE links SET op_key = NULL WHERE upload_id = ? AND op_key IS NOT NULL", (upload_id,))
+                    db.execute("UPDATE links SET op_key = NULL WHERE workspace = mine() AND upload_id = ? AND op_key IS NOT NULL", (upload_id,))
         except FileNotFoundError:
             pass
 
     def update_context(self, upload_id, changes):
         with self._db() as db:
             db.execute("BEGIN IMMEDIATE")
-            found = db.execute("SELECT context FROM links WHERE upload_id = ? AND status != 'withdrawn'",
+            found = db.execute("SELECT context FROM links WHERE workspace = mine() AND upload_id = ? AND status != 'withdrawn'",
                                (upload_id,)).fetchone()
             if found is None:
                 db.execute("ROLLBACK")
                 return False
-            db.execute("UPDATE links SET context = ? WHERE upload_id = ?",
+            db.execute("UPDATE links SET context = ? WHERE workspace = mine() AND upload_id = ?",
                        (json.dumps({**json.loads(found[0]), **changes}), upload_id))
             db.execute("COMMIT")
         return True
@@ -337,17 +356,17 @@ class Links:
     def cancel(self, upload_id):
         """Cancel a waiting link. True too when it is already cancelled, so a retried cancel succeeds."""
         with self._db() as db:
-            if db.execute("UPDATE links SET status = 'cancelled', finished = ? WHERE upload_id = ? AND "
+            if db.execute("UPDATE links SET status = 'cancelled', finished = ? WHERE workspace = mine() AND upload_id = ? AND "
                           "status = 'waiting' AND saved = 0 AND expires > ?", (now(), upload_id, now())).rowcount == 1:
                 return True
-            found = db.execute("SELECT status FROM links WHERE upload_id = ?", (upload_id,)).fetchone()
+            found = db.execute("SELECT status FROM links WHERE workspace = mine() AND upload_id = ?", (upload_id,)).fetchone()
             return bool(found) and found[0] == "cancelled"
 
     def recent(self, limit=RECENT):
         try:
             with self._db() as db:
                 self._purge(db)
-                rows = db.execute("SELECT * FROM links ORDER BY created DESC LIMIT ?", (limit,)).fetchall()
+                rows = db.execute("SELECT * FROM links WHERE workspace = mine() ORDER BY created DESC LIMIT ?", (limit,)).fetchall()
         except FileNotFoundError:
             return []
         return [self._row(row) for row in rows]

@@ -252,7 +252,7 @@ class LimitTests(UploadCase):
                 connection.sendall(f"POST /u/{secret} HTTP/1.1\r\nHost: uploads.example\r\n"
                                    f"Content-Length: {value}\r\nConnection: close\r\n\r\n".encode("utf-8"))
                 answer = connection.recv(200)
-                self.assertTrue(answer.startswith(b"HTTP/1.1 411") or answer.startswith(b"HTTP/1.1 413"), answer)
+                self.assertTrue(answer.startswith(b"HTTP/1.1 400") or answer.startswith(b"HTTP/1.1 413"), answer)
         self.assertEqual(self.request(secret)[0], 200)  # the link is still open and the server still answers
 
     def test_the_running_server_deletes_expired_link_rows_without_any_tool_call(self):
@@ -399,6 +399,62 @@ class StoreCases:
 
     def revision(self):
         return self.core.discover()["revision"]
+
+    def test_two_workspaces_that_share_a_link_folder_keep_their_links_apart(self):
+        made, secret = self.link(title="Fictional home paperwork", why="Fictional private reason")
+        with TemporaryDirectory() as temp:
+            other = self.neighbour(Path(temp))
+            mine, theirs = uploads.Links(self.core.store), uploads.Links(other.store)
+            self.assertEqual(mine.folder, theirs.folder)
+            self.assertNotEqual(mine.workspace, theirs.workspace)
+            self.assertNotEqual(mine.path, theirs.path)
+            # The other workspace can't use the link, look it up, list it or cancel it, and has no address set.
+            with self.assertRaises(upload_tools.LinkRefused):
+                other.save_submission(secret, [("a.png", "image/png", png())])
+            self.assertIsNone(theirs.by_secret(secret))
+            self.assertIsNone(theirs.claim(secret))
+            with self.assertRaisesRegex(ValueError, "No upload with this ID"):
+                other.get_upload(made["upload_id"])
+            self.assertNotIn("Fictional", json.dumps(other.get_upload()))
+            with self.assertRaises(ValueError):
+                other.update_upload("op-cancel-9", made["upload_id"], cancel=True)
+            self.assertIsNone(uploads.public_url(other.store))
+            self.assertEqual(other.create_upload_link(title="Fictional")["status"], "not_set_up")
+            self.assertEqual(other.store.read()[1].get("uploads", {}), {})
+            # The link still works where it was made, and its file lands there.
+            self.core.save_submission(secret, [("a.png", "image/png", png())])
+            self.assertEqual(self.core.get_upload(made["upload_id"])["saved"], 1)
+            self.assertEqual(other.store.read()[1].get("uploads", {}), {})
+
+    def test_a_link_table_or_row_of_another_workspace_is_refused(self):
+        made, secret = self.link(title="Fictional home paperwork")
+        with TemporaryDirectory() as temp:
+            other = self.neighbour(Path(temp))
+            mine, theirs = uploads.Links(self.core.store), uploads.Links(other.store)
+            uploads.Links(other.store).configure("public_url", "https://uploads.example")
+            # A row that names another workspace, put straight into this workspace's table, opens nothing.
+            row = sqlite3.connect(mine.path).execute("SELECT * FROM links").fetchone()
+            self.assertEqual(row[-1], mine.workspace)
+            db = sqlite3.connect(theirs.path)
+            db.execute("INSERT INTO links VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", row)
+            db.commit()
+            db.close()
+            self.assertIsNone(theirs.by_secret(secret))
+            self.assertIsNone(theirs.claim(secret))
+            self.assertIsNone(theirs.get(made["upload_id"]))
+            self.assertEqual(theirs.recent(), [])
+            self.assertFalse(theirs.cancel(made["upload_id"]))
+            self.assertFalse(theirs.update_context(made["upload_id"], {"why": "Fictional"}))
+            theirs.forget([made["upload_id"]])
+            self.assertEqual(sqlite3.connect(theirs.path).execute("SELECT context FROM links").fetchone()[0], row[5])
+            with self.assertRaises(upload_tools.LinkRefused):
+                other.save_submission(secret, [("a.png", "image/png", png())])
+            # A whole table file of another workspace, put where this one's belongs, is not opened.
+            theirs.path.write_bytes(mine.path.read_bytes())
+            with self.assertRaisesRegex(PermissionError, "another workspace"):
+                theirs.by_secret(secret)
+            with self.assertRaisesRegex(PermissionError, "another workspace"):
+                other.save_submission(secret, [("a.png", "image/png", png())])
 
     def link_table(self):
         return json.dumps(sqlite3.connect(uploads.Links(self.core.store).path).execute(
@@ -936,6 +992,17 @@ class GitStoreTests(StoreCases, unittest.TestCase):
     def make_core(self, parent):
         return core_module.Core(fixtures.synthetic_workspace(parent / "ws", "Upload links"), writable=True)
 
+    def neighbour(self, parent):
+        """A second workspace made to keep its link table in the first one's folder. Git workspaces each have
+        their own folder, so the shared folder is arranged here; the identities still differ."""
+        other = core_module.Core(fixtures.synthetic_workspace(parent / "other", "Other workspace"), writable=True)
+        shared, real = uploads.folder(self.core.store), uploads.folder
+        patcher = mock.patch.object(uploads, "folder", lambda store: shared if store.root in (
+            self.core.store.root, other.store.root) else real(store))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return other
+
     def history(self):
         store = self.core.store
         commits = store._git("rev-list", "--all").stdout.decode().split()
@@ -957,12 +1024,20 @@ class GitStoreTests(StoreCases, unittest.TestCase):
 class PostgresStoreTests(StoreCases, unittest.TestCase):
     purge_verifies = False  # this store's purge leaves verification to the operator's backup lifecycle
 
-    def make_core(self, parent):
+    def make_core(self, parent, name="pg-ws", originals="home-originals"):
         from postgres_store import PostgresStore
-        root = parent / "pg-ws"
+        root = parent / name
         PostgresStore.initialize(root, os.environ["GIZMO_TEST_PG_DSN"], "synthetic-upload-" + uuid4().hex,
                                  dsn_env="GIZMO_TEST_PG_DSN")
+        # The operator names the originals directory. Sibling directories put two workspaces' link state in
+        # one folder: the arrangement the link table has to keep apart.
+        config = json.loads((root / "postgres.json").read_text())
+        (root / "postgres.json").write_text(json.dumps({**config, "artifact_root": str(parent / originals)}))
         return core_module.Core(root, writable=True)
+
+    def neighbour(self, parent):
+        """A second workspace whose originals directory is a sibling of the first one's."""
+        return self.make_core(Path(self.core.store.artifact_root).parent, "pg-other", "work-originals")
 
     def history(self):
         store = self.core.store

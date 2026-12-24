@@ -242,7 +242,7 @@ class LinkTests(UploadCase):
     def test_the_secret_is_random_hashed_and_unrelated_to_the_upload_id(self):
         made, secret = self.link()
         self.assertGreaterEqual(len(base64.urlsafe_b64decode(secret + "==")) * 8, 128)
-        raw = (uploads.folder(self.core.store) / "links.sqlite3").read_bytes()
+        raw = uploads.Links(self.core.store).path.read_bytes()
         self.assertNotIn(secret.encode(), raw)
         self.assertIn(uploads.secret_hash(secret).encode(), raw)
         self.assertNotIn(secret, json.dumps(self.core.get_upload(made["upload_id"])))
@@ -330,7 +330,7 @@ class LifecycleTests(UploadCase):
         with self.assertRaisesRegex(ValueError, "No upload with this ID"):
             self.core.get_upload(upload_id)
         self.assertNotIn(upload_id, json.dumps(self.core.get_upload()))
-        raw = (uploads.folder(self.core.store) / "links.sqlite3").read_bytes()
+        raw = uploads.Links(self.core.store).path.read_bytes()
         self.assertNotIn(b"Fictional lantern", raw.replace(b"\0", b""))
 
     def test_a_saved_upload_stays_after_seven_days(self):
