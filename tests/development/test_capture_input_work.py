@@ -49,6 +49,15 @@ class CaptureInputWorkTests(unittest.TestCase):
             self.assertEqual([c for c in calls if c[:2] == ("ls-tree", "-r")], [], operation_id)
             self.assertLessEqual(counts["git_calls"], GIT_BUDGET, operation_id)
 
+    def test_new_capture_loads_the_workspace_once(self):
+        # The answer describes the input from the state the write produced, not from a second full load.
+        for operation_id in ("op-load-one", "op-load-two"):
+            receipt, _, counts = self.capture(operation_id, trust="semi_trusted", author_kind="person")
+            self.assertEqual(receipt["result"]["status"], "captured")
+            self.assertEqual(receipt["result"]["trust"], "semi_trusted")
+            self.assertEqual(receipt["result"]["provenance"]["author_kind"], "person")
+            self.assertEqual(counts.get("state_loads"), 1, operation_id)
+
 
 if __name__ == "__main__":
     unittest.main()
