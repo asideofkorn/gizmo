@@ -1,0 +1,2 @@
+# The sdist is for installing: setuptools adds tests/test_*.py by default, without the fixtures they need.
+prune tests
