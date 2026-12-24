@@ -19,7 +19,7 @@ NONE, PROPOSED, STANDING, EXPLICIT = 'none', 'proposed', 'standing', 'explicit'
 LEVELS = (NONE, PROPOSED, STANDING, EXPLICIT)
 MAX_SOURCES = 16
 RANK = {NONE: 0, PROPOSED: 0, STANDING: 1, EXPLICIT: 2}
-CITE = ("Save the user's words, your question and their answer, with capture_input, then pass approval='explicit', "
+CITE = ("Save the user's words, your question and their answer, with capture_input(trust='trusted'), then pass approval='explicit', "
         "approved_by=<their entity handle from resolve_entity> and approval_sources=[{source_id, revision, locator}].")
 
 
