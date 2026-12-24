@@ -132,8 +132,9 @@ route: capture claims in the new shape, `nominate_domain` drafts a candidate, an
    never make `nominate_domain` draft a contract; the owner's review settles them.
 4. **The owner reviews it.** `discover_evolution(domain)` lists each provisional field, with its `addition_id`,
    reason, sources, contributor and writer, under the contract's `provisional_fields`, marked `reviewed: false`
-   with the `cited_trust` of what it cites, and a `provisional_note` saying it is not reviewed. Save the question and the
-   owner's answer with `capture_input`, then call `review_contract_additions(decisions=[{addition_id, decision:
+   with the `cited_trust` of what it cites (`query_domain` shows the same; worker assignments get no level), and a
+   `provisional_note` saying it is not reviewed. Save the question and the owner's answer with
+   `capture_input(trust='trusted')`, then call `review_contract_additions(decisions=[{addition_id, decision:
    confirm|roll_back}], reason, approved_by, approval_sources, expected_revision)`. It takes up to 16 decisions,
    and they all apply or none does.
    - **Confirm** writes a new contract version declaring the confirmed fields (`authority:

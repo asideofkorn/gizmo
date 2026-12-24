@@ -359,6 +359,11 @@ class ContractAdditionTests(unittest.TestCase):
         self.assertNotIn('desk_note', shown['contract']['predicates']['loan']['fields'])
         self.assertEqual(list(shown['provisional_fields']['loan']), ['desk_note'])
         self.assertIn('Never declare a rolled-back field', shown['provisional_note'])
+        # Workers get no trust level, so a raise or a withdrawal never changes an assignment; readers do get one.
+        self.assertNotIn('cited_trust', shown['provisional_fields']['loan']['desk_note'])
+        self.assertFalse(shown['provisional_fields']['loan']['desk_note']['reviewed'])
+        read = self.agent.discover_evolution('library')['contracts']['library']['provisional_fields']['loan']['desk_note']
+        self.assertEqual(read['cited_trust'], 'untrusted')
 
     def test_a_draft_needs_no_provisional_addition_and_promotion_leaves_it_provisional(self):
         addition, drafted = self.branch_drafting()

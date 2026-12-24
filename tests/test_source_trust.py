@@ -773,6 +773,96 @@ class WriterAndProvenance(Fixture, unittest.TestCase):
         self.assertIn('agent', confirmation['writer'])
 
 
+PNG = ('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==')
+
+
+class ThirdReview(Fixture, unittest.TestCase):
+    """The third review's findings, one test per class."""
+
+    def test_worker_assignments_carry_no_trust(self):
+        """Class: a read-time annotation leaking into what workers or fingerprints get."""
+        import test_evolution
+        self.e.bootstrap_domain(self.op(), 'people', test_evolution.NEW, 'Fictional contract', self.rev())
+        self.e.capture_claim(self.op(), 'people', 'Rowan', 'employer', {'organization': 'Example', 'role': 'advisor'},
+                             [self.source], self.rev())
+        work = self.w.list_evolution_work()['eligible'][0]['work_id']
+        attempt = self.w.claim_evolution_work(self.op(), work)['result']['attempt']
+        inputs = self.w.get_evolution_work(work, attempt)['inputs']
+        self.assertTrue(inputs.get('model_gaps') or inputs.get('claims'))
+
+        def keys(value):
+            if isinstance(value, dict):
+                return set(value) | set().union(*(keys(v) for v in value.values()))
+            if isinstance(value, list):
+                return set().union(*(keys(v) for v in value)) if value else set()
+            return set()
+        self.assertFalse({'trust', 'cited_trust', 'approval_trust'} & keys(inputs))
+        # Readers of query_domain still see it.
+        self.assertIn('cited_trust', self.e.query_domain('people')['provisional'][0])
+
+    def test_every_read_of_an_input_shows_the_level_in_effect(self):
+        """Class: a read serving a stored copy of a computed value (receipts, retried captures)."""
+        arguments = dict(operation_id='later-raised', title='Fictional note', input_type='observation',
+                         content='Fictional owner: mine.', author='Fictional owner', captured=None, coverage='full',
+                         tags=['fixture'])
+        self.core.capture_input(expected_revision=self.head(), **arguments)
+        source = self.core.store.read()[1]['inputs']
+        source_id = next(k for k, row in source.items() if row['operation_id'] == 'later-raised')
+        words = self.ids(self.words('trusted'))
+        self.attended.raise_input_trust(self.op(), [source_id], 'trusted', expected_revision=self.head(), **words)
+        receipt = self.core.get_capture_receipt('later-raised')['receipt']['result']
+        retried = self.core.capture_input(expected_revision=self.head(), **arguments)['result']
+        found = self.core.get_context(source_id, domain='inputs')['matches'][0]
+        for label, shown in (('receipt', receipt), ('retry', retried), ('get_context', found)):
+            with self.subTest(label):
+                self.assertEqual((shown['trust'], shown['provenance']['author_kind']), ('trusted', 'principal'))
+        self.withdraw({'source_id': words['approval_sources'][0]})
+        self.assertEqual(self.core.get_capture_receipt('later-raised')['receipt']['result']['trust'], 'untrusted')
+
+    def test_describing_an_input_twice_keeps_what_was_not_recorded(self):
+        """Class: a computed field fed back as if it were stored."""
+        image = self.core.capture_image(self.op(), self.head(), 'image/png', data_base64=PNG)['result']
+        self.unrecord(image)
+        for label, shown in (('exact read', self.core.get_context(image['source_id'], domain='inputs')['matches'][0]),
+                             ('receipt', self.core.get_capture_receipt(
+                                 self.core.store.read()[1]['inputs'][image['source_id']]['operation_id'])['receipt']['result'])):
+            with self.subTest(label):
+                self.assertEqual((shown['trust'], shown.get('trust_recorded')), ('untrusted', False))
+
+    def test_every_approval_instruction_says_to_save_trusted_words(self):
+        """Class: a client text telling agents to save the user's yes without the level approval needs."""
+        import re
+        import gizmo_core
+        import gateway
+        import evolution
+        import core
+        from pathlib import Path
+        runtime = Path(gizmo_core.RUNTIME)
+        texts = {f'description {k}': v for k, v in gateway.DESCRIPTIONS.items()}
+        for module in (core.Core, evolution.Evolution):
+            for name in dir(module):
+                doc = getattr(getattr(module, name), '__doc__', None)
+                if isinstance(doc, str):
+                    texts[f'{module.__name__}.{name}'] = doc
+        for path in [*runtime.glob('*.py'), *runtime.glob('skills/*/SKILL.md')]:
+            texts[path.name] = path.read_text()
+        approval = re.compile(r'\b(yes|answer|approv\w*|confirm\w*)\b', re.I)
+        missing = []
+        for label, text in texts.items():
+            for found in re.finditer(r'capture_input', text):
+                if text[found.start() - 1:found.start()] in ('"', "'"):
+                    continue  # a tool's name in a list or a lookup, not an instruction
+                before = text[max(0, found.start() - 160):found.start()]
+                after = text[found.end():found.end() + 40]
+                # An instruction to save something with it, in a sentence about the user's yes or answer.
+                instruction = re.search(r'\bsav(e|ed)\b[^.]{0,100}$', before, re.I)
+                if instruction and approval.search(before) and not re.match(r"\s*\(trust='trusted'\)|`\s*with\s*`trust`", after) \
+                        and 'trusted' not in after:
+                    missing.append((label, ' '.join(text[found.start() - 80:found.end() + 20].split())))
+        self.maxDiff = None
+        self.assertEqual(missing, [])
+
+
 class ClientTextTests(unittest.TestCase):
     """Every text a client reads tells an attended client how to save the owner's own words."""
 
