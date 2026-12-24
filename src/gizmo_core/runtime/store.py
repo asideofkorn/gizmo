@@ -567,11 +567,22 @@ class Store:
         tables = (("inputs", set(withdrawn)), ("events", event_ids), ("personal_tasks", task_ids),
                   ("entities", entity_ids), ("identity_judgements", identity_ids), ("identity_decisions", identity_ids))
 
+        # Upload records: earlier versions named the withdrawn files and held the upload's context. The current
+        # record has neither for a withdrawn file (Core removed them at withdrawal), so it replaces every
+        # earlier version that names one.
+        current_uploads = state.get("uploads", {})
+
+        def names_withdrawn(record):
+            return any(entry.get("source_id") in withdrawn for entry in record.get("files", []))
+
         def scrub(doc):
             data, old = doc["data"], doc["receipts"]
             for key, ids in tables:
                 if key in data:
                     data[key] = {k: v for k, v in data[key].items() if k not in ids}
+            if "uploads" in data:
+                data["uploads"] = {k: (current_uploads[k] if names_withdrawn(v) and k in current_uploads else v)
+                                   for k, v in data["uploads"].items() if not names_withdrawn(v) or k in current_uploads}
             for row in data.get("entities", {}).values():
                 # Another handle's flag names the withdrawn one by label.
                 if any(p.get("entity_id") in entity_ids for p in row.get("possible_same_as", [])):
@@ -585,6 +596,7 @@ class Store:
             """Count withdrawn rows and original receipts still present in one state document."""
             data, old = doc["data"], doc["receipts"]
             rows = sum(len(ids & set(data.get(key, {}))) for key, ids in tables)
+            rows += sum(1 for record in data.get("uploads", {}).values() if names_withdrawn(record))
             return rows + sum(1 for key in tombstones if key in old and not old[key].get("withdrawn_by"))
 
         docs, needed = {}, bool(blobs)

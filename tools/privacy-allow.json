@@ -1,6 +1,30 @@
 {
   "binaries": {
-    "evals/mcp-retrieval/fixtures/synthetic.bundle": "fac31379269b9908a80fdb367873f86b7cd278f045cc2a339136243d95f34fb2"
+    "evals/mcp-retrieval/fixtures/synthetic.bundle": "fac31379269b9908a80fdb367873f86b7cd278f045cc2a339136243d95f34fb2",
+    "tests/development/upload_requests/chromium-backslash-in-name.http": "7a01a53b78511c1cfc47ac98953fd3ae4636947ca3a4e5d9802940f5f2307f9c",
+    "tests/development/upload_requests/chromium-camera-only.http": "6532dc7a2f2d4eaa46698ae1e01eaa6b588eba46198e129f8828671f58fa8a15",
+    "tests/development/upload_requests/chromium-eleven.http": "51d1f4b60919708a74e2e583e758d95cb03601645e33e2c54aec58040c2b9e21",
+    "tests/development/upload_requests/chromium-nine-and-camera.http": "6afb30be290c29404433f7a9c0b542e50846bc5ed660d7a0ceb35fa4b3519f6c",
+    "tests/development/upload_requests/chromium-nine.http": "9568b0876ff8f42f2e806bee12cde528de4bc2c2f6d1d205fd97a5f2c31ba94d",
+    "tests/development/upload_requests/chromium-non-ascii-name.http": "cbfb65cd6d5505ee85d3ce1197503df94bd6561bb4cd76a0bf96dcee253116ee",
+    "tests/development/upload_requests/chromium-one.http": "6cb67e25051a53d4ed868abc70ba36918a537ad877935740862d426fad4d3c5c",
+    "tests/development/upload_requests/chromium-quote-in-name.http": "e1a341e993ace156c74fa07e94750074f65f98e26252f3e5731e42481e95fad2",
+    "tests/development/upload_requests/chromium-second-submit-2.http": "24afcc16335129037300f83539222e33df67f5c1cd9cc2bbe7676a92540780c1",
+    "tests/development/upload_requests/chromium-second-submit.http": "3d637a306c47c356a17258bacecc122593f81caa1edbbabab5dbec228b9dd353",
+    "tests/development/upload_requests/chromium-ten-and-camera.http": "11770ea17c02b3fac00f94f04d83e345442ed27828591c74b1483c588b526a84",
+    "tests/development/upload_requests/chromium-ten.http": "7ba39940d14ef0bd7bdc00d75f14be2748e7f3e67d2549d3a97df630280b74ad",
+    "tests/development/upload_requests/webkit-backslash-in-name.http": "93253c34f8b53d08d0b5885e1e5b8cff56da3deb6a2febadcd1bfa2c6d3b9516",
+    "tests/development/upload_requests/webkit-camera-only.http": "5fcda03a2e5a16faa8fa3709e73465f1e19df3e6944e1608e2270b819329ee34",
+    "tests/development/upload_requests/webkit-eleven.http": "2c30a9eb663c65875264215a2cdc24d0269eb5a5d3a1fd8dc01a5ed82c4d9bc7",
+    "tests/development/upload_requests/webkit-nine-and-camera.http": "30ce77d5706488522027bcd4b2c3bc646ba2da3ee78ed05adca7039dc7611d84",
+    "tests/development/upload_requests/webkit-nine.http": "7d14d43736250e045ba63ae10e1504aaf823ce0d239c8e062dcec8eba4fc5e04",
+    "tests/development/upload_requests/webkit-non-ascii-name.http": "0bdc3fb66351411dad4fa1b3a519c437f3a269af723a7795f6f95a906a2be29f",
+    "tests/development/upload_requests/webkit-one.http": "e40d226b32e47207e5360a411ff2308d13a3f5c5f28158cd95a2359728800ca4",
+    "tests/development/upload_requests/webkit-quote-in-name.http": "d3456806151861173e1c7895f75df83d2e9e7eda6b8eca13866164dc48cd959d",
+    "tests/development/upload_requests/webkit-second-submit-2.http": "420f532541aca679938f4304b3a88ec602dac8df0a7640f35b2a04361589729d",
+    "tests/development/upload_requests/webkit-second-submit.http": "ae562151ec50b8196bf17d4b89aa609f3196e368323b67e5bf7ec7666a7fda9f",
+    "tests/development/upload_requests/webkit-ten-and-camera.http": "2948e4b97d5ce9a42a37270b055549ae0ed4f084bf6198dc97217faa394f7f66",
+    "tests/development/upload_requests/webkit-ten.http": "e65f0c3d705ee4d128bb7f9608f585a5e58b190146d7e7b5998dfe7634fc2d86"
   },
   "rules": {
     "tests/development/test_call_log.py": [

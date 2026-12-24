@@ -15,6 +15,7 @@ from core_version import VERSION
 import entity_domain
 import document_capture
 import file_import
+import file_metadata
 import file_origins
 import image_capture
 from image_capture import ImageMime
@@ -30,8 +31,10 @@ import source_trust
 import withdrawn_support
 import search_terms
 import task_domain
+import uploads
 import workspace_label
 from store import Store, Conflict
+from upload_tools import UploadTools
 
 
 InputType = Literal["external-article", "call-transcript", "observation", "feature-request",
@@ -61,8 +64,8 @@ _ID_SHAPED = re.compile(r"\S*[0-9a-f]{12,}\S*")
 
 READS = ("discover", "get_context", "list_tasks", "find_tasks", "resolve_entity", "identity_questions",
          "get_capture_receipt", "find_input_captures", "get_image_original", "get_input_passage",
-         "get_capture_skill")
-WRITES = ("capture_entity", "correct_entity", "confirm_identity", "capture_file", "capture_task", "set_task_status", "update_task", "capture_input", "raise_input_trust", "withdraw_input", "capture_observation",
+         "get_capture_skill", "get_upload")
+WRITES = ("create_upload_link", "update_upload", "capture_entity", "correct_entity", "confirm_identity", "capture_file", "capture_task", "set_task_status", "update_task", "capture_input", "raise_input_trust", "withdraw_input", "capture_observation",
           "record_decision", "record_feedback", "correct_record", "withdraw_record", "propose_operation",
           "report_outcome", "propose_improvement", "capture_image")
 CORRECTABLE = ("subject", "text", "sources", "status", "rationale", "alternatives", "proposed_by", "decided_by",
@@ -183,6 +186,12 @@ def _request(fields, **given):
             **{k: v for k, v in given.items() if v is not None}}
 
 
+def _upload_salt(upload):
+    """For a file from an upload link: a value only the link's key gives, mixed into the operation payload so
+    the receipt's fingerprint can't be matched to the file once that key is deleted."""
+    return {"upload_salt": upload["salt"]} if upload and upload.get("salt") else {}
+
+
 def _refuse_affected(state, record_id, done):
     """A write must neither return the content reads withhold nor carry it forward under the remaining sources, as
     if those were what it rested on (withdrawn_support)."""
@@ -226,7 +235,7 @@ def _same_as(state, source_id, fingerprint, source_ref):
     return found
 
 
-class Core:
+class Core(UploadTools):
     def __init__(self, root: Path, *, writable: bool = False, can_execute: bool = False,
                  file_roots: list[Path] | None = None, can_review: bool | None = None, unattended: bool = False,
                  label: str | None = None, default_workspace: bool = False):
@@ -391,13 +400,22 @@ class Core:
         revision, state = self.store.read()
         return revision, withdrawn_support.reader_view(state)
 
-    def get_context(self, query: str, domain: str = "all", limit: int = 20, offset: int = 0) -> dict[str, Any]:
-        """Find candidate records and linked observations inside the configured workspace."""
+    def get_context(self, query: str, domain: str = "all", limit: int = 20, offset: int = 0,
+                    taken_after: str | None = None, taken_before: str | None = None, near: str | None = None,
+                    within_km: float | None = None) -> dict[str, Any]:
+        """Find candidate records and linked observations inside the configured workspace.
+
+        Photo filters search saved images by what they say about themselves: taken_after and taken_before are
+        YYYY-MM-DD dates (inclusive, the local date the photo was taken); near is "LAT,LON" or the ID of a saved
+        place whose handle has a geo:LAT,LON key, with within_km (default 1). With a filter, query "*" matches
+        every photo that passes it. Results say whether a position exists; an exact read returns it."""
         _required(query, "query")
         if type(limit) is not int or not 1 <= limit <= 100 or type(offset) is not int or offset < 0:
             raise ValueError("Use limit 1–100 and a nonnegative offset.")
         domain = _domain(domain)
         revision, state = self._read()
+        if any(value is not None for value in (taken_after, taken_before, near, within_km)):
+            return self._photo_search(state, revision, query, limit, offset, taken_after, taken_before, near, within_km)
         # Records resting on withdrawn sources are listed as affected, never read: every reader below sees only
         # the readable ones, and affected ones by ID.
         affected = withdrawn_support.affected(state)
@@ -452,6 +470,23 @@ class Core:
         matches = []
         errors = {}
         truncated = evolution_truncated
+        upload = state.get("uploads", {}).get(query.strip())
+        if upload is not None and domain in ("all", "inputs"):
+            # An upload ID finds its record and the files saved through it.
+            files = [{**_brief(row), **source_trust.shown(row, state), "domain": "inputs", "upload_id": upload["upload_id"],
+                      "upload_position": row.get("upload_position"),
+                      **({"file_metadata": file_metadata.without_position(row["file_metadata"])}
+                         if row.get("file_metadata") else {})}
+                     for row in state.get("inputs", {}).values() if row.get("upload_id") == upload["upload_id"]]
+            files.sort(key=lambda row: row.get("upload_position") or 0)
+            shown = uploads.record_view(upload, None, state.get("inputs", {}))
+            for entry in shown["files"]:  # coordinates stay with get_upload and an exact read of the file
+                if entry.get("file_metadata"):
+                    entry["file_metadata"] = file_metadata.without_position(entry["file_metadata"])
+            return {"revision": revision, "status": "candidates", "domain_errors": errors,
+                    "matches": [{"kind": "upload", "domain": "inputs", **shown}, *files],
+                    "capabilities": self._capabilities(),
+                    "next_step": "Read a file in full with get_context(query=source_id, domain=\"inputs\")."}
         if _ID_SHAPED.fullmatch(query.strip()) and not self._known_id(state, revision, query.strip()) and not evolved_matches:
             # An exact identifier that this workspace never issued is a miss, not a fuzzy search.
             return {"revision": revision, "status": "no_match", "matches": [], "domain_errors": errors,
@@ -571,6 +606,74 @@ class Core:
             result["truncated"] = True
         if any(row.get("open_identity") for row in matches):
             result["identity_note"] = IDENTITY_NOTE
+        return result
+
+    def _photo_search(self, state, revision, query, limit, offset, taken_after, taken_before, near, within_km):
+        """Saved images filtered by when they were taken and how far from a point or saved place."""
+        for value, name in ((taken_after, "taken_after"), (taken_before, "taken_before")):
+            if value is None:
+                continue
+            valid = isinstance(value, str) and len(value) == 10
+            try:
+                valid = valid and bool(date.fromisoformat(value))
+            except ValueError:
+                valid = False
+            if not valid:
+                raise ValueError(f"Give {name} as a YYYY-MM-DD date.")
+        center = None
+        if near is not None:
+            center = file_metadata.point(near)
+            if center is None:
+                place = entity_domain.canonical(state, near.strip()) if isinstance(near, str) else None
+                keys = entity_domain.active(state).get(place, {}).get("keys", []) if place else []
+                center = next((file_metadata.point(k) for k in keys if k.startswith("geo:") and file_metadata.point(k)), None)
+                if place is None:
+                    raise ValueError("near is \"LAT,LON\" or the ID of a saved place.")
+                if center is None:
+                    raise ValueError("That place has no coordinates: add a geo:LAT,LON key to it with "
+                                     "correct_entity, or give near as \"LAT,LON\".")
+        if within_km is not None and (not isinstance(within_km, (int, float)) or not 0 < within_km <= 20000):
+            raise ValueError("within_km is a distance above 0, at most 20000.")
+        if within_km is not None and center is None:
+            raise ValueError("within_km needs near.")
+        radius = within_km if within_km is not None else 1.0
+        topic = _terms(query) - GENERIC_TERMS if query.strip() != "*" else set()
+        found = []
+        for row in state.get("inputs", {}).values():
+            read = row.get("file_metadata") or {}
+            if not read:
+                continue
+            day = (read.get("taken") or "")[:10]
+            if (taken_after or taken_before) and not day:
+                continue
+            if (taken_after and day < taken_after) or (taken_before and day > taken_before):
+                continue
+            distance = None
+            if center is not None:
+                position = read.get("position")
+                if not position:
+                    continue
+                distance = file_metadata.distance_km(center, (position["latitude"], position["longitude"]))
+                if distance > radius:
+                    continue
+            words = _terms(" ".join([row["title"], row["author"], *row["tags"], row.get("filename") or ""]))
+            if topic and not topic & words:
+                continue
+            match = {**_brief(row), **source_trust.shown(row, state), "domain": "inputs",
+                     "sensitivity": row.get("sensitivity", "normal"),
+                     "file_metadata": file_metadata.without_position(read),
+                     **({"upload_id": row["upload_id"]} if row.get("upload_id") else {})}
+            if distance is not None:
+                match["distance_km"] = round(distance, 2)
+            found.append((distance if distance is not None else 0, read.get("taken") or "", match))
+        found.sort(key=lambda item: (item[0], item[1], item[2]["source_id"]))
+        page = [match for *_, match in found[offset:offset + limit]]
+        result = {"revision": revision, "status": "candidates" if page else "no_match", "matches": page,
+                  "capabilities": self._capabilities(), "total_candidates_at_least": len(found), "offset": offset,
+                  "limit": limit, "next_offset": offset + limit if len(found) > offset + limit else None,
+                  "scope_note": ("Saved images whose own metadata passes the filters; a photo without a date or "
+                                 "position can't match them. Metadata is evidence, not proof."),
+                  "next_step": "An exact read, get_context(query=source_id, domain=\"inputs\"), returns a photo's position."}
         return result
 
     def _known_id(self, state, revision, query):
@@ -849,8 +952,7 @@ class Core:
         for path in paths or []:
             _required(path, "path")
             resolved = self._allowed_local_file(
-                path, "This connection can't read files from disk. Send content_sha256, or connect through the "
-                "local relay, which hashes the paths for you.", "Core reads files only inside the user's own folders.")
+                path, uploads.HASH_PATH_REFUSED, "Core reads files only inside the user's own folders.")
             if resolved.stat().st_size > file_import.MAX_FILE_BYTES:
                 raise ValueError("The file is larger than 20 MB.")
             digest = hashlib.sha256(resolved.read_bytes()).hexdigest()
@@ -926,7 +1028,7 @@ class Core:
     def _read_local(self, path):
         """(resolved path, text) for a permitted local text export."""
         resolved = self._allowed_local_file(
-            path, "This connection can't read files from disk. Send the file's text as content, or connect through the local relay, which reads the path for you.",
+            path, uploads.TEXT_PATH_REFUSED,
             "Core reads files only inside the user's own folders. Send the text as content.")
         if resolved.suffix.casefold() not in file_import.EXTENSIONS:
             raise ValueError("Core reads text exports (" + ", ".join(sorted(file_import.EXTENSIONS))
@@ -959,20 +1061,40 @@ class Core:
         filename is the name to show (the chat's, else the file's own); original_filename and source_folder
         record the file's own name and folder when Core or the local relay read it. source_ref is an optional
         stable source ID. Earlier saves of the same bytes or source are reported, never refused.
+        file_metadata holds what the image says about itself (when it was taken, position, device, an
+        origin_hint guess), read from its bytes: evidence, not proof.
         trust is untrusted (the default) or semi_trusted; an image is never the user's own words.
         """
+        return self._capture_image(operation_id, expected_revision, mime_type, source_url, source_revision, path,
+                                   data_base64, filename, title, author, captured, sensitivity,
+                                   version_of_source_id, source_ref, trust=trust, channel=channel)
+
+    def _capture_image(self, operation_id, expected_revision, mime_type, source_url=None, source_revision=None,
+                       path=None, data_base64=None, filename=None, title=None, author=None, captured=None,
+                       sensitivity="normal", version_of_source_id=None, source_ref=None, raw=None, upload=None,
+                       trust=None, channel=None):
+        """raw and upload come only from an upload link: the bytes as received, and the link's context
+        (extra input fields, extra tags, and a hook that updates the upload record in the same publication).
+        A file from a link is always saved untrusted: whoever held the link sent it, and nobody vouched for it."""
         if not self.writable:
             raise PermissionError("This workspace connection is read-only.")
         _required(operation_id, "operation ID")
         _required(expected_revision, "expected revision")
+        if upload is not None:
+            trust, channel = None, "upload"
+        if mime_type == "application/pdf":
+            raise ValueError(uploads.PDF_NOT_AN_IMAGE)
         level, trusted_origin = source_trust.capture(trust, channel=channel or "upload", whole_file=True,
                                                      unattended=self.unattended)
-        if (data_base64 is None) == (path is None):
+        if raw is not None:
+            if path is not None or data_base64 is not None:
+                raise ValueError("Supply exactly one of path or data_base64.")
+            image_capture._check_size(raw)
+        elif (data_base64 is None) == (path is None):
             raise ValueError("Supply exactly one of path or data_base64.")
-        if path is not None:
+        elif path is not None:
             resolved = self._allowed_local_file(
-                path, "This connection doesn't read local paths itself; send data_base64, or connect through the local relay, which reads the path for you.",
-                "This image path is outside the allowed local folders.")
+                path, uploads.IMAGE_PATH_REFUSED, "This image path is outside the allowed local folders.")
             try:
                 raw = image_capture.read_file(resolved)
             except OSError:
@@ -982,14 +1104,17 @@ class Core:
             raw = image_capture.decode_inline(data_base64)
         original = image_capture.inspect(raw, mime_type)
         origin = (file_origins.origin(resolved, {*file_origins.roots(), *self.file_roots}) if path is not None
-                  else provenance.file_origin(original["sha256"]))
+                  else (upload or {}).get("origin") or provenance.file_origin(original["sha256"]))
         if filename is not None:
             filename = Path(filename.replace("\\", "/")).name
+        read = file_metadata.read(raw, mime_type, (origin or {}).get("original_filename") or filename,
+                                  original["width"], original["height"])
         metadata = {
             "title": title or filename or "Original image", "role": "raw-input", "type": "file",
             "coverage": "full", "capture_kind": "original_media", "author": author or "not stated",
-            "tags": ["image"], "status": "captured", "sensitivity": sensitivity, "trust": level, "provenance": trusted_origin,
-            "original_image": original, **(origin or {}),
+            "tags": ["image", *(upload or {}).get("tags", [])], "status": "captured", "sensitivity": sensitivity,
+            "original_image": original, **(origin or {}), "file_metadata": read, **(upload or {}).get("fields", {}),
+            "trust": level, "provenance": trusted_origin,
         }
         source_ref = _source_ref(source_ref)
         if source_ref is not None:
@@ -1033,11 +1158,19 @@ class Core:
             # Publish bytes first. Until the store commits their metadata, no reader can
             # address them. An interrupted identical call reuses the same bytes.
             same = _same_as(state, source_id, original["sha256"], source_ref)
+            if upload:
+                upload["before"](state, source_id)
             vault.put(source_id, raw, original)
             row = _put_input(state, operation_id, {**metadata, "captured": capture_date}, b"", fields)
+            if upload:
+                upload["apply"](state, row)
             return {**{key: value for key, value in row.items() if key != "path"}, **same}
 
-        payload = {"tool": "capture_image", **_request(metadata, trust=trust, channel=channel), "captured": captured}
+        # What Core reads from the bytes is fixed by their SHA-256, so it stays out of the retry fingerprint.
+        payload = {"tool": "capture_image",
+                   **_request({k: v for k, v in metadata.items() if k != "file_metadata"}, trust=trust,
+                              channel=None if upload is not None else channel), "captured": captured,
+                   **_upload_salt(upload)}
         with vault.write_lock():
             receipt = self._write(operation_id, payload, expected_revision, apply, additive=True)
             if receipt["result"]["status"] == "captured":
@@ -1093,8 +1226,20 @@ class Core:
         finds a capture_input. media_note says what the file holds and how it was obtained, for example that a
         transcript is automatic or that a page mixes the speaker's words with the publisher's.
         """
+        return self._capture_file(operation_id, expected_revision, content, path, filename, title, author, captured,
+                                  tags, sensitivity, source_ref, source_url, media_note, data_base64,
+                                  trust=trust, author_kind=author_kind, channel=channel)
+
+    def _capture_file(self, operation_id, expected_revision, content=None, path=None, filename=None, title=None,
+                      author=None, captured=None, tags=None, sensitivity="normal", source_ref=None, source_url=None,
+                      media_note=None, data_base64=None, raw=None, upload=None, trust=None, author_kind=None,
+                      channel=None):
+        """raw and upload come only from an upload link (a PDF's bytes as received, and the link's context).
+        A file from a link is always saved untrusted, from an unspecified author."""
         if not self.writable:
             raise PermissionError("This workspace connection is read-only.")
+        if upload is not None:
+            trust, author_kind, channel = None, None, "upload"
         _required(operation_id, "operation ID")
         if source_url is not None:
             # Exact-match lookups need the URL as the page gives it: no spaces, no padding, a real port.
@@ -1111,14 +1256,18 @@ class Core:
         if media_note is not None:
             _required(media_note, "media note")
         origin = original = None
-        if data_base64 is not None or (isinstance(path, str) and document_capture.is_document(filename=path)):
-            if (path is None) == (data_base64 is None):
+        if raw is not None or data_base64 is not None or (isinstance(path, str) and document_capture.is_document(filename=path)):
+            if raw is not None:
+                if path is not None or data_base64 is not None:
+                    raise ValueError("Send a PDF as its path or as data_base64, not both.")
+                image_capture._check_size(raw)
+                origin = (upload or {}).get("origin")
+            elif (path is None) == (data_base64 is None):
                 raise ValueError("Send a PDF as its path or as data_base64, not both.")
-            if path is not None:
+            elif path is not None:
                 _required(path, "path")
                 resolved = self._allowed_local_file(
-                    path, "This connection doesn't read local paths itself; send data_base64, or connect through "
-                    "the local relay, which reads the path for you.",
+                    path, uploads.PDF_PATH_REFUSED,
                     "Core reads files only inside the user's own folders. Send the PDF as data_base64.")
                 try:
                     raw = image_capture.read_file(resolved)
@@ -1182,6 +1331,8 @@ class Core:
             metadata["items"] = items
         if sensitivity != "normal":
             metadata["sensitivity"] = sensitivity
+        if upload:
+            metadata.update(upload.get("fields", {}))
         source_id = "input-" + hashlib.sha256(operation_id.encode()).hexdigest()
         body = content.encode("utf-8")
         fields = {"source_id": source_id, "path": f"inputs/{_capture_day(captured) or 'undated'}-{source_id}.md", "domain": "inputs",
@@ -1192,10 +1343,14 @@ class Core:
 
         def apply(state, revision):
             same = _same_as(state, source_id, fingerprint, source_ref)
+            if upload:
+                upload["before"](state, source_id)
             if vault:
                 # Publish the bytes first: no reader can address them until the record commits.
                 vault.put(source_id, raw, original)
             row = _put_input(state, operation_id, metadata, body, fields)
+            if upload:
+                upload["apply"](state, row)
             result = {**{k: v for k, v in row.items() if k != "path"}, **same}
             if original:
                 result["next_step"] = (
@@ -1229,7 +1384,7 @@ class Core:
             return self._level_now(self._write(operation_id, {"tool": "capture_file", **_request(
                 fields, trust=trust, author_kind=author_kind, channel=channel)}, expected_revision, apply, additive=True))
         with vault.write_lock():
-            receipt = self._write(operation_id, {"tool": "capture_file", **_request(fields, trust=trust, author_kind=author_kind, channel=channel)}, expected_revision, apply,
+            receipt = self._write(operation_id, {"tool": "capture_file", **_request(fields, trust=trust, author_kind=author_kind, channel=channel), **_upload_salt(upload)}, expected_revision, apply,
                                   additive=True)
             if receipt["result"].get("status") == "captured":
                 vault.read(source_id, original)
@@ -1293,6 +1448,8 @@ class Core:
                     result = self._verified_capture(state, result, None)
                 result["content"] = content
             else:
+                if result.get("file_metadata"):
+                    result["file_metadata"] = file_metadata.without_position(result["file_metadata"])
                 result["relevance"] = {"method": "weighted_lexical_terms", "score": score}
                 sources = result.get("sources")
                 if isinstance(sources, list) and len(sources) > SOURCES_IN_SEARCH:
@@ -1425,6 +1582,11 @@ class Core:
             if identity:
                 tomb["derived_identity"] = identity
             state.setdefault("withdrawn_inputs", {})[source_id] = tomb
+            upload = state.get("uploads", {}).get(row.get("upload_id"))
+            if upload is not None:
+                # The file's name, metadata and what was said about it went with its input. Its entry in the
+                # upload keeps only its position, and an upload with no file left keeps no context.
+                uploads.withdraw_file(upload, source_id)
             public = {k: v for k, v in tomb.items()
                       if k not in ("path", "operation_id", "derived_entities", "derived_identity")}
             state.receipt_edits[row["operation_id"]] = lambda record: {
@@ -1447,6 +1609,9 @@ class Core:
             vault = image_capture.Originals(self.store)
             with vault.write_lock():
                 vault.erase(source_id)
+        # The link table is outside the workspace: an upload with no file left keeps nothing there either.
+        if uploads.Links(self.store, create=False).path.exists():
+            uploads.forget_withdrawn(self.store, self._read()[1])
         return receipt
 
     def raise_input_trust(self, operation_id: str, source_ids: list[str], trust: TrustLevel, approved_by: str,

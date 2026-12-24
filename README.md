@@ -144,7 +144,7 @@ gizmo-core --workspace /absolute/path/to/workspace serve-http \
 
 The server binds to loopback only. A token's scope picks the profile: `gizmo.read` the read profile, `gizmo.write` the `--write --apply` profile. Operator and worker tools and `capture_file` are never served remotely. Each request writes one line to the call log, without tokens, arguments or record content.
 
-[docs/REMOTE-ACCESS.md](docs/REMOTE-ACCESS.md) is the full reference: what is exposed, how tokens are checked (signatures or introspection), limits, the audit log, and `gizmo-core-watch`, which alerts on unexpected remote access. [docs/TWO-WORKSPACES.md](docs/TWO-WORKSPACES.md) covers connecting a second workspace and what a remote token can read.
+A hosted assistant saves photos and PDFs through one-time upload links, served by `gizmo-core serve-uploads`: [docs/UPLOAD-LINKS.md](docs/UPLOAD-LINKS.md) covers what holding a link allows, how files are trusted and the page's limits. [docs/REMOTE-ACCESS.md](docs/REMOTE-ACCESS.md) is the full reference: what is exposed, how tokens are checked (signatures or introspection), limits, the audit log, and `gizmo-core-watch`, which alerts on unexpected remote access. [docs/TWO-WORKSPACES.md](docs/TWO-WORKSPACES.md) covers connecting a second workspace and what a remote token can read.
 
 ### Running it day to day
 
@@ -169,6 +169,6 @@ Tests run against the installed package, with real MCP and process boundaries, o
 | `tools/` | Coordinator, dispatcher, reports, problem triage, privacy check |
 | `ops/` | macOS launch agents, install and backup scripts |
 | `evals/` | Fictional evaluation harnesses and recorded results |
-| `docs/` | Guides: [quick start](docs/QUICKSTART.md), [two workspaces](docs/TWO-WORKSPACES.md), [remote access](docs/REMOTE-ACCESS.md), [writer identity](docs/WRITER-IDENTITY.md), [operations](docs/OPERATIONS.md), [evolution](docs/EVOLUTION.md), [reference-first work](docs/REFERENCE-FIRST.md), the [decision judge](docs/JUDGE.md), the [decision brief](docs/BRIEF.md) and decision records ([docs/decisions/](docs/decisions/)) |
+| `docs/` | Guides: [quick start](docs/QUICKSTART.md), [two workspaces](docs/TWO-WORKSPACES.md), [remote access](docs/REMOTE-ACCESS.md), [upload links](docs/UPLOAD-LINKS.md), [writer identity](docs/WRITER-IDENTITY.md), [operations](docs/OPERATIONS.md), [evolution](docs/EVOLUTION.md), [reference-first work](docs/REFERENCE-FIRST.md), the [decision judge](docs/JUDGE.md), the [decision brief](docs/BRIEF.md) and decision records ([docs/decisions/](docs/decisions/)) |
 
 [SECURITY.md](SECURITY.md) describes the trust boundaries: one operator per workspace, source content treated as evidence rather than instructions, and no network exposure without an authenticated transport.

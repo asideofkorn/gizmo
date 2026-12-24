@@ -182,6 +182,17 @@ class RemoteGatewayTests(GatewayCase):
         self.assertIn("content_sha256", descriptions["find_input_captures"])
         for text in descriptions.values():
             self.assertNotIn("answer_claim_proposal", text)
+        # Only a connection that can make an upload link is told to use one.
+        self.assertIn("any PDF, give the user a link with create_upload_link", instructions)
+        self.assertIn("doesn't take a PDF: use create_upload_link", descriptions["capture_image"])
+        reader = await self.rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
+                                               "clientInfo": {"name": "fixture-client", "version": "1"}},
+                                token="fixture-read-token")
+        self.assertNotIn("create_upload_link", reader.json()["result"]["instructions"])
+        listed = await self.rpc("tools/list", token="fixture-read-token")
+        read = {tool["name"]: tool["description"] for tool in listed.json()["result"]["tools"]}
+        self.assertNotIn("create_upload_link", read)
+        self.assertNotIn("capture_image", read)
 
     @served
     async def test_read_scope_cannot_write_and_write_scope_saves_once(self):
@@ -248,7 +259,14 @@ class RemoteGatewayTests(GatewayCase):
     async def test_body_limit_and_rate_limit(self):
         message = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
                    "params": {"name": "capture_input", "arguments": {"content": "A" * remote.MAX_BODY}}}
-        self.assertEqual((await self.rpc("tools/call", body=json.dumps(message).encode())).status_code, 413)
+        refused = await self.rpc("tools/call", body=json.dumps(message).encode())
+        self.assertEqual(refused.status_code, 413)
+        # The refusal says where a large file goes, promises a link only to a connection that can make one, and
+        # echoes nothing of the request.
+        said = refused.json()["error"]["message"]
+        self.assertIn("create_upload_link", said)
+        self.assertIn("if this connection can save", said)
+        self.assertNotIn("AAAA", refused.text)
         statuses = [(await self.rpc("ping", token="fixture-read-token")).status_code for _ in range(remote.RATE_LIMIT + 1)]
         self.assertEqual(statuses[:remote.RATE_LIMIT], [200] * remote.RATE_LIMIT)
         self.assertEqual(statuses[-1], 429)

@@ -70,7 +70,8 @@ class ToolAnnotationTests(unittest.IsolatedAsyncioTestCase):
             self.assertIs(hints.openWorldHint, False, name)
             if name not in reads:
                 self.assertIs(hints.readOnlyHint, False, name)
-                self.assertIs(hints.idempotentHint, True, name)
+                # A new upload link on every call; every other mutation takes an operation ID.
+                self.assertIs(hints.idempotentHint, name != "create_upload_link", name)
         for name in additive:
             self.assertIs(tools[name].destructiveHint, False, name)
         for name in destructive:
@@ -81,13 +82,14 @@ class ToolAnnotationTests(unittest.IsolatedAsyncioTestCase):
             "discover", "get_context", "list_tasks", "find_tasks", "resolve_entity", "identity_questions",
             "get_capture_receipt", "find_input_captures", "get_image_original", "get_input_passage",
             "get_capture_skill", "discover_evolution", "query_domain", "get_evolution_worker_skill", "list_claim_repairs",
-            "get_evolution_batch", "get_extraction_coverage", "get_claim_history",
+            "get_evolution_batch", "get_extraction_coverage", "get_claim_history", "get_upload",
         }
         read = await self.observed_tools(())
         self.check_annotations(read, read_names)
         self.assertNotIn("capture_input", read)
         write = await self.observed_tools(("--write",))
-        self.check_annotations(write, read_names, additive=("capture_input", "capture_image", "capture_task"),
+        self.check_annotations(write, read_names, additive=("capture_input", "capture_image", "capture_task",
+                                                            "create_upload_link"),
                                destructive=("withdraw_input", "withdraw_record", "nominate_domain"))
         self.assertNotIn("execute_operation", write)
         self.assertNotIn("review_domain_change", write)

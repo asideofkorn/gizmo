@@ -75,6 +75,9 @@ COLLECTIONS = {
     # Added without a schema change: a record each, so withdrawal and purging act on one rule or proposal.
     'standing_rules':'extension', 'claim_proposals':'extension', 'claim_changes':'extension',
     'retired_claims':'extension',
+    # An upload's file entries name their inputs as source_id, so a record that still names a withdrawn file is
+    # withheld and its earlier versions are purged; Core drops the ID from the entry when the file is withdrawn.
+    'uploads':'extension',
 }
 
 
