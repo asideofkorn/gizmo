@@ -762,6 +762,7 @@ class Core:
         fields = {"source_id": source_id, "path": path, "domain": "inputs", **metadata,
                   "content_sha256": hashlib.sha256(body).hexdigest()}
         actual = input_capture.kind(fields, content)
+        written = []
 
         def apply(state, revision):
             if coverage in {"full", "excerpt", "summary", "transcribed"} and actual == "reference":
@@ -778,12 +779,16 @@ class Core:
                 if previous["content_sha256"] == fields["content_sha256"] and old_kind == actual:
                     raise ValueError("This version retains the same input. Report the existing capture.")
             same = _same_as(state, source_id, fields["content_sha256"], source_ref)
+            written[:] = [state]
             return {**_put_input(state, operation_id, metadata, body, fields), **same}
         receipt = self._write(operation_id, {"tool": "capture_input", **_request(fields, trust=trust, author_kind=author_kind,
                                                                            channel=channel)},
                               expected_revision, apply, additive=True)
         if receipt["result"]["status"] == "captured":
-            receipt["result"] = input_capture.describe(receipt["result"], content, state=self._read()[1])
+            # A new capture is described from the state its write produced, without loading the workspace again;
+            # only a retry answered from its stored receipt reads the level in effect now (a raise may have followed).
+            state = written[-1] if written else self._read()[1]
+            receipt["result"] = input_capture.describe(receipt["result"], content, state=state)
         return receipt
 
     def _level_now(self, receipt):
