@@ -157,6 +157,14 @@ class Links:
                 raise
         return upload_id, secret, created + minutes * 60
 
+    def purge(self):
+        """Delete link rows past their time now, without waiting for a tool call to open the table."""
+        try:
+            with self._db() as db:
+                self._purge(db)
+        except FileNotFoundError:
+            pass
+
     @staticmethod
     def _purge(db):
         """Delete every link KEEP_UNUSED_DAYS after it expired. One with files saved lives on as its workspace
@@ -357,8 +365,10 @@ def forget_withdrawn(store, state):
     """Empty the link row of every upload whose files were all withdrawn. Run after a withdrawal and by
     purge-withdrawn, so a withdrawal interrupted before this step is finished by the next one."""
     gone = [upload_id for upload_id, record in state.get("uploads", {}).items() if record.get("status") == "withdrawn"]
+    links = Links(store, create=False)
     if gone:
-        Links(store, create=False).forget(gone)
+        links.forget(gone)
+    links.purge()
     return len(gone)
 
 

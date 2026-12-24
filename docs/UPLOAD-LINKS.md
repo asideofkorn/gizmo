@@ -43,8 +43,9 @@ Limits the page enforces on its own:
 | --- | --- |
 | Open connections | 16; one more is closed unanswered |
 | A connection that sends nothing | dropped after 20 seconds |
+| A request's line and headers | must all arrive within 20 seconds, however they are paced; otherwise the connection is closed unanswered |
 | Submissions being received | one at a time; another gets 503 with `Retry-After` |
-| One submission's body | at most 10 files of 20 MiB plus the form; refused by its declared length before it is read; must arrive within 10 minutes |
+| One submission's body | at most 10 files of 20 MiB plus the form; refused by its declared length before it is read; must arrive within 10 minutes from its first byte, one deadline whatever the pacing, after which the submission gets 408 and the page is free for the next one |
 | Wrong links | after 30 in a minute, further wrong links get 429; a link that opens is still served |
 
 One submission is held in memory while it is saved, so allow about 400 MiB for the process at its peak.
@@ -64,7 +65,7 @@ The page loads no scripts, fonts or anything from another site, and its response
 
 - **Each file** goes through `capture_image`'s or `capture_file`'s checks (type by content, size, structure) and is saved as an input with the link's title, tags, sensitivity, handles and related sources, plus `upload_id` and `upload_position`. Receipts, withdrawal and duplicate reporting work as for any input. Originals are kept byte for byte.
 - **The upload record** (workspace, both stores) appears when the first file is saved. It holds the status, reason and who gave it, note, context, times, writer, and per file only its position, type, size, result and source ID, or why it failed. It never holds a file's name, hash or metadata.
-- **The link table** (`gizmo-uploads-v1/links.sqlite3`, a private folder beside the originals) holds a link until 7 days after it expired: the secret's hash, the context, and for a file that failed, its name. It never holds a file's hash. A link that saved nothing is then gone entirely. Backups do not include this file.
+- **The link table** (`gizmo-uploads-v1/links.sqlite3`, a private folder beside the originals) holds a link until 7 days after it expired: the secret's hash, the context, and for a file that failed, its name. It never holds a file's hash. A link that saved nothing is then gone entirely. The running `serve-uploads` deletes such rows every hour, and `purge-withdrawn` does so too, so a row does not wait for a tool call. Backups do not include this file.
 
 A submission interrupted partway can be retried with the same link until shortly after it expires. What a link has already saved is read from the workspace's own inputs, not from the link table, and checked again inside each save, so a file is not saved twice wherever the earlier submission stopped, including a process that died between two steps. A link saves the same bytes once: a second copy of a file in one submission, or in a retry, is not saved again. If a submission is never retried, the upload reads `partly_complete`.
 

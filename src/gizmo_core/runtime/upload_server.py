@@ -18,6 +18,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import ipaddress
 import json
 import re
+import socket
 import sys
 import threading
 import time
@@ -33,8 +34,9 @@ DEFAULT_PORT = 8232
 MAX_BODY = uploads.MAX_FILES * 20 * 1024 * 1024 + 2 * 1024 * 1024
 FAILED_PER_MINUTE = 30
 MAX_CONNECTIONS = 16      # open connections at once; more are closed unanswered
-HEADER_SECONDS = 20       # a connection that sends nothing for this long is dropped
-BODY_SECONDS = 600        # one submission's whole body must arrive within this
+HEADER_SECONDS = 20       # a request's line and headers must all arrive within this, and a silent connection is dropped
+BODY_SECONDS = 600        # one submission's whole body must arrive within this, however it is paced
+PURGE_SECONDS = 3600      # how often the running server deletes link rows past their time
 MAX_PARTS = uploads.MAX_FILES + 8  # form parts read from one submission: the files and a few fields
 AGENT = "serve-uploads"   # the writer recorded on what this process saves, set by the server itself
 LINK_PATH = re.compile(r"/u/([A-Za-z0-9_-]{1,100})\Z")
@@ -232,6 +234,19 @@ class Server(ThreadingHTTPServer):
         finally:
             self.slots.release()
 
+    housekeeping = None
+    _kept = 0.0
+
+    def service_actions(self):
+        """Between requests: delete expired link rows on a schedule, so they go whether or not any tool is called."""
+        super().service_actions()
+        if self.housekeeping and time.monotonic() - self._kept >= PURGE_SECONDS:
+            self._kept = time.monotonic()
+            try:
+                self.housekeeping()
+            except Exception:  # a locked or missing table is tried again next time
+                pass
+
 
 def build_server(core, host="127.0.0.1", port=DEFAULT_PORT, log=None, limiter=None):
     """An HTTP server for the upload page. core is a writable Core for the workspace."""
@@ -246,6 +261,37 @@ def build_server(core, host="127.0.0.1", port=DEFAULT_PORT, log=None, limiter=No
         protocol_version = "HTTP/1.1"
         timeout = HEADER_SECONDS  # socket timeout: a silent connection is dropped
 
+        def setup(self):
+            super().setup()
+            # One clock for the whole request line and headers, whatever the pacing: a sender who trickles a
+            # byte at a time is cut off at the same moment as one who sends nothing.
+            self._cut_off = False
+            self._headers_timer = threading.Timer(self.timeout, self._cut)
+            self._headers_timer.daemon = True
+            self._headers_timer.start()
+
+        def _cut(self):
+            self._cut_off = True
+            try:
+                self.connection.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+        def parse_request(self):
+            parsed = super().parse_request()
+            self._headers_timer.cancel()  # the headers arrived; a body has its own deadline
+            if self._cut_off:  # what was read is whatever had arrived when the time ran out: not a request
+                self.close_connection = True
+                return False
+            return parsed
+
+        def finish(self):
+            self._headers_timer.cancel()
+            try:
+                super().finish()
+            except OSError:
+                pass  # the connection was cut
+
         def log_message(self, *_args):
             pass  # the default line holds the path, which holds the secret
 
@@ -256,10 +302,13 @@ def build_server(core, host="127.0.0.1", port=DEFAULT_PORT, log=None, limiter=No
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Connection", "close")
-            self.end_headers()
-            if self.command != "HEAD":
-                self.wfile.write(body)
             self.close_connection = True
+            try:
+                self.end_headers()
+                if self.command != "HEAD":
+                    self.wfile.write(body)
+            except OSError:
+                pass  # the other side has gone; there is nobody to answer
 
         def _refuse(self, outcome):
             limiter.failed()
@@ -281,19 +330,27 @@ def build_server(core, host="127.0.0.1", port=DEFAULT_PORT, log=None, limiter=No
             return True
 
         def _read_body(self, length):
-            """The request body, or None when it doesn't arrive whole within BODY_SECONDS."""
+            """The request body, or None when it doesn't arrive whole within BODY_SECONDS. The deadline is one
+            wall-clock time for the whole body: it is checked after every read from the socket, and no read waits
+            past it, so neither a stalled nor a trickled body holds the submission lock longer."""
             deadline, chunks, left = time.monotonic() + BODY_SECONDS, [], length
             while left:
-                if time.monotonic() > deadline:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
                     return None
                 try:
-                    chunk = self.rfile.read(min(left, 1024 * 1024))
+                    self.connection.settimeout(min(self.timeout, remaining))
+                    chunk = self.rfile.read1(min(left, 1024 * 1024))
                 except OSError:  # includes the socket timeout
                     return None
                 if not chunk:
                     return None
                 chunks.append(chunk)
                 left -= len(chunk)
+            try:
+                self.connection.settimeout(self.timeout)
+            except OSError:
+                return None
             return b"".join(chunks)
 
         def do_GET(self):
@@ -375,7 +432,9 @@ def build_server(core, host="127.0.0.1", port=DEFAULT_PORT, log=None, limiter=No
 
         do_PUT = do_DELETE = do_PATCH = do_OPTIONS = _other
 
-    return Server((host, port), Handler)
+    server = Server((host, port), Handler)
+    server.housekeeping = lambda: uploads.Links(core.store, create=False).purge()
+    return server
 
 
 def serve(args):

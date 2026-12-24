@@ -198,6 +198,61 @@ class LimitTests(UploadCase):
         self.assertEqual(self.core.get_upload(made["upload_id"])["status"], "waiting")
         self.assertIn({"event": "upload_page", "method": "POST", "outcome": "incomplete"}, self.lines)
 
+    def trickle(self, connection, stop, data=b"x"):
+        def send():
+            while not stop.is_set():
+                try:
+                    connection.sendall(data)
+                except OSError:
+                    return
+                time.sleep(0.1)
+        threading.Thread(target=send, daemon=True).start()
+
+    def test_a_trickled_body_is_given_up_at_the_same_deadline_and_frees_the_page_for_others(self):
+        with mock.patch.object(upload_server, "HEADER_SECONDS", 1), mock.patch.object(upload_server, "BODY_SECONDS", 1):
+            self.restart()
+            made, secret = self.link()
+            connection = self.connect()
+            started = time.monotonic()
+            connection.sendall(f"POST /u/{secret} HTTP/1.1\r\nHost: x\r\nContent-Type: multipart/form-data; "
+                               f"boundary=b\r\nContent-Length: 500000\r\n\r\n--b\r\n".encode())
+            stop = threading.Event()
+            self.addCleanup(stop.set)
+            self.trickle(connection, stop)  # a byte every 0.1 s: never silent for HEADER_SECONDS
+            self.assertIn(b" 408 ", connection.recv(200))
+            self.assertLess(time.monotonic() - started, 2.5)
+            # The submission lock went with it: another upload is received while the sender keeps trickling.
+            _, other = self.link()
+            self.assertEqual(self.request(other, [("a.png", "image/png", png())])[0], 200)
+        self.assertEqual(self.core.get_upload(made["upload_id"])["status"], "waiting")
+
+    def test_trickled_headers_are_cut_off_at_the_header_deadline(self):
+        with mock.patch.object(upload_server, "HEADER_SECONDS", 1):
+            self.restart()
+            self.server.slots = threading.BoundedSemaphore(1)
+            connection = self.connect()
+            started = time.monotonic()
+            connection.sendall(b"GET /u/none HTTP/1.1\r\nX-Slow: ")
+            stop = threading.Event()
+            self.addCleanup(stop.set)
+            self.trickle(connection, stop)
+            self.assertEqual(connection.recv(200), b"")  # closed unanswered
+            self.assertLess(time.monotonic() - started, 2.5)
+            time.sleep(0.2)
+            _, secret = self.link()
+            self.assertEqual(self.request(secret)[0], 200)  # its one connection slot is free again
+
+    def test_the_running_server_deletes_expired_link_rows_without_any_tool_call(self):
+        made, _ = self.link(title="Fictional forgotten link")
+        self.clock[0] += (uploads.KEEP_UNUSED_DAYS + 1) * 86400
+        table = uploads.Links(self.core.store).path
+        self.assertIn("Fictional forgotten link", json.dumps(sqlite3.connect(table).execute("SELECT * FROM links").fetchall()))
+        with mock.patch.object(upload_server, "PURGE_SECONDS", 0):
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline and sqlite3.connect(table).execute("SELECT count(*) FROM links").fetchone()[0]:
+                time.sleep(0.1)
+        self.assertEqual(sqlite3.connect(table).execute("SELECT count(*) FROM links").fetchone()[0], 0)
+
     def test_a_second_submission_is_turned_away_while_one_is_arriving(self):
         with mock.patch.object(upload_server, "HEADER_SECONDS", 3):
             self.restart()
