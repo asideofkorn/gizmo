@@ -322,6 +322,10 @@ class Store:
         listed = self._git("rev-list", revision, "--", check=False)
         return frozenset(listed.stdout.decode().split()) if listed.returncode == 0 else frozenset()
 
+    def restricted_ids(self):
+        """What this connection may not read whatever its withdrawal. A Git workspace has no per-role sources."""
+        return frozenset()
+
     def knows_revision(self, revision):
         """False when revision can be shown not to be in this workspace's history: a PostgreSQL revision, or
         a full commit ID this repository doesn't have. True when it is a commit here. None when it can't

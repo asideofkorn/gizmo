@@ -407,7 +407,7 @@ def correct(state, key, entity_id, reason, revision, label=None, kind=None, add_
     row.setdefault("corrections", []).append({"by": key, "reason": reason.strip(), "changes": changes,
                                               "revision": revision})
     ids = group(state, root)
-    linked = sorted(e["source_id"] for e in (state.get("events") or {}).values()
+    linked = sorted(e["source_id"] for e in _readable(state).values()
                     if not e.get("superseded_by") and (ids & set(e.get("entities") or [])
                     or any(ids & {r.get("from"), r.get("to")} for r in e.get("relations") or [])))
     names, keys = _names(state, root) if not row.get("retired") else ([row["label"]], [])
@@ -615,9 +615,16 @@ def validate_links(state, entities, relations):
                 _refuse_unknown(state, known, end, " in relation")
 
 
+def _readable(state):
+    """Core records an entity view may show: never one a withdrawal reached (withdrawn_support.reader_view), on
+    whichever path it is built, read or write, so a judge's fingerprint is the same on both."""
+    import withdrawn_support
+    return withdrawn_support.reader_view(state).get("events") or {}
+
+
 def _facts(state, ids):
     facts = []
-    for row in (state.get("events") or {}).values():
+    for row in _readable(state).values():
         if row.get("superseded_by") or not ids & set(row.get("entities") or []):
             continue
         facts.append({"source_id": row["source_id"], "subject": row.get("subject"), "text": row.get("text"),
@@ -638,7 +645,7 @@ def view(state, entity_id, revision, known=None):
     row = known[entity_id]
     ids = {entity_id, *row.get("merged_from", [])}
     related = {}
-    for event in (state.get("events") or {}).values():
+    for event in _readable(state).values():
         if event.get("superseded_by"):
             continue
         for relation in event.get("relations") or []:

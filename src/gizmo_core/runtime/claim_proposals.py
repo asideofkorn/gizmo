@@ -99,8 +99,33 @@ def _readable(engine, state, row):
     return bool(claim) and all(found['availability'] == 'available' for found in engine._evidence(engine._latest(claim)))
 
 
+def affected(engine, state, domain=None):
+    """Waiting proposals that rest on withdrawn evidence: listed with which support is gone and which is left,
+    never their changes, and never acceptable (see withdrawn_support)."""
+    import withdrawn_support
+    rows = []
+    for _, row in sorted(state.get('claim_proposals', {}).items()):
+        if row['status'] != WAITING or (domain is not None and row['domain'] != domain) or _readable(engine, state, row):
+            continue
+        # Its own evidence first; else the claim it would change, whose withdrawn support also stops it.
+        support = withdrawn_support.of_evidence(engine._sources(row['sources']))
+        claim = state.get('claims', {}).get(row.get('claim_id')) if row['action'] == 'update_claim' else None
+        if support is None and claim:
+            support = withdrawn_support.of_evidence(engine._evidence(engine._latest(claim)))
+            if support:
+                support['of_claim'] = row['claim_id']
+        cited = {source['source_id'] for source in row['sources']} | (
+            {source['source_id'] for source in engine._evidence(engine._latest(claim))} if claim else set())
+        if support and not engine._restricted() & cited:  # nothing about a source this role may not read
+            rows.append({**{key: row[key] for key in ('proposal_id', 'claim_id', 'domain', 'action', 'fields') if key in row},
+                         'approval': approval_levels.PROPOSED, 'in_force': False, 'can_accept': False,
+                         'affected_by_withdrawal': True, 'support': support, 'content_withheld': True})
+    return rows
+
+
 def waiting(engine, state, domain=None):
-    """Proposals to show the owner. One whose sources, or whose claim, became unavailable is left out."""
+    """Proposals to show the owner. One whose sources, or whose claim, became unavailable is left out here and,
+    when a withdrawal is why, listed by affected."""
     rows = []
     for _, row in sorted(state.get('claim_proposals', {}).items()):
         if row['status'] != WAITING or (domain is not None and row['domain'] != domain) or not _readable(engine, state, row):
