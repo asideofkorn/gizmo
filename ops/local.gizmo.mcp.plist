@@ -8,6 +8,8 @@
        Operator profile at the apply level: apps save, and apply previews the user confirmed (for example adding
        a recipe to the catalog). Operator review tools (domain approval, user corrections, repairs) need the execute flag,
        which only the coordinator and the operator command line use.
+       Marked as this device's default workspace (docs/TWO-WORKSPACES.md): agents save here unless the user
+       names another connected Gizmo workspace. Guidance only.
        Deploy: switch releases/current, then `launchctl kickstart -k gui/$UID/local.gizmo.mcp`. -->
   <key>ProgramArguments</key>
   <array>
@@ -16,6 +18,7 @@
     <string>__RUNTIME__/profiles/operator</string>
     <string>--write</string>
     <string>--apply</string>
+    <string>--default-workspace</string>
     <string>serve-socket</string>
     <string>--socket</string>
     <string>__HOME__/.gizmo/local-postgres/run/core-write.sock</string>
