@@ -1,6 +1,7 @@
 """Upload links as a way for outside bytes to enter a workspace: what they are trusted as, who is recorded as
 writing them, what a link holder can and cannot do to the server, and what withdrawal and purge leave behind.
 Every case is on a fictional workspace, and the store-level ones run on the Git and the PostgreSQL store."""
+import base64
 import hashlib
 import json
 import os
@@ -31,6 +32,7 @@ file_metadata = gizmo_core.load("file_metadata")
 source_trust = gizmo_core.load("source_trust")
 provenance = gizmo_core.load("provenance")
 calllog = gizmo_core.load("calllog")
+remote_gateway = gizmo_core.load("remote_gateway")
 
 PRIVATE_NAME, CAME_FROM, REASON = "Holiday-Secret-Name.jpg", "Fictional Aunt Zelda", "fictional passport renewal"
 
@@ -283,6 +285,49 @@ class LimitTests(UploadCase):
         connection.sendall(f"POST /u/{secret} HTTP/1.1\r\nHost: x\r\nContent-Type: multipart/form-data; boundary=b\r\n"
                            f"Content-Length: {upload_server.MAX_BODY + 1}\r\n\r\n".encode())
         self.assertIn(b" 413 ", connection.recv(200))
+
+
+class RefusalTests(UploadCase):
+    """A connection that can't take a file directly says how to send it: an upload link, and the local relay
+    only for a workspace on the same machine. A read tool's refusal promises no link."""
+
+    def refused(self, call, kind=PermissionError):
+        with self.assertRaises(kind) as caught:
+            call()
+        return str(caught.exception)
+
+    def test_a_local_path_this_connection_cannot_read_points_to_an_upload_link(self):
+        revision = self.core.discover()["revision"]
+        image = self.refused(lambda: self.core.capture_image("op-fixture-path-1", revision, "image/png",
+                                                             path="/fictional/photo.png"))
+        pdf = self.refused(lambda: self.core.capture_file("op-fixture-path-2", revision, path="/fictional/manual.pdf"))
+        for said in (image, pdf):
+            self.assertIn("can't read local paths", said)
+            self.assertIn("create_upload_link", said)
+            self.assertIn("data_base64 when it fits in one request", said)
+            self.assertRegex(said, "Where the workspace is on the same machine as the file, the local relay")
+        self.assertEqual((image, pdf), (uploads.IMAGE_PATH_REFUSED, uploads.PDF_PATH_REFUSED))
+
+    def test_refusals_for_what_a_link_cannot_carry_promise_no_link(self):
+        revision = self.core.discover()["revision"]
+        text = self.refused(lambda: self.core.capture_file("op-fixture-path-3", revision, path="/fictional/notes.txt"))
+        looked = self.refused(lambda: self.core.find_input_captures(paths=["/fictional/notes.txt"]))
+        self.assertEqual((text, looked), (uploads.TEXT_PATH_REFUSED, uploads.HASH_PATH_REFUSED))
+        for said in (text, looked):
+            self.assertNotIn("create_upload_link", said)
+            self.assertIn("same machine", said)
+
+    def test_a_pdf_sent_to_the_image_tool_points_to_an_upload_link(self):
+        said = self.refused(lambda: self.core.capture_image(
+            "op-fixture-pdf-1", self.core.discover()["revision"], "application/pdf",
+            data_base64=base64.b64encode(PDF).decode()), ValueError)
+        self.assertEqual(said, uploads.PDF_NOT_AN_IMAGE)
+        self.assertIn("create_upload_link", said)
+
+    def test_the_capture_skill_and_the_tool_descriptions_name_the_link(self):
+        self.assertIn("create_upload_link", self.core.get_capture_skill()["content"])
+        self.assertIn("create_upload_link", remote_gateway.REMOTE_FILES)
+        self.assertIn("create_upload_link", uploads.REQUEST_TOO_LARGE)
 
 
 class MetadataTests(UploadCase):

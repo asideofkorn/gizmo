@@ -55,6 +55,7 @@ from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
 import calllog
+import uploads
 import evolution
 import gateway
 from core_version import VERSION
@@ -121,12 +122,14 @@ REMOTE_INSTRUCTIONS = (
     (" For a predicate the contract marks temporal, capture a later event as a new claim with effective_from "
      "instead: it closes the earlier one.", ""),
 )
+REMOTE_FILES = (" For a photo too large to send inline, or any PDF, give the user a link with create_upload_link: "
+                "they send the file themselves.")
 REMOTE_DESCRIPTIONS = {
     "capture_image": (("original bytes up to 20 MiB. Send the original file as uploaded: don't resize, compress or "
                        "convert it first.",
                        "original bytes. A request over this connection carries at most 256 KiB, so only images up to "
                        "about 180 KB fit; for a larger original, give the user a link with create_upload_link "
-                       "rather than shrinking it."),
+                       "rather than shrinking it. This tool doesn't take a PDF: use create_upload_link for one."),
                       ("Prefer path (an absolute local path, such as a chat upload): the local relay reads the "
                        "file and sends its bytes, so they never pass through you. Otherwise supply inline "
                        "standard base64.",
@@ -606,11 +609,13 @@ def build_servers(root, *, label=None, server_name=None):
         READ_SCOPE: gateway.build_server(root, False, False, client_label="remote-http", **naming),
         WRITE_SCOPE: gateway.build_server(root, True, True, client_label="remote-http", can_review=False, **naming),
     }
-    for server in servers.values():
+    for scope, server in servers.items():
         tools = server._tool_manager._tools
         for name in withheld_tools() & set(tools):
             server.remove_tool(name)
         server._mcp_server.instructions = _rewrite(server._mcp_server.instructions, REMOTE_INSTRUCTIONS)
+        if scope == WRITE_SCOPE:  # only a connection that can make a link is told to
+            server._mcp_server.instructions += REMOTE_FILES
         for name, changes in REMOTE_DESCRIPTIONS.items():
             if name in tools:
                 tools[name].description = _rewrite(tools[name].description, changes)
@@ -796,7 +801,10 @@ def build_app(root, *, resource_url, issuer, verifier, servers=None, limiter=Non
                 if too_large:
                     break
             if too_large:
-                await Response(status_code=413)(scope, receive, sent)
+                # Says where a large file goes instead. Nothing of the request is read or echoed.
+                message = uploads.REQUEST_TOO_LARGE.format(limit=MAX_BODY // 1024)
+                await JSONResponse({"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": message}},
+                                   status_code=413)(scope, receive, sent)
                 return
             parsed = _parse(body)
             audit["method"], audit["tool"] = _called(parsed, tools)

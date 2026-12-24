@@ -71,6 +71,19 @@ A submission interrupted partway can be retried with the same link until shortly
 
 A reason set with `update_upload` while files are being saved is kept: the submission adds only what was typed on the page, and never writes over a reason already there.
 
+## When a file can't be sent directly
+
+A connection that can't take a file says how to send it, with the same wording everywhere:
+
+| What was tried | What the refusal says |
+|---|---|
+| `capture_image` or `capture_file` (a PDF) with a local `path` the connection can't read | send `data_base64` when it fits in one request, otherwise make a link with `create_upload_link`; the local relay is named only as the other option where the workspace is on the same machine as the file |
+| A request to `serve-http` over 256 KiB | HTTP 413 with a message: don't shrink or split a photo or PDF; if the connection can save, make a link |
+| A PDF sent to `capture_image` | the tool keeps photos only; make a link, or use `capture_file` where the connection offers it |
+| A text file's `path`, or `find_input_captures(paths=...)`, on a connection that can't read paths | send the text or the SHA-256; no link is offered, since a link carries only photos and PDFs |
+
+Only a connection that can make a link is told to: the `gizmo.write` profile's instructions and its `capture_image` description name `create_upload_link`, and the `gizmo.read` profile's do not. The 413 answer is sent before the token is checked, so it says "if this connection can save". The capture skill says the same for PDFs and large photos.
+
 ## Withdrawing
 
 Withdrawing a file removes its input, with its name, metadata and what was said about it. Its entry in the upload keeps only its position, marked `withdrawn`. When the last saved file of an upload is withdrawn, the upload also drops its title, reason, note and other context and reads `withdrawn`; its row in the link table is emptied in the same step (context and failed files' names), and the link, if it was still open, is closed. `purge-withdrawn` empties any such row a stopped withdrawal left. An operator's `purge_withdrawn` removes the earlier versions of the record from history on both stores.

@@ -941,8 +941,7 @@ class Core(UploadTools):
         for path in paths or []:
             _required(path, "path")
             resolved = self._allowed_local_file(
-                path, "This connection can't read files from disk. Send content_sha256, or connect through the "
-                "local relay, which hashes the paths for you.", "Core reads files only inside the user's own folders.")
+                path, uploads.HASH_PATH_REFUSED, "Core reads files only inside the user's own folders.")
             if resolved.stat().st_size > file_import.MAX_FILE_BYTES:
                 raise ValueError("The file is larger than 20 MB.")
             digest = hashlib.sha256(resolved.read_bytes()).hexdigest()
@@ -1018,7 +1017,7 @@ class Core(UploadTools):
     def _read_local(self, path):
         """(resolved path, text) for a permitted local text export."""
         resolved = self._allowed_local_file(
-            path, "This connection can't read files from disk. Send the file's text as content, or connect through the local relay, which reads the path for you.",
+            path, uploads.TEXT_PATH_REFUSED,
             "Core reads files only inside the user's own folders. Send the text as content.")
         if resolved.suffix.casefold() not in file_import.EXTENSIONS:
             raise ValueError("Core reads text exports (" + ", ".join(sorted(file_import.EXTENSIONS))
@@ -1072,6 +1071,8 @@ class Core(UploadTools):
         _required(expected_revision, "expected revision")
         if upload is not None:
             trust, channel = None, "upload"
+        if mime_type == "application/pdf":
+            raise ValueError(uploads.PDF_NOT_AN_IMAGE)
         level, trusted_origin = source_trust.capture(trust, channel=channel or "upload", whole_file=True,
                                                      unattended=self.unattended)
         if raw is not None:
@@ -1082,8 +1083,7 @@ class Core(UploadTools):
             raise ValueError("Supply exactly one of path or data_base64.")
         elif path is not None:
             resolved = self._allowed_local_file(
-                path, "This connection doesn't read local paths itself; send data_base64, or connect through the local relay, which reads the path for you.",
-                "This image path is outside the allowed local folders.")
+                path, uploads.IMAGE_PATH_REFUSED, "This image path is outside the allowed local folders.")
             try:
                 raw = image_capture.read_file(resolved)
             except OSError:
@@ -1255,8 +1255,7 @@ class Core(UploadTools):
             elif path is not None:
                 _required(path, "path")
                 resolved = self._allowed_local_file(
-                    path, "This connection doesn't read local paths itself; send data_base64, or connect through "
-                    "the local relay, which reads the path for you.",
+                    path, uploads.PDF_PATH_REFUSED,
                     "Core reads files only inside the user's own folders. Send the PDF as data_base64.")
                 try:
                     raw = image_capture.read_file(resolved)

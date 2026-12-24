@@ -51,6 +51,23 @@ UNTRUSTED_NOTE = ("Files, file names, the note and a reason marked upload_page c
 # What an upload record keeps of the link's context; all of it is dropped when its last file is withdrawn.
 CONTEXT_KEYS = ("title", "why", "why_given_by", "why_updated", "why_writer", "note", "note_given_by", "media_note",
                 "conversation", "tags", "sensitivity", "entities", "related_sources")
+# Said when a connection can't take a file directly. Every tool that says it can save, so its caller can make a link.
+SAME_MACHINE = ("Where the workspace is on the same machine as the file, the local relay can read the path "
+                "for you instead.")
+USE_A_LINK = ("give the user a link with create_upload_link: they send the file themselves and its bytes never "
+              "pass through you")
+NO_PATHS = "This connection can't read local paths."
+IMAGE_PATH_REFUSED = (f"{NO_PATHS} Send the image as data_base64 when it fits in one request; otherwise "
+                      f"{USE_A_LINK}. {SAME_MACHINE}")
+PDF_PATH_REFUSED = (f"{NO_PATHS} Send the PDF as data_base64 when it fits in one request; otherwise "
+                    f"{USE_A_LINK}. {SAME_MACHINE}")
+TEXT_PATH_REFUSED = f"{NO_PATHS} Send the file's text as content. {SAME_MACHINE}"
+HASH_PATH_REFUSED = f"{NO_PATHS} Send content_sha256. {SAME_MACHINE}"
+PDF_NOT_AN_IMAGE = (f"capture_image keeps PNG, JPEG and HEIC/HEIF photos. For a PDF, {USE_A_LINK}; a connection "
+                    "that offers capture_file can save it with that instead.")
+REQUEST_TOO_LARGE = ("The request is larger than this connection takes ({limit} KiB). Don't shrink or split a "
+                     "photo or PDF to fit: if this connection can save (it lists create_upload_link), "
+                     f"{USE_A_LINK}.")
 NOT_SET_UP = ("Uploads are not set up on this Gizmo: the operator runs gizmo-core serve-uploads with "
               "--public-url. Tell the user the file can't be sent this way yet.")
 NO_REASON = ("No reason was given. After the files are saved, offer once to add why they were saved "

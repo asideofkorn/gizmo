@@ -156,7 +156,7 @@ class OriginalImageTests(unittest.TestCase):
                         arguments["expected_revision"] = self.core.discover()["revision"]
                         receipt = self.core.capture_image(**arguments)
                         self.assertEqual(receipt["result"]["original_image"]["size_bytes"], size)
-        with self.assertRaisesRegex(PermissionError, "doesn't read local paths"):
+        with self.assertRaisesRegex(PermissionError, "can't read local paths.*create_upload_link.*same machine"):
             core_module.Core(self.root, writable=True).capture_image(
                 **self.args("fixture-no-local-profile", path=str(file), data_base64=None))
         with self.assertRaises(PermissionError):
