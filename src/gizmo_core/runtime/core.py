@@ -1600,7 +1600,7 @@ class Core(UploadTools):
                 vault.erase(source_id)
         # The link table is outside the workspace: an upload with no file left keeps nothing there either.
         if uploads.Links(self.store, create=False).path.exists():
-            uploads.forget_withdrawn(self.store, self.store.read()[1])
+            uploads.forget_withdrawn(self.store, self._read()[1])
         return receipt
 
     def raise_input_trust(self, operation_id: str, source_ids: list[str], trust: TrustLevel, approved_by: str,
