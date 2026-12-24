@@ -165,7 +165,10 @@ def _cached(state, name, key, compute):
 
 
 def _snapshot_key(state):
-    return (tuple((id(state.get(c)), len(state.get(c) or {})) for c in DERIVED), id(stubs(state)), len(stubs(state)),
+    # The withheld records' own identity, never stubs(state)'s: without any, that is a new empty dict on each call,
+    # whose id would miss the cache and solve every record's support again per citation.
+    held = getattr(state, 'withheld_records', None)
+    return (tuple((id(state.get(c)), len(state.get(c) or {})) for c in DERIVED), id(held), len(held or {}),
             len(withdrawn_ids(state)))
 
 
