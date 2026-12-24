@@ -24,6 +24,7 @@ import evolution_approval
 import evolution_succession
 import standing_rules
 import source_trust
+import withdrawn_support
 import claim_proposals
 import evolution_batch
 import request_metrics
@@ -609,6 +610,11 @@ class Evolution:
                     item.update({k: copy.deepcopy(record[k]) for k in ('title', 'coverage', 'capture_kind') if k in record})
                     item['capture_kind'] = input_capture.kind(record, body)
                     item['content'] = body
+            elif withdrawn_support.record_status(state, source_id) != withdrawn_support.SUPPORTED:
+                # A record a withdrawal reached, judged as get_context judges it (both stores): a claim citing it
+                # rests on withdrawn evidence too, so it is affected and never reads in full.
+                item['availability'] = ('withdrawn' if withdrawn_support.record_status(state, source_id)
+                                        == withdrawn_support.WITHDRAWN else 'partly_withdrawn')
             elif source_id in state.get('events', {}):
                 record = state['events'][source_id]
                 if record.get('superseded_by'):
@@ -684,12 +690,20 @@ class Evolution:
         import evolution_additions
         unconfirmed = evolution_additions.unsettled(state, domain)
         matches, provisional, gaps = [], [], []
-        rule_status = {}
+        rule_status, restricted = {}, None
         for claim in self._claims(state, domain):
             evidence = self._evidence(claim)
             if any(s['availability'] != 'available' for s in evidence):
-                gaps.append({'claim_id': claim['claim_id'], 'status': 'source_unavailable',
-                             'sources': [{k: v for k, v in x.items() if k != 'author'} for x in evidence]})
+                gap = {'claim_id': claim['claim_id'], 'status': 'source_unavailable',
+                       'sources': [{k: v for k, v in x.items() if k != 'author'} for x in evidence]}
+                # Which support a withdrawal took and which is left, computed now; the value stays withheld.
+                support = withdrawn_support.of_evidence(evidence)
+                # Never say what a withdrawal reached through a source this role may not read.
+                if support and restricted is None:
+                    restricted = self._restricted()  # once per view, only when something was withdrawn
+                if support and not restricted & {x['source_id'] for x in evidence}:
+                    gap.update(affected_by_withdrawal=True, support=support, content_withheld=True)
+                gaps.append(gap)
                 continue
             item, issue = self._read_claim(state, claim, contract, evidence, rule_status)
             if overlay is not None and (state.get('contract_additions') or state.get('retired_contract_fields')):
@@ -726,6 +740,10 @@ class Evolution:
                             conflicted.update((left['claim_id'], right['claim_id']))
         provisional.extend(item | {'reason': 'cardinality_conflict'} for item in matches if item['claim_id'] in conflicted)
         return [item for item in matches if item['claim_id'] not in conflicted], provisional, gaps
+
+    def _restricted(self):
+        """Sources the Core reader's role may not read, withdrawn or not (empty on the Git store)."""
+        return getattr(self.core_store, 'restricted_ids', frozenset)()
 
     def _with_trust(self, items):
         """Trust as readers of query_domain see it. Added only to what query_domain returns, never in _sources or
@@ -1497,6 +1515,7 @@ class Evolution:
         revision,state = self.store.read()
         matches,provisional,gaps = self._view(state,domain)
         proposed = [row | {'claim_id': row.get('claim_id')} for row in claim_proposals.waiting(self, state, domain)]
+        proposed_affected = claim_proposals.affected(self, state, domain)
         scope_label = subject if subject is not None else (None if (query or '').startswith('ent-') else query)
         subject_scope = None
         if scope_label:
@@ -1543,6 +1562,8 @@ class Evolution:
                            if selected(x, dated=False)],
                 'provisional':[x for x in provisional if selected(x)], 'gaps':gaps,
                 'proposed':[x for x in proposed if selected(x, dated=False)],
+                'proposed_affected':[x for x in proposed_affected if not exact_id or exact_id in
+                                     (x['proposal_id'], x.get('claim_id'))],
                 'status':'registered' if active else 'provisional', 'source_check':'current_at_read',
                 'verification_limit':'Schema fit is not independent evidence of claim truth.'}
         if subject_scope is not None:

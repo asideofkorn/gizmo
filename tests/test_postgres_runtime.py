@@ -32,6 +32,8 @@ from test_contract_additions import LINK
 import test_claim_updates
 import test_standing_approval
 import test_source_trust
+import test_withdrawn_support
+from test_claim_updates import VALUE
 from store import Conflict
 
 
@@ -256,6 +258,80 @@ class PostgresRecordApprovalTests(PostgreSQLFixture, test_standing_approval.Reco
 for _name, _base in sorted(vars(test_source_trust).items()):
     if isinstance(_base, type) and issubclass(_base, test_source_trust.Fixture) and issubclass(_base, unittest.TestCase):
         globals()['PostgresTrust' + _name] = type('PostgresTrust' + _name, (PostgreSQLFixture, _base), {'__module__': __name__})
+
+
+# Every store-backed class in the withdrawal tests runs here too.
+for _name, _base in sorted(vars(test_withdrawn_support).items()):
+    if isinstance(_base, type) and issubclass(_base, test_withdrawn_support.Fixture) and issubclass(_base, unittest.TestCase):
+        globals()['PostgresWithdrawn' + _name] = type('PostgresWithdrawn' + _name, (PostgreSQLFixture, _base),
+                                                      {'__module__': __name__})
+
+
+class PostgresWithdrawalRoleTests(PostgreSQLFixture, test_withdrawn_support.Fixture, unittest.TestCase):
+    """Every read this change added or widened applies the role's limits before it reveals anything, IDs and
+    counts included: a source a role could never read stays unreadable to it after withdrawal."""
+
+    def restrict(self, source):
+        def apply(state, _):
+            state['inputs'][source['source_id']]['allowed_roles'] = ['operator']
+            return {}
+        self.core.store.transact(self.op(), {'fixture': 'restrict'}, self.head(), apply)
+
+    def test_what_a_withdrawal_reached_through_a_private_source_stays_out_of_a_readers_view(self):
+        from core import Core
+        from evolution import Evolution
+        claim = self.loan()
+        private, public = self.save('Fictional private note.'), self.save('Fictional public note.')
+        only = self.record('observation', [private['source_id']])
+        mixed = self.record('observation', [private['source_id'], public['source_id']])
+        on_private = self.agent.capture_claim(self.op(), 'library', 'Atlas private', 'loan', VALUE, [private],
+                                              self.rev())['result']['claim_id']
+        proposal = self.propose(claim, {'stage': 'ready'}, private)['proposal_id']
+        self.restrict(private)
+        self.withdraw(private)
+        reader, evolution_reader = Core(self.root), Evolution(self.root)
+        everything = json.dumps([reader.get_context(only), reader.get_context(mixed), reader.get_context(private['source_id']),
+                                 reader.get_context('Atlas'), reader.discover(task='find a loan', domain='library')])
+        for hidden in (only, mixed):
+            self.assertNotIn(hidden, everything)
+        view = evolution_reader.query_domain('library')
+        self.assertEqual(view['proposed_affected'], [])
+        self.assertNotIn(proposal, json.dumps(view))
+        self.assertTrue(all('support' not in gap and 'affected_by_withdrawal' not in gap for gap in view['gaps']))
+        # The operator, who could read the source, still sees what it reached.
+        self.assertTrue(self.found(only)[0]['affected_by_withdrawal'])
+        self.assertEqual(self.view()['proposed_affected'][0]['proposal_id'], proposal)
+        self.assertIn(on_private, {gap['claim_id'] for gap in self.view()['gaps'] if gap.get('affected_by_withdrawal')})
+
+    def test_a_record_reaching_a_private_source_through_another_record_stays_out(self):
+        from core import Core
+        private = self.save('Fictional private note.')
+        first = self.record('observation', [private['source_id']])
+        second = self.record('observation', [first])
+        self.restrict(private)
+        self.withdraw(private)
+        self.assertNotIn(second, json.dumps(Core(self.root).get_context(second)))
+
+
+class RestrictedAfterWithdrawalTests(unittest.TestCase):
+    """The first review probe of this change, against the store's own functions with a fake connection."""
+
+    def test_a_withdrawn_source_the_role_could_never_read_stays_restricted(self):
+        class Connection:
+            def execute(self, *_):
+                class Rows:
+                    def fetchall(self):
+                        return [('in-private', True, ['operator'], {}), ('in-public', True, ['operator', 'reader'], {})]
+                return Rows()
+        store = PostgresStore.__new__(PostgresStore)
+        store.workspace, store.role = 'synthetic', 'reader'
+        restricted = store._restricted_uncached(Connection())
+        self.assertEqual(restricted, frozenset({'in-private'}))
+        raw = {'events': {'ev-1': {'source_id': 'ev-1', 'domain': 'library', 'kind': 'observation', 'sources': ['in-private']},
+                          'ev-2': {'source_id': 'ev-2', 'domain': 'library', 'kind': 'observation', 'sources': ['in-public']},
+                          'ev-3': {'source_id': 'ev-3', 'domain': 'library', 'kind': 'observation', 'sources': [],
+                                   'claim_id': 'in-private'}}}
+        self.assertEqual(sorted(PostgresStore._withheld(raw, {'events': {}}, restricted)), ['ev-2'])
 
 
 class PostgresEvolutionTests(PostgreSQLFixture, EvolutionTests):

@@ -75,8 +75,11 @@ class WithdrawalTests(Workspace):
         self.assertEqual([(m["source_id"], m["status"]) for m in exact], [(source, "withdrawn")])
         self.assertNotIn("content", exact[0])
         self.assertEqual(fresh.get_context("zephyrine", "inputs")["matches"], [])
+        # A task on the withdrawn input is listed as affected, its title withheld (withdrawn_support).
         pinned, = fresh.get_context(task["result"]["task_id"], "tasks")["matches"]
-        self.assertEqual(pinned["evidence"], {"withdrawn": True})
+        self.assertEqual((pinned["affected_by_withdrawal"], pinned["content_withheld"], pinned["support"]["status"]),
+                         (True, True, "support_withdrawn"))
+        self.assertNotIn("Follow up", str(pinned))
 
         retry = self.core.capture_input(**args)
         self.assertEqual(retry["result"]["status"], "withdrawn")
