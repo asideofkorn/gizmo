@@ -227,8 +227,9 @@ route: capture claims in the new shape, `nominate_domain` drafts a candidate, an
   refuses to evaluate a draft while the evidence it pinned is withdrawn, so nothing is promoted over a withheld
   contract either. The way out is the operator's `rollback_domain`, which additions never block (below).
 - **Withdrawn and purged sources.** A provisional field depends on the source it cites, as a claim does. Withdrawing
-  that source takes it out of force on both stores (`_active` checks Core's withdrawn sources; evolution state
-  isn't filtered on read on either store), and claims that hold it read as provisional with their values kept.
+  that source, or a withdrawal that reaches it (a cited record whose own support is withdrawn, even partly; see
+  `withdrawn_support`), takes it out of force on both stores (`_active` checks what Core's withdrawals took;
+  evolution state isn't filtered on read on either store), and claims that hold it read as provisional with their values kept.
   An out-of-force field can't be confirmed. To keep it, call `add_to_contract` again with the same name, citing
   an available source: the new addition replaces the old one (status `superseded`), so a name never has two
   provisional additions. Rolling the old one back instead retires the name. The PostgreSQL purge deletes the

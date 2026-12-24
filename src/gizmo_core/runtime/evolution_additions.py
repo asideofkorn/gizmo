@@ -456,7 +456,7 @@ def decisions_checked(decisions, reason, approved_by, approval_sources):
 def review(engine, state, decisions, reason, approved_by, approval_sources):
     """Confirm or roll back provisional fields with the owner's saved words: all of them or none."""
     approval_levels.verified(engine, approval_levels.EXPLICIT, approved_by, approval_sources)
-    found, writer = [], provenance.current()
+    found, writer, gone = [], provenance.current(), engine._withdrawn()
     for item in decisions:
         row = state.get('contract_additions', {}).get(item['addition_id'])
         if not row:
@@ -466,7 +466,7 @@ def review(engine, state, decisions, reason, approved_by, approval_sources):
             raise ValueError(f'{_label(row)} was already {row["status"].replace("_", " ")}.')
         if withheld(engine, state, engine._reviewed(state, row['domain'])):
             raise ValueError(WITHHELD.format(domain=row['domain']))
-        if item['decision'] == 'confirm' and {s['source_id'] for s in row['sources']} & engine._withdrawn():
+        if item['decision'] == 'confirm' and any(s['source_id'] in gone for s in row['sources']):
             raise ValueError(f'{_label(row)} is out of force: a source it cites was withdrawn, so it cannot be '
                              'confirmed. To keep it, call add_to_contract again with the same name, citing an available '
                              'source: the new addition replaces this one and the owner reviews that. Rolling this one '

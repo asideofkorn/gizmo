@@ -372,6 +372,16 @@ def projected(claim, contract):
     return result, None
 
 
+
+class Withdrawn:
+    """Source IDs a withdrawal took, by membership: `source_id in Withdrawn(core)`."""
+    def __init__(self, core):
+        self.core, self.direct = core, withdrawn_support.withdrawn_ids(core)
+
+    def __contains__(self, source_id):
+        return source_id in self.direct or bool(self.direct) and (
+            withdrawn_support.record_status(self.core, source_id) != withdrawn_support.SUPPORTED)
+
 class EvolutionStore(Store):
     follow_head = False
     ref = 'refs/heads/gizmo-evolution-state'
@@ -562,9 +572,11 @@ class Evolution:
         return result
 
     def _withdrawn(self):
-        """IDs of withdrawn inputs and records in the Core snapshot this call reads."""
+        """What a withdrawal took in the Core snapshot this call reads: withdrawn inputs and records, and any derived
+        record whose support a withdrawal reached, even partly (withdrawn_support), so an addition citing one is out
+        of force as a claim citing it is affected. Membership is checked per cited ID, never listed."""
         _, core = self._core_read()
-        return set(core.get('withdrawn_inputs', {})) | set(core.get('withdrawn_records', {}))
+        return Withdrawn(core)
 
     def _worker_contract(self, state, domain):
         """What a worker drafts from: the reviewed contract, with provisional additions listed beside it rather than

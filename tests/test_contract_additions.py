@@ -322,6 +322,16 @@ class ContractAdditionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "notice on 'loan', which the owner rolled back"):
             self.update({'notice': self.notice()}, claim=plain)
 
+    def test_an_addition_citing_a_record_a_withdrawal_reached_goes_out_of_force(self):
+        # The addition cites an observation, not the input behind it: withdrawing that input reaches the observation.
+        saved = self.core.capture_observation(self.op(), 'library', 'Tidal Atlas', 'The desk wants a note on loans.',
+                                              [self.why['source_id']], self.core.discover()['revision'])
+        observation = {'source_id': saved['result']['source_id'], 'revision': saved['revision'], 'locator': 'line 1'}
+        self.add({'desk_note': NOTE}, sources=[observation])
+        self.assertEqual(list(self.contract()['provisional_fields']['loan']), ['desk_note'])
+        self.core.withdraw_input(self.op(), self.why['source_id'], 'Fictional withdrawal', self.core.discover()['revision'])
+        self.assertNotIn('provisional_fields', self.contract())
+
     def test_withdrawing_the_owners_yes_keeps_the_confirmed_additions_in_force(self):
         approval = owner_word(self.core)
         self.review([{'addition_id': self.add()['added'][0]['addition_id'], 'decision': 'confirm'}], **approval)
