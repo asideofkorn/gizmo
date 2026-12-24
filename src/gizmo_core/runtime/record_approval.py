@@ -22,7 +22,7 @@ import entity_domain
 import source_trust
 from evolution_approval import EXPLICIT, MAX_SOURCES, NONE, PROPOSED
 
-CITE = ("Save your question and the user's answer with capture_input, then pass approved_by=<their entity handle from "
+CITE = ("Save your question and the user's answer with capture_input(trust='trusted'), then pass approved_by=<their entity handle from "
         "resolve_entity> and approval_sources=[<that input's source_id>].")
 
 

@@ -160,7 +160,7 @@ DESCRIPTIONS = {
         "Record the user's answer about whether entity handles are the same: answers=[{entity_id, other_id, "
         'answer: "same" or "different"}]. same merges other_id into entity_id and both IDs keep working; '
         "different closes the question. Only record what the user said, never your own guess, and never ask "
-        "before saving: an unanswered question is fine. Save your question and their answer with capture_input "
+        "before saving: an unanswered question is fine. Save your question and their answer with capture_input(trust='trusted') "
         "first, then cite its source ID in approval_sources and name them in approved_by (their entity handle)."
     ),
     "capture_entity": (
@@ -197,7 +197,7 @@ DESCRIPTIONS = {
         "Preserve a decision separately from observations and feedback. Record who proposed it "
         "(proposed_by) and who made it (decided_by). A suggestion the source does not show being "
         "accepted is status=proposed without decided_by. When the user made or confirmed the decision, save their "
-        "words with capture_input and pass approval='explicit', approved_by (their entity handle) and "
+        "words with capture_input(trust='trusted') and pass approval='explicit', approved_by (their entity handle) and "
         "approval_sources (that input's source ID); the decision then changes only with their word."
     ),
     "record_feedback": "Attach feedback or a correction to the specified subject and sources.",
@@ -210,7 +210,7 @@ DESCRIPTIONS = {
         "Show the preview to the user; execute only after they confirm. The preview is proposed until then."
     ),
     "execute_operation": (
-        "Execute a proposal the user explicitly confirmed. Save your question and their yes with capture_input, "
+        "Execute a proposal the user explicitly confirmed. Save your question and their yes with capture_input(trust='trusted'), "
         "then pass confirmed=true, approved_by (their entity handle) and approval_sources (that input's source "
         "ID). Saving inputs keeps the preview current; after any other change, preview again."
     ),

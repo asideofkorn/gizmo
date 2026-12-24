@@ -774,8 +774,21 @@ class Core:
                                                                            channel=channel)},
                               expected_revision, apply, additive=True)
         if receipt["result"]["status"] == "captured":
-            receipt["result"] = input_capture.describe(receipt["result"], content)
+            receipt["result"] = input_capture.describe(receipt["result"], content, state=self.store.read()[1])
         return receipt
+
+    def _level_now(self, receipt):
+        """A capture's answer shows the input's level in effect now, not the one its stored receipt kept: a retry
+        after a raise reports the raise."""
+        result = receipt.get("result") or {}
+        if "trust" not in result:
+            return receipt
+        state = self.store.read()[1]
+        row = state.get("inputs", {}).get(result.get("source_id"))
+        if row is None:
+            return receipt
+        kept = {k: v for k, v in result.items() if k not in ("trust", "provenance", "trust_recorded", "trust_raises")}
+        return {**receipt, "result": {**kept, **source_trust.shown(row, state)}}
 
     def get_capture_receipt(self, operation_id: str, requested_capture: CaptureKind | None = None) -> dict[str, Any]:
         """Check whether the original operation ID has a durable, readable capture in this workspace.
@@ -796,8 +809,10 @@ class Core:
         if source_id in rows:
             checked = self._verified_capture(state, row, requested_capture)
             reports = ("status", "capture_kind", "requested_capture", "satisfies_requested_capture",
-                       "original_integrity")
-            receipt["result"] = {**receipt["result"], **{key: checked[key] for key in reports if key in checked}}
+                       "original_integrity", "trust", "provenance", "trust_recorded", "trust_raises")
+            # The stored receipt keeps the level saved at capture; the reader sees the level in effect now.
+            result = {k: v for k, v in receipt["result"].items() if k not in ("trust", "provenance", "trust_recorded")}
+            receipt["result"] = {**result, **{key: checked[key] for key in reports if key in checked}}
         return {"revision": revision, "operation_id": operation_id,
                 "status": receipt["result"]["status"], "receipt": receipt}
 
@@ -1014,7 +1029,7 @@ class Core:
             if receipt["result"]["status"] == "captured":
                 vault.read(source_id, original)
                 receipt["result"]["original_integrity"] = "verified"
-        return receipt
+        return self._level_now(receipt)
 
     def get_image_original(self, source_id: str) -> dict[str, Any]:
         """Read verified original bytes for an active image or document (PDF) source in this workspace."""
@@ -1197,15 +1212,15 @@ class Core:
                 "were saved and how many look like duplicates.")
             return result
         if vault is None:
-            return self._write(operation_id, {"tool": "capture_file", **_request(fields, trust=trust, author_kind=author_kind, channel=channel)}, expected_revision, apply,
-                               additive=True)
+            return self._level_now(self._write(operation_id, {"tool": "capture_file", **_request(
+                fields, trust=trust, author_kind=author_kind, channel=channel)}, expected_revision, apply, additive=True))
         with vault.write_lock():
             receipt = self._write(operation_id, {"tool": "capture_file", **_request(fields, trust=trust, author_kind=author_kind, channel=channel)}, expected_revision, apply,
                                   additive=True)
             if receipt["result"].get("status") == "captured":
                 vault.read(source_id, original)
                 receipt["result"]["original_integrity"] = "verified"
-        return receipt
+        return self._level_now(receipt)
 
     @request_metrics.measured("input_retrieval", "input_scans")
     def _raw_inputs(self, state, query, with_truncation=False, input_type=None, limit=SEARCH_LIMIT):
@@ -1643,7 +1658,7 @@ class Core:
         """Record the user's answer about whether entity handles are the same. Each answer is
         {"entity_id", "other_id", "answer": "same" | "different"}. same merges other_id's handle into
         entity_id's (both IDs keep working); different closes the question. Only record what the user said:
-        save your question and their answer with capture_input first, cite its source ID in approval_sources
+        save your question and their answer with capture_input(trust='trusted') first, cite its source ID in approval_sources
         and name them in approved_by (their entity handle)."""
         if not self.writable:
             raise PermissionError("This workspace connection is read-only.")
@@ -1797,7 +1812,7 @@ class Core:
         """Correct the latest version of a saved record. The correction supersedes it; readers see
         the latest version, and the earlier one stays readable by its exact ID.
         A decision recorded with the user's explicit approval changes only with their word: save it with
-        capture_input and pass approval='explicit', approved_by and approval_sources, as for record_decision.
+        capture_input(trust='trusted') and pass approval='explicit', approved_by and approval_sources, as for record_decision.
         The same call records their answer to a proposed decision, with status=confirmed."""
         _required(record_id, "record ID")
         _required(reason, "reason")
@@ -1941,7 +1956,7 @@ class Core:
                           confirmed: bool, approved_by: str | None = None,
                           approval_sources: list[str] | None = None) -> dict[str, Any]:
         """Execute a previously reviewed proposal on an execution-enabled connection, once the user said yes to
-        its preview. Save your question and their yes with capture_input, cite its source ID in
+        its preview. Save your question and their yes with capture_input(trust='trusted'), cite its source ID in
         approval_sources and name them in approved_by (their entity handle). Saving inputs does not make the
         preview stale; any other change does, and then needs a fresh preview."""
         if not self.can_execute or confirmed is not True:

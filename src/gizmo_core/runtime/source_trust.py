@@ -164,9 +164,11 @@ def provenance_of(state, row):
 
 
 def shown(row, state=None):
-    """The fields a reader sees on an input. Without state (a receipt for an input just saved, which has no raise
-    yet) the captured level is shown."""
+    """The fields a reader sees on an input, computed from the input as stored, never from a copy a reader already
+    described (whose trust would look recorded). Without state, a receipt for an input just saved, which has no
+    raise yet, shows the captured level."""
     state = state if state is not None else {'inputs': {}}
+    row = state.get('inputs', {}).get((row or {}).get('source_id')) or row
     level, kind = _effective(state, row)
     channel = ((row or {}).get('provenance') or {}).get('channel')
     fields = {'trust': level, 'provenance': {'author_kind': kind,

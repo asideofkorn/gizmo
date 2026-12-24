@@ -216,24 +216,10 @@ class PostgresRecordApprovalTests(PostgreSQLFixture, test_standing_approval.Reco
     pass
 
 
-class PostgresTrustCaptureTable(PostgreSQLFixture, test_source_trust.CaptureTable):
-    pass
-
-
-class PostgresTrustRaiseTable(PostgreSQLFixture, test_source_trust.RaiseTable):
-    pass
-
-
-class PostgresTrustApprovalTable(PostgreSQLFixture, test_source_trust.ApprovalTable):
-    pass
-
-
-class PostgresTrustStandingEvidenceTable(PostgreSQLFixture, test_source_trust.StandingEvidenceTable):
-    pass
-
-
-class PostgresTrustReadTable(PostgreSQLFixture, test_source_trust.ReadTable):
-    pass
+# Every store-backed class in the trust tests runs here too, so a test added there cannot stay Git-only.
+for _name, _base in sorted(vars(test_source_trust).items()):
+    if isinstance(_base, type) and issubclass(_base, test_source_trust.Fixture) and issubclass(_base, unittest.TestCase):
+        globals()['PostgresTrust' + _name] = type('PostgresTrust' + _name, (PostgreSQLFixture, _base), {'__module__': __name__})
 
 
 # Every store-backed class in the withdrawal tests runs here too.
