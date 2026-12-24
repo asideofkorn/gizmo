@@ -4,14 +4,62 @@ The README's [Quick start](../README.md#quick-start) is the short path: install,
 paste the configuration it prints. This guide has the detail behind it, other ways to install and connect,
 and how to move a first-try workspace to the recommended PostgreSQL setup.
 
+## Five minutes, start to finish
+
+You need Python 3.12 or later and Git (check with `python3 --version` and `git --version`).
+
+1. **Install** (about 15 seconds). Use whichever of these you have:
+
+   ```sh
+   pipx install git+https://github.com/asideofkorn/gizmo
+   uv tool install git+https://github.com/asideofkorn/gizmo     # uv fetches Python 3.12 itself if you lack it
+   ```
+
+   With neither, plain Python works and needs nothing else:
+
+   ```sh
+   python3.12 -m venv ~/.local/share/gizmo/venv
+   ~/.local/share/gizmo/venv/bin/pip install git+https://github.com/asideofkorn/gizmo
+   ```
+
+2. **Create a workspace** (2 seconds): `gizmo-core quickstart` (after the plain Python install:
+   `~/.local/share/gizmo/venv/bin/gizmo-core quickstart`). It asks nothing.
+3. **Connect one app** (about a minute). Quickstart prints the one command to run for Claude Code, and for
+   other apps the JSON entry, the file it goes in (Claude Desktop's and Cursor's are named) and what to do
+   if that file already has entries. Then start a new session, or quit and reopen the app.
+4. **Check it** (under a minute). Tell the app a fact of your own and ask for it back; quickstart prints an
+   example sentence. The answer repeats the fact and cites a saved source ID.
+
+`tools/install_check.py` runs steps 1, 2 and 4 on Linux on every pull request and on macOS after every
+merge, from the built wheel and sdist and through pipx, with an MCP client in place of the app, and fails if they take more than
+five minutes. They take 10 to 20 seconds of machine time; the rest of the five minutes is yours, for
+reading, pasting and restarting the app.
+
+### If something goes wrong
+
+| What you see | What to do |
+| --- | --- |
+| `pipx: command not found` | Use the `uv` line or the plain Python lines above, or install pipx (`brew install pipx`, `sudo apt install pipx`). |
+| `requires a different Python` or `No matching distribution` from pip | Your Python is older than 3.12 (macOS ships 3.9 as `python3`). Install 3.12 (`brew install python@3.12`, `sudo apt install python3.12-venv`) or use `uv`, which fetches it. |
+| `externally-managed-environment` from pip | You ran `pip install` outside a virtual environment. Use pipx, `uv` or the plain Python lines above. |
+| `gizmo-core: command not found` after installing | The folder pipx or `uv` installs into is not on `PATH`. Run `pipx ensurepath` or `uv tool update-shell` and open a new terminal, or run `~/.local/bin/gizmo-core quickstart`. |
+| `needs the git command` | Install Git (`xcode-select --install`, `sudo apt install git`) and run quickstart again. |
+| `... is inside the Git repository ...` or another refusal of the folder | Quickstart changed nothing. Pass `--workspace` with a new folder outside any repository, or use the default. |
+| The app shows no Gizmo tools | Quit the app fully and reopen it (closing the window is not enough for Claude Desktop). Check the JSON file still parses and that `"gizmo"` is inside `"mcpServers"`. In Claude Code, `claude mcp list` should show `gizmo` as connected. |
+| Gizmo appears in one Claude Code project only | It was added with the default `local` scope. Run the command quickstart prints, which uses `--scope user`. |
+| You lost the configuration | Run `gizmo-core quickstart` again; it reuses the workspace and prints the configuration again. |
+
 ## Install
 
-Gizmo needs Python 3.12 or later and Git. Any one of these gives you the `gizmo-core` command:
+Gizmo needs Python 3.12 or later and Git. Besides the commands above:
 
 ```sh
-pipx install git+https://github.com/asideofkorn/gizmo                  # its own environment, on PATH
 python3.12 -m pip install git+https://github.com/asideofkorn/gizmo     # into an environment you manage
+pipx install git+https://github.com/asideofkorn/gizmo@v0.9.0           # a tagged release, once one is published
 ```
+
+A published release also has a wheel and an sdist attached on its GitHub release page; `pipx install` or
+`pip install` takes the path or URL of either file.
 
 From a checkout, for development or to run the macOS services in `ops/`:
 
@@ -54,10 +102,12 @@ gizmo-core quickstart [--workspace PATH] [--json] [--label LABEL] [--default-wor
    `core.fsmonitor` to `false`, so the person's hooks and fsmonitor don't run on later saves either.
 4. Opens the workspace the way the server will and runs `discover`, so problems show up now rather than
    in the app.
-5. Prints the client configuration (below). With `--json` it prints one object instead: `ok`, `workspace`,
+5. Prints the client configuration (below), the file each named app keeps it in, and a sentence to say in
+   the app to check the connection. With `--json` it prints one object instead: `ok`, `workspace`,
    `status` (`created` or `existing`), `store`, `revision`, `version`, `command`, `args`, `env`,
-   `mcp_servers`, `claude_code` and `notes` (a list of things to act on, such as replacing a placeholder;
-   usually empty). On failure it exits 1 with `{"ok": false, "error": ...}`, and the error
+   `mcp_servers`, `claude_code`, `config_files` (where the named apps keep their `mcpServers` JSON on this
+   system), `first_prompt` (an example sentence to check the connection with) and `notes` (a list of things to
+   act on, such as replacing a placeholder; usually empty). On failure it exits 1 with `{"ok": false, "error": ...}`, and the error
    says what to do. A refused folder is left as it was.
 
 It never prompts and is safe to run again; run it any time to print the configuration again.
@@ -86,7 +136,9 @@ up for.
 }
 ```
 
-For Claude Code: `claude mcp add gizmo -- /absolute/path/to/gizmo-core --workspace /absolute/path/to/workspace --write serve`.
+For Claude Code: `claude mcp add --scope user gizmo -- /absolute/path/to/gizmo-core --workspace /absolute/path/to/workspace --write serve`.
+`--scope user` makes Gizmo available in every project on the machine; without it Claude Code adds the
+server only to the project folder the command was run in.
 `--write` lets the agent save; without it the connection is read-only. See the README for the other
 [permission levels](../README.md#what-it-does).
 

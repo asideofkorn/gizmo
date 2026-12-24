@@ -41,7 +41,7 @@ gizmo-core quickstart
 
 `quickstart` creates a private workspace folder outside any repository (`~/.local/share/gizmo/workspace` unless you pass `--workspace`), checks that it opens, and prints the MCP configuration to paste into your app, plus the `claude mcp add` command for Claude Code. It asks no questions and is safe to run again; `--json` prints the same as one object for an agent doing the install.
 
-Restart the app and ask it to call `discover`, then tell it something to remember. Ask what it knows about that, and the answer cites the saved source ID.
+Restart the app, tell it something to remember and ask for it back: the answer cites the saved source ID. The whole path takes about five minutes. Without pipx, `uv tool install git+https://github.com/asideofkorn/gizmo` or a plain virtual environment works too: see [docs/QUICKSTART.md](docs/QUICKSTART.md#five-minutes-start-to-finish), which also lists what to do when a step fails.
 
 This first-try workspace uses the Git-backed store: no database to set up, and no network port. PostgreSQL is recommended for everyday use. [docs/QUICKSTART.md](docs/QUICKSTART.md) covers other ways to install, sharing one server between several apps, and moving to PostgreSQL.
 

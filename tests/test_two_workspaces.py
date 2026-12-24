@@ -108,7 +108,7 @@ class LabelConfigurationTests(unittest.TestCase):
             server = report["mcp_servers"]["mcpServers"]["gizmo-work"]
             self.assertEqual(server["args"], ["--workspace", str(target.resolve()), "--label", "Work",
                                               "--server-name", "gizmo-work", "--write", "serve"])
-            self.assertIn("claude mcp add gizmo-work", report["claude_code"])
+            self.assertIn("claude mcp add --scope user gizmo-work", report["claude_code"])
 
 
 class UnlabelledServerUnchangedTests(unittest.TestCase):
