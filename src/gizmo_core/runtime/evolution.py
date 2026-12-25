@@ -269,32 +269,38 @@ def reference_candidate_evidence(candidate, evidence):
 
 
 SUMMARY_KEYS = ('claim_id', 'subject', 'predicate', 'original_predicate', 'version', 'value', 'effective_from', 'effective_to',
-                'approval', 'cited_trust', 'reason', 'closed_on', 'closed_by', 'retired', 'missing_terms')
+                'approval', 'approval_trust', 'cited_trust', 'reason', 'closed_on', 'closed_by', 'retired', 'missing_terms')
 SUMMARY_NOTE = (
     'Short rows for scanning a domain. Counts, paging, conflicts and the reason a claim is provisional are as in full. '
-    'Not shown for matches, provisional and history: sources, evidence, authors, writer, field updates, rule and approval '
-    'details; for gaps: sources and support. proposed is always in full. Read a claim in full with '
+    'row_fields_left_out names every field the full rows have and these do not, such as sources, evidence and '
+    'field_updates (which source and approval each field rests on). A claim under a standing rule keeps standing_rule_status. '
+    'proposed is always in full. Read a claim in full with '
     'query_domain(domain, query=<claim_id>), with include_history=True for a closed or retired one, before citing it, '
     'changing it or relying on it.')
 
 
 def summary_rows(result, value_fields=None):
     """The claims of an already authorized query_domain answer in short rows. Only removes; says what it removed."""
-    fields_left_out = set()
+    left_out, values_left_out = set(), set()
     def short(row):
         item = {key: row[key] for key in SUMMARY_KEYS if row.get(key) not in (None, [])}
-        if value_fields is not None and isinstance(row['value'], dict):
-            fields_left_out.update(set(row['value']) - set(value_fields))
+        left_out.update(key for key in row if key not in SUMMARY_KEYS)
+        if 'standing_rule' in row: item['standing_rule_status'] = row['standing_rule']['status']
+        # A provisional claim keeps its whole value: the field in dispute may be one the caller did not name.
+        if value_fields is not None and 'reason' not in row and isinstance(row['value'], dict):
+            values_left_out.update(set(row['value']) - set(value_fields))
             item['value'] = {key: value for key, value in row['value'].items() if key in value_fields}
         else:
             item['value'] = row['value']
         return item
     for key in ('matches', 'provisional', 'history'):
         if key in result: result[key] = [short(row) for row in result[key]]
-    result['gaps'] = [{key: value for key, value in gap.items() if key not in ('sources', 'support')} for gap in result['gaps']]
-    result.update(detail='summary', detail_note=SUMMARY_NOTE)
+    dropped = ('sources', 'support')
+    left_out.update(key for gap in result['gaps'] for key in dropped if key in gap)
+    result['gaps'] = [{key: value for key, value in gap.items() if key not in dropped} for gap in result['gaps']]
+    result.update(detail='summary', detail_note=SUMMARY_NOTE, row_fields_left_out=sorted(left_out))
     if value_fields is not None:
-        result.update(value_fields=list(value_fields), value_fields_left_out=sorted(fields_left_out))
+        result.update(value_fields=list(value_fields), value_fields_left_out=sorted(values_left_out))
     return result
 
 
@@ -1340,7 +1346,8 @@ class Evolution:
                      value_fields: list[str] | None = None) -> dict[str, Any]:
         """Query current source-checked claims. To scan or page through a domain, pass detail='summary':
         short rows with each claim's value, approval and cited_trust but no sources or evidence, and
-        value_fields=['stage', ...] to keep only those fields of an object value. Then read the claims that
+        value_fields=['stage', ...] to keep only those fields of an object value (provisional claims
+        keep all of theirs). Then read the claims that
         matter in full with query=<claim_id>. Optional compact_v1 shares exact evidence
         metadata via the response table/join note; citation bindings stay inline.
         Full (default) retains inline evidence. Contract inspection is opt-in via

@@ -85,7 +85,7 @@ def rows(state, revision):
 
 SUMMARY_NOTE = (
     "Every matching task is listed, each with task_id, title and status. due_date and priority appear only when recorded. "
-    "has_context marks a task with more to read. Not shown: context, sources, locator, quoted evidence and history. "
+    "has_context marks a task with more to read. row_fields_left_out names every field not shown. "
     "Read them with find_tasks(query=<task_id>) before citing a task or relying on its details.")
 
 
@@ -117,8 +117,9 @@ def select(state, revision, query=None, status=None, detail="full"):
     result = {"revision": revision, "matches": candidates, "status": (
         "no_match" if not candidates else "ambiguous" if query and len(candidates) > 1 else "candidates")}
     if detail == "summary":
+        shown = {"task_id", "title", "status", "due_date", "priority"}
         result.update(matches=[_summary(row) for row in candidates], detail="summary", total=len(candidates),
-                      detail_note=SUMMARY_NOTE)
+                      detail_note=SUMMARY_NOTE, row_fields_left_out=sorted({key for row in candidates for key in row} - shown))
     return result
 
 

@@ -90,6 +90,9 @@ class ClaimUpdateTests(unittest.TestCase):
                 self.assertEqual(len(short.get(key, [])), len(full.get(key, [])))
                 for row, whole in zip(short.get(key, []), full.get(key, [])):
                     self.assertTrue(all(whole[name] == value for name, value in row.items()))
+                    # Whatever a row lacks was null or empty, or is named.
+                    self.assertLessEqual({k for k, v in whole.items() if v not in (None, []) and k not in row},
+                                         set(short['row_fields_left_out']))
                     self.assertFalse({'sources', 'evidence', 'field_updates', 'support'} & set(row))
             return full, short
         full, short = same()
@@ -101,6 +104,7 @@ class ClaimUpdateTests(unittest.TestCase):
         narrow = self.agent.query_domain('library', detail='summary', value_fields=['stage'])
         self.assertEqual(narrow['matches'][0]['value'], {'stage': 'requested'})
         self.assertEqual(narrow['value_fields_left_out'], ['checked_on', 'shelf', 'title'])
+        self.assertEqual(narrow['provisional'], short['provisional'])  # a dispute shows whole values
         self.assertEqual(self.agent.query_domain('library', query=alone)['matches'][0]['sources'], [self.source])
         # A withdrawn source: the claim stays a gap, with nothing it said.
         self.withdraw(gone)
