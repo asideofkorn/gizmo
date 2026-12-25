@@ -66,7 +66,7 @@ jobs:
         run: |
           RUNTIME="$(python -c 'import gizmo_core; print(gizmo_core.RUNTIME)')"
           python .github/scripts/run_required_tests.py --path "$RUNTIME" --path tests --min-tests 95 \
-            test_postgres_store test_postgres_runtime
+            test_postgres_store test_postgres_runtime test_snapshot_cache
 
   install:
     # The path a newcomer takes: build the release files, install each into a new environment (and with

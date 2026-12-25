@@ -162,6 +162,43 @@ Apply the schema and build the index (operator profile):
 gizmo-core-postgres --root "$HOME/.local/share/gizmo-personal" reindex-search
 ```
 
+## What a server keeps between reads
+
+Loading a workspace is most of what a read costs, and most reads follow one that
+saw the same data. So a server process keeps what its last reads loaded and uses
+it for the next read when nothing changed (`snapshot_cache.py`).
+
+- **What is kept.** For one version of one workspace: the loaded state of each scope
+  and role this process read, with its receipts, plus the role's withheld source IDs
+  and file-path bindings. File contents, checked evidence and answers are not kept.
+  Roles never share an entry. A write always loads its own copy and never uses this.
+- **When it is used.** Every read first asks the database, inside its own read-only
+  transaction, for the workspace's sequence number, the revisions of all three scopes,
+  the database's identity and the row versions of the source table. What was kept is
+  used only if all of them are the same, so a save, a withdrawal, a role change or a
+  purge by any process shows on the next read. If anything differs, everything kept
+  is dropped first. If the database can't be reached, the read fails as before.
+- **How long.** Everything is dropped 120 seconds after the last read that used it, by
+  a timer that also runs in an idle process. The parent of `serve-socket` keeps nothing.
+- **Erasure.** `purge-withdrawn` empties its own process at once. Another process that
+  read the text before the purge drops it at its next read, or 120 seconds after its
+  last one. Time the computer is asleep doesn't count. To close that window, restart
+  the servers after a purge. Dropped memory is released, not overwritten, so this is not
+  a claim that the bytes are gone from RAM, swap or a hibernation file.
+- **Memory.** `GIZMO_SNAPSHOT_CACHE_MB` (default 256) is the most a process keeps,
+  by an estimate of four times the data's size. A state that would pass the limit is
+  loaded for every read, as before. `GIZMO_SNAPSHOT_CACHE_MB=0` turns all of this off.
+- **Metrics.** Request metrics count `snapshot_cache_hits` and `snapshot_cache_misses`
+  (loaded states used again, and loaded), and `snapshot_cache_skips` (loaded but not kept).
+
+**Rule for direct SQL.** Gizmo's own code always moves the sequence number and a
+revision when it changes data. Hand-written SQL must do the same, or stop the servers
+first. A change to `gizmo_pg_sources` (withdrawing a source, narrowing its
+`allowed_roles`) is noticed at the next read without this. A change to
+`gizmo_pg_records`, `gizmo_pg_record_versions` or `gizmo_pg_receipts` is not: servers can
+go on showing the old rows until they are dropped. In the same transaction, run
+`UPDATE gizmo_pg_workspaces SET seq=seq+1 WHERE workspace='...'`.
+
 ## Shared local server
 
 Instead of letting each app start its own `gizmo-core ... serve` process, you can run one shared server and have the apps connect through a small relay, so a deploy reaches every app without restarting any of them:
