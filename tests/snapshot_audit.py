@@ -5,22 +5,25 @@
 Test-only; nothing in the product imports it. It changes three things for the whole run:
 
 - Every read tool a test calls directly on Core, Evolution or Coordinator runs as a read request, as the gateway runs it.
+  One that the product calls itself, inside a write, stays as it is.
 - Every value served from what was kept is compared with a cold load in the same database transaction.
 - After every read request, everything kept is fingerprinted and compared with how it was first kept.
 
-Any difference is recorded, whatever the test does with the exception, and fails the run. So does a run that compared
-next to nothing.
+Any difference is recorded and fails the run, whatever the test itself does. The one test that edits kept rows on
+purpose must be caught, both ways. A run that compared next to nothing fails too.
 """
 import argparse
 import collections
 import functools
 import hashlib
 import json
+from pathlib import Path
 import sys
 import threading
 import unittest
 
-FOUND = []  # What went wrong, once per kind of value and test.
+FOUND = {}  # test -> what went wrong during it, each once.
+ON_PURPOSE = 'test_snapshot_cache.SharingTests.test_the_fingerprint_catches_an_edit_in_place'
 COUNTS = collections.Counter()
 _seen = {}  # id(kept value) -> (the value, {part: digest}); holding the value keeps its id from being used again.
 _busy = threading.local()
@@ -40,10 +43,8 @@ def _digest(value):
 
 def _report(kind, slot, detail):
     COUNTS[kind] += 1
-    message = f'{kind}: {slot} {detail} during {_test[0]}'
     with _lock:
-        if message not in FOUND:
-            FOUND.append(message)
+        FOUND.setdefault(_test[0], {})[f'{kind}: {slot} {detail}'] = kind
 
 
 def _parts(slot, value):
@@ -131,6 +132,16 @@ def install():
         return value
     postgres_store.PostgresStore._reused = reused
 
+    drop = snapshot_cache.SnapshotCache._drop
+
+    @functools.wraps(drop)
+    def dropping(self):
+        with _lock:  # What the cache lets go of must not stay alive here: tests check that it is gone.
+            for value, _ in self._kept.values():
+                _seen.pop(id(value), None)
+        drop(self)
+    snapshot_cache.SnapshotCache._drop = dropping
+
     close = read_session.Session.close
 
     @functools.wraps(close)
@@ -141,9 +152,13 @@ def install():
             check_kept(snapshot_cache.CACHE)
     read_session.Session.close = closing
 
+    runtime = Path(snapshot_cache.__file__).parent
+
     def as_request(method):
         @functools.wraps(method)
         def call(*args, **kwargs):
+            if runtime in Path(sys._getframe(1).f_code.co_filename).parents:
+                return method(*args, **kwargs)
             with read_session.scope():
                 return method(*args, **kwargs)
         return call
@@ -171,12 +186,15 @@ def main():
     install()
     suite = unittest.TestSuite(unittest.defaultTestLoader.loadTestsFromName(name) for name in args.modules)
     result = unittest.TextTestRunner(verbosity=2, resultclass=Result).run(suite)
-    problems = [*FOUND]
+    planted = FOUND.pop(ON_PURPOSE, {})
+    problems = [f'{found} during {test}' for test, all_found in FOUND.items() for found in all_found]
+    if 'test_snapshot_cache' in args.modules and set(planted.values()) != {'changed in place', 'differs from a cold load'}:
+        problems.append(f'the edits made on purpose were not all caught: {sorted(planted)}')
     if result.skipped:
         problems.append(f'{len(result.skipped)} test(s) skipped')
     if COUNTS['comparisons with a cold load'] < args.min_comparisons:
         problems.append(f'only {COUNTS["comparisons with a cold load"]} comparisons; expected at least {args.min_comparisons}')
-    print('SNAPSHOT-AUDIT:', dict(COUNTS), file=sys.stderr)
+    print('SNAPSHOT-AUDIT:', dict(COUNTS), f'({len(planted)} kinds planted on purpose)', file=sys.stderr)
     for problem in problems:
         print('SNAPSHOT-AUDIT:', problem, file=sys.stderr)
     raise SystemExit(0 if result.wasSuccessful() and not problems else 1)

@@ -501,11 +501,12 @@ class ChangeTests(Fixture, unittest.TestCase):
 
     def test_a_write_s_evidence_checks_do_not_use_it(self):
         self.warm()
+        revision = self.rev()  # A read of its own, so before counting.
         attempt = request_metrics.Attempt('fixture')
         token = request_metrics.CURRENT.set(attempt)
         try:
             self.agent.capture_claim(self.op(), 'library', 'Atlas second', 'loan', test_withdrawn_support.VALUE, [self.kept],
-                                     self.rev())
+                                     revision)
         finally:
             request_metrics.CURRENT.reset(token)
         self.assertGreater(attempt.counts['state_loads'], 0)
