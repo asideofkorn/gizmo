@@ -1,6 +1,8 @@
 """The PostgreSQL reader's filter: the walk over a payload's citations is linear, and what it lets through is exactly
 what the plain definitions below let through. Generated fictional payloads; no database."""
+import ast
 import copy
+from pathlib import Path
 import random
 import unittest
 
@@ -151,6 +153,25 @@ class CitationWalkTests(unittest.TestCase):
 
 
 class ReaderFilterTests(unittest.TestCase):
+    def test_only_visible_filters_and_it_builds_the_state_itself(self):
+        """The filtered state shares its records with the one it came from, so nothing else may hold that one."""
+        users = set()
+        for path in Path(postgres_store.__file__).parent.glob('*.py'):
+            for scope in ast.walk(ast.parse(path.read_text())):
+                if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    users |= {(path.name, scope.name) for node in ast.walk(scope)
+                              if getattr(node, 'attr', getattr(node, 'value', None)) == '_filter'}
+        self.assertEqual(users, {('postgres_store.py', '_visible')})
+        rows = [('__fields__', 'events', {'collection': True}), ('events', 'kept', {'source_id': 'kept', 'sources': ['b']}),
+                ('events', 'gone', {'source_id': 'gone', 'sources': ['a']})]
+        store = PostgresStore.__new__(PostgresStore)
+        store._denied = lambda conn, sources: frozenset({'a'})
+        store._restricted = lambda conn, sources: frozenset()
+        first, stubs = store._visible(None, rows, stubs=True)
+        second, none = store._visible(None, rows)
+        self.assertEqual((list(first['events']), list(stubs), none), (['kept'], ['gone'], {}))
+        self.assertIsNot(first['events'], second['events'])
+
     def test_generated_workspaces_filter_exactly_as_defined_and_the_raw_state_is_left_alone(self):
         rng, dropped, listed = random.Random(20261225), 0, 0
         for n in range(2000):
