@@ -153,6 +153,10 @@ class PostgresSnapshot(Snapshot):
         if read_session.CURRENT.get() is not None:  # only one request's shared snapshot makes a batch safe to reuse
             self._source_files = self._store._files_at(wanted, self._revision)
 
+    def records_at(self, collection, wanted):
+        """{(ID, revision): payload} for the wanted records of historical_state(revision)[collection]."""
+        return self._store._records_at(collection, wanted, self._revision)
+
     def read_bytes(self, path):
         _path(path)
         if path in self._changes:
@@ -710,17 +714,51 @@ class PostgresStore:
     def _file(self, path, revision):
         return read_session.memo('blob',(str(self.root),self.workspace,self.role,revision,path),lambda:self._file_uncached(path,revision))
 
+    def _seqs_within(self, conn, revisions, newest):
+        """{revision: seq} for newest and those of the revisions in its history. Answers _ancestor for each too."""
+        seqs = dict(conn.execute('SELECT revision,seq FROM gizmo_pg_revisions WHERE workspace=%s AND scope=%s '
+                                 'AND revision=ANY(%s)', (self.workspace,self.scope,sorted({newest,*revisions}))).fetchall())
+        return {rev:seqs[rev] for rev in {newest,*revisions}
+                if self._ancestor(rev,newest,lambda rev=rev:rev in seqs and newest in seqs and seqs[rev]<=seqs[newest])}
+
+    def _records_at(self, collection, wanted, newest):
+        """{(ID, revision): payload} for the wanted records that historical_state(revision)[collection] would show.
+
+        It hides a record that reaches a denied ID through any record as of that revision, so this follows what
+        each wanted record cites, and what that cites, instead of loading every record of the workspace."""
+        collections = [name for name in COLLECTIONS if not name.startswith('withdrawn_')]
+        with self._connect() as conn:
+            seqs = self._seqs_within(conn,{rev for _,rev in wanted},newest)
+            denied = self._denied(conn)
+            found,cites = {},{}
+            reached = {(key,seqs[rev]) for key,rev in wanted if rev in seqs}
+            while reached:
+                cites.update({node:set() for node in reached})
+                rows = conn.execute(
+                    'SELECT w.id,w.seq,v.collection,v.payload FROM unnest(%s::text[],%s::bigint[]) AS w(id,seq) '
+                    'CROSS JOIN unnest(%s::text[]) AS c(name) CROSS JOIN LATERAL (SELECT collection,payload '
+                    '  FROM gizmo_pg_record_versions WHERE workspace=%s AND scope=%s AND collection=c.name AND record_id=w.id '
+                    '  AND seq<=w.seq ORDER BY seq DESC LIMIT 1) v WHERE v.payload IS NOT NULL',
+                    ([key for key,_ in reached],[seq for _,seq in reached],collections,self.workspace,self.scope)).fetchall()
+                for key,seq,name,payload in rows:
+                    cites[key,seq] |= {(ref,seq) for ref in _dependencies(payload)}
+                    if name == collection:
+                        found[key,seq] = payload
+                # With nothing denied, nothing is hidden and what the records cite doesn't matter.
+                reached = {ref for node in reached for ref in cites[node]} - cites.keys() if denied else ()
+        hidden = {node for node in cites if node[0] in denied}
+        while following := {node for node,refs in cites.items() if node not in hidden and refs & hidden}:
+            hidden |= following
+        return {(key,rev):found[key,seqs[rev]] for key,rev in wanted
+                if rev in seqs and (key,seqs[rev]) in found and (key,seqs[rev]) not in hidden}
+
     def _files_at(self, wanted, newest):
         """{(path, revision): (file revision, bytes)} for the wanted pairs, and for each path at newest too, with
         the same authorization, history and integrity checks as _file. Pairs that fail one are left out."""
         with self._connect() as conn:
-            seqs = dict(conn.execute('SELECT revision,seq FROM gizmo_pg_revisions WHERE workspace=%s AND scope=%s '
-                                     'AND revision=ANY(%s)',
-                                     (self.workspace,self.scope,sorted({newest,*(rev for _,rev in wanted)}))).fetchall())
-            within = {rev:self._ancestor(rev,newest,lambda rev=rev:rev in seqs and newest in seqs and seqs[rev]<=seqs[newest])
-                      for rev in {rev for _,rev in wanted}}
+            seqs = self._seqs_within(conn,{rev for _,rev in wanted},newest)
             denied,bindings = self._denied(conn),self._path_bindings(conn)
-            pairs = sorted({pair for path,rev in wanted if within[rev] and self._path_allowed(conn,path,denied,bindings)
+            pairs = sorted({pair for path,rev in wanted if rev in seqs and self._path_allowed(conn,path,denied,bindings)
                             for pair in ((path,rev),(path,newest))})
             # A path usually has the same bytes at both revisions; each stored file is sent once.
             rows = conn.execute(

@@ -488,17 +488,15 @@ class Evolution:
         with self._pinned_reads():
             return self.core_store._ancestor(older, newer)
 
-    def _core_history(self, revision):
-        """Core events at an immutable revision, loaded once per read request or write.
-
-        The whole state is loaded and filtered first: an event can reach a denied source through another
-        record's old version. Only its events are kept, so many cited revisions don't hold many states."""
-        def load():
-            state = (self.core_store.historical_state(revision) if getattr(self.core_store, 'is_postgres', False) else
-                     json.loads(self.core_store._blob(revision, Store.state_path))['data'])
-            return state.get('events', {})
+    def _core_event(self, state, source_id, revision):
+        """A Core event as this role could read it at an immutable revision, or None."""
         with self._pinned_reads():
-            return read_session.hold('core_history', (*self._core_key(), revision), load)
+            if getattr(self.core_store, 'is_postgres', False):
+                return read_session.hold('core_event', (*self._core_key(), source_id, revision),
+                    lambda: state.records_at('events', {(source_id, revision)}).get((source_id, revision)))
+            # A Git revision is one file: read it once per request or write, and keep only its events.
+            return read_session.hold('core_events', (*self._core_key(), revision), lambda: json.loads(
+                self.core_store._blob(revision, Store.state_path))['data'].get('events', {})).get(source_id)
 
     @staticmethod
     def _active(state, domain):
@@ -563,8 +561,7 @@ class Evolution:
                 item['availability'] = 'changed'
             elif self._core_ancestor(source['revision'], revision):
                 try:
-                    pinned = self._core_history(source['revision'])[source_id]
-                    if pinned == record:
+                    if self._core_event(state, source_id, source['revision']) == record:
                         body = record.get('text', '')
                         item.update(availability='available', content_digest=digest(body))
                         item['content'] = body
@@ -597,24 +594,33 @@ class Evolution:
         return [found for start in range(0, len(bindings), 16) for found in self._sources(bindings[start:start + 16])]
 
     def _with_evidence(self, claims):
-        """Each claim with its evidence, in order. The inputs a run of claims cites are fetched together."""
+        """Each claim with its evidence, in order. What a run of claims cites is fetched together."""
         for start in range(0, len(claims), EVIDENCE_BATCH):
             batch = claims[start:start + EVIDENCE_BATCH]
-            self._prefetch_inputs(batch)
+            self._prefetch(batch)
             for claim in batch:
                 yield claim, self._evidence(claim)
 
-    def _prefetch_inputs(self, claims):
+    def _prefetch(self, claims):
         with self._pinned_reads():
-            if read_session.CURRENT.get() is None:
-                return  # Nothing is shared between checks here, so each reads for itself.
+            if read_session.CURRENT.get() is None or not getattr(self.core_store, 'is_postgres', False):
+                return  # Nothing is shared between checks here, or one cat-file process already serves them all.
             _, core = self._core_read()
-            inputs = core.get('inputs', {})
-            wanted = {(inputs[source['source_id']]['path'], source['revision'])
-                      for claim in claims for source in evolution_approval.supporting(claim)
-                      if 'path' in inputs.get(source['source_id'], {}) and not read_session.holds('source', self._source_key(source))}
-            if wanted:
-                core.prefetch_sources(wanted)
+            files, events = set(), set()
+            for source in (source for claim in claims for source in evolution_approval.supporting(claim)):
+                if read_session.holds('source', self._source_key(source)):
+                    continue
+                source_id, revision = source['source_id'], source['revision']
+                if 'path' in core.get('inputs', {}).get(source_id, {}):
+                    files.add((core['inputs'][source_id]['path'], revision))
+                elif source_id in core.get('events', {}):
+                    events.add((source_id, revision))
+            if files:
+                core.prefetch_sources(files)
+            if events:
+                found = core.records_at('events', events)
+                for pair in events:
+                    read_session.hold('core_event', (*self._core_key(), *pair), lambda: found.get(pair))
 
     @read_session.verified("entity")
     @request_metrics.measured('entity_verification', 'entity_checks')

@@ -306,7 +306,7 @@ class PostgresClaimEvidenceWorkTests(PostgreSQLFixture, test_claim_evidence_work
                 self.cite(n, [shared, *events, self.save(f'Fictional note {n}.')])
             queries, loads = self.work()
             costs.append(queries)
-            self.assertEqual(sorted(loads), sorted({event['revision'] for event in events}))
+            self.assertEqual(loads, [])
         self.assertEqual(costs[0], costs[1])
 
     def test_a_claim_save_reads_the_cited_files_together(self):
@@ -344,6 +344,53 @@ class PostgresClaimEvidenceWorkTests(PostgreSQLFixture, test_claim_evidence_work
             self.assertEqual(self.availability(view, source), {expected})
         self.assertEqual(self.availability(self.same_as_separate_checks(), private), {'available'})
 
+    def test_a_cited_record_reads_as_its_whole_historical_state_shows_it(self):
+        """Random records citing one another, edited over several revisions, with sources restricted and withdrawn."""
+        import random
+        from postgres_store import ROLES
+        chosen, hidden, shown = random.Random(7), 0, 0
+        for graph in range(3):
+            root = self.root / f'graph-{graph}'
+            store = PostgresStore.initialize(root, os.environ['GIZMO_TEST_PG_DSN'], 'synthetic-' + uuid4().hex,
+                                             dsn_env='GIZMO_TEST_PG_DSN')
+            inputs, events = [f'in-{n}' for n in range(8)], [f'ev-{n}' for n in range(14)]
+            others = {'personal_tasks': ['tk-0', 'tk-1'], 'entities': ['ent-0', 'ent-1']}
+            everything = [*inputs, *events, *sum(others.values(), [])]
+            def edit(state, _):
+                for key in chosen.sample(inputs, 3):
+                    if key not in state.get('withdrawn_inputs', {}):
+                        state.setdefault('inputs', {})[key] = {'source_id': key, 'path': f'inputs/{key}.md', 'n': chosen.random()}
+                for collection, keys in (('events', events), *others.items()):
+                    for key in chosen.sample(keys, len(keys) // 2):
+                        edge = chosen.choice(('sources', 'approval_sources', 'claim_ids', 'pair'))
+                        state.setdefault(collection, {})[key] = {'text': str(chosen.random()), 'nested': {
+                            edge: chosen.sample(everything, chosen.choice((0, 1, 1, 2)))}}
+                if events and chosen.random() < .3:
+                    state['events'].pop(chosen.choice(events), None)
+                return {}
+            revisions = [store.transact(f'edit-{n}', {'n': n}, None, edit)['revision'] for n in range(6)]
+            def close(state, _):
+                for key, roles in zip(chosen.sample(sorted(state['inputs']), 2), (['operator'], ['operator', 'reviewer'])):
+                    state['inputs'][key]['allowed_roles'] = roles
+                key = chosen.choice(sorted(state['inputs']))
+                state.setdefault('withdrawn_inputs', {})[key] = {'source_id': key, 'path': state['inputs'].pop(key)['path']}
+                return {}
+            for closed in (False, True):
+                if closed:
+                    revisions.append(store.transact('close', {}, None, close)['revision'])
+                for role in sorted(ROLES):
+                    view = store.sibling('core', role=role)
+                    wanted = {(key, revision) for key in events for revision in [*revisions, 'pg:' + '0' * 32]}
+                    whole = {revision: view.historical_state(revision).get('events', {}) for revision in revisions}
+                    expected = {(key, revision): whole[revision][key] for revision in revisions for key in whole[revision]}
+                    with read_session.scope():
+                        self.assertEqual(view.read()[1].records_at('events', wanted), expected, (graph, role, closed))
+                    shown += len(expected)
+                    if closed:
+                        hidden += sum(key not in whole[revision] for key, revision in wanted if revision in whole)
+        self.assertGreater(hidden, 100)
+        self.assertGreater(shown, 100)
+
     def test_a_batch_keeps_every_single_file_outcome(self):
         self.loan()
         kept, damaged, private = (self.save(f'Fictional note {n}.') for n in range(3))
@@ -367,7 +414,7 @@ class PostgresClaimEvidenceWorkTests(PostgreSQLFixture, test_claim_evidence_work
         with read_session.scope():
             state = reader.read()[1]
             state.prefetch_sources(wanted)
-            self.assertEqual({pair[0] for pair in state._source_files}, {path(kept)})
+            self.assertEqual({found[0] for found in state._source_files}, {path(kept)})
             self.assertEqual([outcome(state, pair) for pair in wanted], alone)
         self.assertIsInstance(alone[0], bytes)
         self.assertEqual([found[0] for found in alone[1:]],
