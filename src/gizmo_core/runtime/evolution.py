@@ -410,7 +410,16 @@ class Evolution:
         self._lock = threading.RLock()
         # One Core snapshot per write: claim checks revisit every claim in a domain, and reloading
         # the whole Core state for each source made a single capture cost thousands of queries.
-        self._core_pin = None
+        # One per thread: serve-http runs a read while a write validates, and it must not see the write's pin.
+        self._pins = threading.local()
+
+    @property
+    def _core_pin(self):
+        return getattr(self._pins, 'core', None)
+
+    @_core_pin.setter
+    def _core_pin(self, pin):
+        self._pins.core = pin
 
     def _write(self, operation_id, payload, expected_revision, apply, review=False, worker=False):
         if not self.writable or (review and (not self.can_execute or self.worker_id)):
