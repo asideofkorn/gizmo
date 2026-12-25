@@ -432,23 +432,46 @@ def open_pairs(known):
     return pairs
 
 
-def judge_view(state, known, entity_id):
+def judge_view(state, known, entity_id, records=None):
     """What a judge sees: the handle's names, keys, facts, links and file evidence, without IDs."""
-    full = view(state, entity_id, None, known=known)
+    full = view(state, entity_id, None, known=known, records=records)
     return {"label": full["label"], "kind": full["entity_kind"], "aliases": full["aliases"], "keys": full["keys"],
             "facts": [{"subject": f["subject"], "text": f["text"]} for f in full["facts"]],
             "related": [{"label": r["label"], "type": r["type"], "direction": r["direction"]} for r in full["related"]],
             "evidence": [e["text"] for e in full.get("evidence", [])]}
 
 
-def fingerprint(state, known, pair):
-    body = json.dumps([judge_view(state, known, pair[0]), judge_view(state, known, pair[1])], sort_keys=True)
-    return hashlib.sha256(body.encode()).hexdigest()[:16]
+class _Views:
+    """Each handle's judge view, worked out once however many pairs the handle is in. For one call over a state
+    whose records and merges don't change meanwhile; callers treat the views as read-only."""
+
+    def __init__(self, state, known):
+        self.state, self.known, self.records, self.views, self.encoded = state, known, _Records(state, known), {}, {}
+
+    def view(self, entity_id):
+        if entity_id not in self.views:
+            self.views[entity_id] = judge_view(self.state, self.known, entity_id, self.records)
+        return self.views[entity_id]
+
+    def fingerprint(self, pair):
+        for entity_id in pair:
+            if entity_id not in self.encoded:
+                self.encoded[entity_id] = json.dumps(self.view(entity_id), sort_keys=True)
+        # The same text as json.dumps([view, view], sort_keys=True), so stored fingerprints still match.
+        body = f"[{self.encoded[pair[0]]}, {self.encoded[pair[1]]}]"
+        return hashlib.sha256(body.encode()).hexdigest()[:16]
 
 
-def _judgements(state, pair, fp):
-    return [j for j in (state.get("identity_judgements") or {}).values()
-            if tuple(j["pair"]) == pair and j["fingerprint"] == fp]
+def _judgements_by_pair(state):
+    found = {}
+    for item in (state.get("identity_judgements") or {}).values():
+        found.setdefault(tuple(item["pair"]), []).append(item)
+    return found
+
+
+def _current(judgements, fp):
+    """The judgements made on the handles as they are now."""
+    return [j for j in judgements if j["fingerprint"] == fp]
 
 
 def assess(known, pair, judgements):
@@ -468,35 +491,41 @@ def questions(state, status="open", limit=20, entity_id=None):
     """Open identity questions with what each side holds. status: open (not judged yet), unsure, proposed
     (a judge says same; the user confirms) or all."""
     known = active(state)
-    rows = []
+    views, recorded = _Views(state, known), _judgements_by_pair(state)
+    wanted = canonical(state, entity_id) if entity_id else None
+    total, rows = 0, []
     for pair, reasons in sorted(open_pairs(known).items()):
-        if entity_id and canonical(state, entity_id) not in pair:
+        if entity_id and wanted not in pair:
             continue
-        fp = fingerprint(state, known, pair)
-        judged = _judgements(state, pair, fp)
+        # A pair nobody judged is open whatever its handles hold, so its views are built only if it is listed.
+        judged = _current(recorded[pair], views.fingerprint(pair)) if pair in recorded else []
         verdict = assess(known, pair, judged)
         state_name = {None: "open", "same": "proposed", "unsure": "unsure", "different": "open"}[verdict]
         if status not in ("all", state_name):
             continue
+        total += 1
+        if len(rows) >= limit:
+            continue
         row = {"entity_id": pair[0], "other_id": pair[1], "status": state_name, "reasons": sorted(reasons, key=RANK.get),
-               "a": judge_view(state, known, pair[0]), "b": judge_view(state, known, pair[1]), "fingerprint": fp}
+               "a": views.view(pair[0]), "b": views.view(pair[1]), "fingerprint": views.fingerprint(pair)}
         if judged:
             row["judgements"] = [{k: j[k] for k in ("judge", "decision", "confidence", "evidence")} for j in judged]
         rows.append(row)
-    return {"total": len(rows), "questions": rows[:limit]}
+    return {"total": total, "questions": rows}
 
 
 def pending(state, judge, repeats=REPEATS):
     """Pairs this judge still needs to look at, with what it should see."""
     known = active(state)
+    views, recorded = _Views(state, known), _judgements_by_pair(state)
     out = []
     for pair in sorted(open_pairs(known)):
-        fp = fingerprint(state, known, pair)
-        judged = _judgements(state, pair, fp)
+        fp = views.fingerprint(pair)
+        judged = _current(recorded.get(pair, []), fp)
         mine = [j for j in judged if j["judge"] == judge]
         if assess(known, pair, judged) is None and len(mine) < repeats:
             out.append({"pair": list(pair), "fingerprint": fp, "needed": repeats - len(mine),
-                        "a": judge_view(state, known, pair[0]), "b": judge_view(state, known, pair[1])})
+                        "a": views.view(pair[0]), "b": views.view(pair[1])})
     return out
 
 
@@ -543,7 +572,7 @@ def record_judgements(state, operation_id, judge, judgements, revision):
     if not isinstance(judge, str) or not judge.strip():
         raise ValueError("Name the judge, for example rules or claude-sonnet.")
     known = active(state)
-    pairs = open_pairs(known)
+    pairs, views = open_pairs(known), _Views(state, known)
     table = state.setdefault("identity_judgements", {})
     out = {"recorded": 0, "skipped": [], "settled_different": [], "proposed_same": [], "unsure": []}
     for number, item in enumerate(judgements, start=1):
@@ -553,7 +582,7 @@ def record_judgements(state, operation_id, judge, judgements, revision):
             continue
         if item.get("decision") not in DECISIONS:
             raise ValueError('A judgement decision is "same", "different" or "unsure".')
-        fp = fingerprint(state, known, pair)
+        fp = views.fingerprint(pair)
         if item.get("fingerprint") != fp:
             out["skipped"].append({"pair": list(pair), "reason": "stale: the handles changed since they were judged"})
             continue
@@ -562,8 +591,9 @@ def record_judgements(state, operation_id, judge, judgements, revision):
             "confidence": float(item.get("confidence") or 0.0), "evidence": str(item.get("evidence") or "")[:500],
             "revision": revision}
         out["recorded"] += 1
+    recorded = _judgements_by_pair(state)
     for pair in sorted({tuple(j["pair"]) for k, j in table.items() if k.startswith(operation_id + "#")}):
-        verdict = assess(known, pair, _judgements(state, pair, fingerprint(state, known, pair)))
+        verdict = assess(known, pair, _current(recorded[pair], views.fingerprint(pair)))
         if verdict == "different":
             settle(state, f"{operation_id}/{pair[0]}/{pair[1]}", pair[0], pair[1], "different", f"judge:{judge}",
                    "repeated judgements agreed", revision)
@@ -573,15 +603,19 @@ def record_judgements(state, operation_id, judge, judgements, revision):
     return out
 
 
-def _evidence(state, row):
+def _evidence(state, row, bodies):
+    """bodies holds each file's text (None if unreadable) for the views of one call: a file has many handles."""
     shown = []
     for item in row.get("evidence") or []:
-        source = (state.get("inputs") or {}).get(item["source_id"])
-        if source is None:
-            continue
-        try:
-            body = file_import.body_of(state.read_bytes(source["path"]))
-        except (AttributeError, KeyError, OSError, ValueError):
+        if item["source_id"] not in bodies:
+            source = (state.get("inputs") or {}).get(item["source_id"])
+            try:
+                body = None if source is None else file_import.body_of(state.read_bytes(source["path"]))
+            except (AttributeError, KeyError, OSError, ValueError):
+                body = None
+            bodies[item["source_id"]] = body
+        body = bodies[item["source_id"]]
+        if body is None:
             continue
         shown.append({"source_id": item["source_id"], "text": file_import.excerpt(body, item["lines"])})
     return shown
@@ -622,14 +656,25 @@ def _readable(state):
     return withdrawn_support.reader_view(state).get("events") or {}
 
 
-def _facts(state, ids):
-    facts = []
-    for row in _readable(state).values():
-        if row.get("superseded_by") or not ids & set(row.get("entities") or []):
-            continue
-        facts.append({"source_id": row["source_id"], "subject": row.get("subject"), "text": row.get("text"),
-                      "domain": row.get("domain")})
-    return facts
+class _Records:
+    """The current readable records by the handles they name, from one pass, for the views of one call."""
+
+    def __init__(self, state, known):
+        self.rows = [row for row in _readable(state).values() if not row.get("superseded_by")]
+        self.named, self.linked, self.bodies = {}, {}, {}
+        for number, row in enumerate(self.rows):
+            for entity_id in set(row.get("entities") or []):
+                self.named.setdefault(entity_id, []).append(number)
+            for relation in row.get("relations") or []:
+                start, end = canonical(state, relation.get("from")), canonical(state, relation.get("to"))
+                if start in known and end in known and start != end:
+                    self.linked.setdefault(start, []).append((end, relation, "outgoing", row))
+                    self.linked.setdefault(end, []).append((start, relation, "incoming", row))
+
+    def facts(self, ids):
+        numbers = sorted({number for entity_id in ids for number in self.named.get(entity_id, ())})
+        return [{"source_id": row["source_id"], "subject": row.get("subject"), "text": row.get("text"),
+                 "domain": row.get("domain")} for row in (self.rows[number] for number in numbers)]
 
 
 def _merge_approvals(state, ids):
@@ -640,31 +685,22 @@ def _merge_approvals(state, ids):
             if row["answer"] == "same" and set(row["pair"]) <= ids]
 
 
-def view(state, entity_id, revision, known=None):
+def view(state, entity_id, revision, known=None, records=None):
     known = active(state) if known is None else known
+    records = _Records(state, known) if records is None else records
     row = known[entity_id]
     ids = {entity_id, *row.get("merged_from", [])}
     related = {}
-    for event in _readable(state).values():
-        if event.get("superseded_by"):
-            continue
-        for relation in event.get("relations") or []:
-            start, end = canonical(state, relation.get("from")), canonical(state, relation.get("to"))
-            if start == entity_id and end in known and end != entity_id:
-                other, direction = end, "outgoing"
-            elif end == entity_id and start in known and start != entity_id:
-                other, direction = start, "incoming"
-            else:
-                continue
-            related.setdefault((other, relation["type"], direction), event["source_id"])
+    for other, relation, direction, event in records.linked.get(entity_id, ()):
+        related.setdefault((other, relation["type"], direction), event["source_id"])
     result = {"source_id": entity_id, "entity_id": entity_id, "domain": "entities", "kind": "entity",
               "entity_kind": row.get("kind"), "label": row["label"], "aliases": row.get("aliases", []),
-              "keys": row.get("keys", []), "revision": revision, "facts": _facts(state, ids),
-              **({"evidence": _evidence(state, row)} if row.get("evidence") else {}),
+              "keys": row.get("keys", []), "revision": revision, "facts": records.facts(ids),
+              **({"evidence": _evidence(state, row, records.bodies)} if row.get("evidence") else {}),
               **({"merged_from": row["merged_from"], "merge_approvals": _merge_approvals(state, ids)}
                  if row.get("merged_from") else {}),
               "related": [{"entity_id": other, "label": known[other]["label"], "type": kind, "direction": direction,
-                           "evidence": evidence, "facts": _facts(state, {other, *known[other].get("merged_from", [])})}
+                           "evidence": evidence, "facts": records.facts({other, *known[other].get("merged_from", [])})}
                           for (other, kind, direction), evidence in related.items()]}
     return result
 
@@ -692,4 +728,6 @@ def search(state, revision, query):
         names = set().union(*(_tokens(n) for n in [row["label"], *row.get("aliases", [])]))
         if (words & names) or (keys & set(row.get("keys", []))):
             hits.append((-len(words & names), row["label"], entity_id))
-    return _with_questions(state, known, [view(state, entity_id, revision, known) for _, _, entity_id in sorted(hits)[:5]])
+    records = _Records(state, known) if hits else None
+    return _with_questions(state, known, [view(state, entity_id, revision, known, records)
+                                          for _, _, entity_id in sorted(hits)[:5]])
