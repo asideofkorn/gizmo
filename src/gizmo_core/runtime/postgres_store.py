@@ -32,10 +32,6 @@ SCOPES = ('core', 'evolution', 'work')
 WRITE_ATTEMPTS = 24
 # Up to these, _denied_among asks for the few source rows it needs; past them it reads the table once instead.
 LOOKUP_IDS, LOOKUP_ROUNDS = 500, 8
-# What tells one set of source rows from another without reading them: how many, and which row versions.
-SOURCE_ROWS = "concat_ws(',',count(*),sum(xmin::text::bigint),max(xmin::text::bigint))"
-
-
 def _task_reads(payload, old):
     """The records a task edit or status change reads, or None when it reads more than this
     check can cover. Its outcome is the task row (the stored task), its visibility (a
@@ -548,8 +544,8 @@ class PostgresStore:
 
     def _filter(self, state, denied, edges=None):
         """The state without anything that reaches a denied ID. The state passed in keeps every collection and
-        record (_withheld compares against it); the result shares its rows, so a caller hands over a state it
-        built itself and changes neither afterwards except through the result."""
+        record (_withheld compares against it), and the result shares its rows. Only _visible calls this, with a
+        state nothing else holds."""
         if not denied:
             # Nothing is withdrawn or role-restricted, so every payload is returned unchanged.
             return state
@@ -569,6 +565,22 @@ class PostgresStore:
             elif not _dependencies(value).isdisjoint(denied):
                 del result[collection]
         return result
+
+    def _visible(self, conn, rows, *, stubs=False, hidden=None):
+        """(the state this role may see, stubs of the derived records left out) from rows just fetched. It takes
+        rows, never a state: the result shares its records with the unfiltered state, so that one is built here
+        and dropped here, and no caller can pass one that is kept or used elsewhere. hidden, a set, gets every ID
+        that made _filter leave something out."""
+        raw = self._inflate(rows)
+        sources = functools.cache(lambda: self._source_access(conn))  # for this call only, and only if asked
+        denied = self._denied(conn, sources)
+        edges = _edges(raw) if denied else None
+        if denied:
+            denied = frozenset(_reaching(denied,[(key,found) for (_,key),found in edges.items()]))
+            if hidden is not None:
+                hidden |= denied
+        state = self._filter(raw, denied, edges)
+        return state, self._withheld(raw, state, self._restricted(conn, sources), edges) if stubs else {}
 
     @staticmethod
     def _flatten(state):
@@ -606,10 +618,9 @@ class PostgresStore:
         return read_session.memo('state', (str(self.root), self.workspace, self.scope, self.role), self._load_reused)
 
     def _load_reused(self):
+        if not self._reuses():
+            return self._load_uncached()
         loaded = self._reused('state', self._load_uncached, _state_bytes, scope=self.scope)
-        session = read_session.CURRENT.get()
-        if session is None or not session.reuse:
-            return loaded
         # Requests share the rows. Everything else on a snapshot (its store, edits, fetched files) is this request's own.
         # Only a finished load is kept: _filter shares rows with the state it is given, so it never gets a kept one,
         # and historical states, filtered with current denials, are not kept at all.
@@ -623,11 +634,15 @@ class PostgresStore:
             withdrawn_support.share(kept, state, shell)
         return revision,revision,state,receipts
 
+    @staticmethod
+    def _reuses():
+        session = read_session.CURRENT.get()
+        return session is not None and session.reuse and snapshot_cache.CACHE.enabled()
+
     def _reused(self, kind, load, size, scope=None):
         """load()'s value, or the equal one this process kept from an earlier read of the same database snapshot
         (snapshot_cache). Only inside a read request; a write always loads its own. Callers must not change it."""
-        session = read_session.CURRENT.get()
-        if session is None or not session.reuse or not snapshot_cache.CACHE.enabled():
+        if not self._reuses():
             return load()
         identity,generation = read_session.memo('snapshot_identity', (self.dsn,self.workspace), self._request_identity)
         if identity is None:
@@ -639,7 +654,7 @@ class PostgresStore:
         if found:
             return found[0]
         value = load()
-        if not snapshot_cache.CACHE.put(identity, slot, value, size(value), generation):
+        if not snapshot_cache.CACHE.put(identity, slot, value, size(value), generation, self._still_published(identity)):
             request_metrics.count('snapshot_cache_skips')
         return value
 
@@ -647,13 +662,15 @@ class PostgresStore:
         """_snapshot_identity, after bringing what is kept from an earlier snapshot up to it when only plain additions
         and changes were published since (snapshot_changes). Otherwise the cache drops it on the next get."""
         identity,generation = self._snapshot_identity()
-        held = snapshot_cache.CACHE.held(identity,generation) if identity is not None else None
+        held = (snapshot_cache.CACHE.held(identity,generation)
+                if identity is not None and snapshot_cache.advances() else None)
         if held is not None:
             old,kept = held
             with self._connect() as conn:
-                changes = snapshot_changes.between(conn,self.workspace,old,identity,COLLECTIONS,SOURCE_ROWS)
+                changes = snapshot_changes.between(conn,self.workspace,old,identity,COLLECTIONS)
             advanced = changes.apply(kept,_rows_bytes) if changes is not None else None
-            if advanced is not None and snapshot_cache.CACHE.advance(old,identity,advanced,generation):
+            if advanced is not None and snapshot_cache.CACHE.advance(
+                    old,identity,advanced,generation,self._still_published(identity)):
                 request_metrics.count('snapshot_cache_advances')
         return identity,generation
 
@@ -663,21 +680,61 @@ class PostgresStore:
 
         Every publication and purge moves seq and its own scope's revision, a new random one. All three scopes count:
         a Core withdrawal changes what the Work scope may show, and a purge rewrites every scope while only Core's
-        revision moves. The database's OID tells a recreated database from the one it replaced. The row versions of
-        the source table catch an operator's direct SQL there (a withdrawal, a role change) that moved no revision;
-        POSTGRES.md says what direct SQL on other tables must do."""
+        revision moves. The database's OID tells a recreated database from the one it replaced.
+
+        Hand-written SQL may move no revision, so the row versions of every table the kept values come from count too:
+        a rewritten row gets a newer xmin and a deleted one lowers the count. Reading them takes a scan, which is skipped
+        when an earlier one ran at the same moment: PostgreSQL's own snapshot (which transactions had completed) is
+        equal, and any committed write anywhere in the server would have changed it."""
         with self._connect() as conn:
             generation = conn.cache_generation
-            database,versions,seq,revisions,sources = conn.execute(
+            database,versions,seq,revisions,started,visible = conn.execute(
                 'SELECT (SELECT oid::text FROM pg_database WHERE datname=current_database()),'
                 '(SELECT array_agg(version) FROM gizmo_pg_schema),'
                 '(SELECT seq FROM gizmo_pg_workspaces WHERE workspace=%(workspace)s),'
                 "(SELECT array_agg(scope||'='||revision ORDER BY scope) FROM gizmo_pg_scopes WHERE workspace=%(workspace)s),"
-                f'(SELECT {SOURCE_ROWS} FROM gizmo_pg_sources '
-                'WHERE workspace=%(workspace)s)', {'workspace':self.workspace}).fetchone()
-        if versions != [1] or seq is None or len(revisions or ()) != len(SCOPES):
-            return None,generation  # The load itself says what is wrong.
-        return (self.dsn,self.workspace,database,seq,tuple(revisions),sources),generation
+                'pg_postmaster_start_time()::text,pg_current_snapshot()::text', {'workspace':self.workspace}).fetchone()
+            if versions != [1] or seq is None or len(revisions or ()) != len(SCOPES):
+                return None,generation  # The load itself says what is wrong.
+            published = (self.dsn,self.workspace,database,seq,tuple(revisions))
+            moment = (published,started,visible)
+            rows = snapshot_cache.CACHE.scanned(moment)
+            if rows is None:
+                rows = self._row_versions(conn)
+                snapshot_cache.CACHE.scan(moment, rows)
+        return (*published,rows),generation
+
+    def _row_versions(self, conn):
+        """A count and a sum of xmin for each table the loaded state, access sets and path bindings are read from.
+        Of the record versions, only those _path_bindings reads."""
+        request_metrics.count('snapshot_cache_scans')
+        counted = 'SELECT count(*)||\':\'||coalesce(sum(xmin::text::bigint),0) FROM gizmo_pg_'
+        return conn.execute(
+            f'SELECT ({counted}sources WHERE workspace=%(workspace)s),({counted}records WHERE workspace=%(workspace)s),'
+            f'({counted}receipts WHERE workspace=%(workspace)s),'
+            f"({counted}record_versions WHERE workspace=%(workspace)s AND scope='core' "
+            "AND collection IN ('inputs','source_registry','withdrawn_inputs','withdrawn_records'))",
+            {'workspace':self.workspace}).fetchone()
+
+    def _still_published(self, identity):
+        """Asks, on a short connection of its own, whether nothing was published or purged since identity was read or,
+        when the next read could advance (snapshot_changes), nothing but publications that removed no record."""
+        dsn,workspace,_,seq,revisions,_ = identity
+        def still():
+            import psycopg
+            with psycopg.connect(dsn, connect_timeout=5, autocommit=True) as conn:
+                conn.execute("SELECT set_config('gizmo.workspace',%s,false),set_config('statement_timeout','2000',false)",
+                             (workspace,))
+                now,current,known,plain = conn.execute(
+                    "SELECT w.seq,(SELECT array_agg(scope||'='||revision ORDER BY scope) FROM gizmo_pg_scopes WHERE workspace=w.workspace),"
+                    '(SELECT count(*) FROM gizmo_pg_revisions WHERE workspace=w.workspace AND revision=ANY(%s)),'
+                    "(SELECT count(*) FROM gizmo_pg_events WHERE workspace=w.workspace AND seq>%s AND kind='publication' "
+                    "AND metadata->>'removed_records'='0') FROM gizmo_pg_workspaces w WHERE w.workspace=%s",
+                    ([revision.split('=',1)[1] for revision in revisions],seq,workspace)).fetchone()
+                if (now,current) == (seq,list(revisions)):
+                    return True
+                return snapshot_cache.advances() and now > seq and known == len(revisions) and plain == now-seq
+        return still
 
     @request_metrics.measured('snapshot', 'state_loads')
     def _load_uncached(self):
@@ -696,20 +753,13 @@ class PostgresStore:
             revision,seq = row
             rows = conn.execute('SELECT collection,record_id,payload FROM gizmo_pg_records WHERE workspace=%s AND scope=%s',
                                 (self.workspace,self.scope)).fetchall()
-            raw_state = self._inflate(rows)
             # Evolution validators need unavailable binding identities to emit
             # gaps and withhold dependent contracts, rather than silently losing
             # the candidate which supplies the authorization dependency. Public
             # Evolution reads revalidate every binding against current Core.
-            state, withheld, hidden = raw_state, {}, frozenset()
-            if self.scope != 'evolution':
-                sources = functools.cache(lambda: self._source_access(conn))  # for this load only, and only if asked
-                denied = self._denied(conn, sources)
-                edges = _edges(raw_state) if denied else None
-                if denied:
-                    hidden = frozenset(_reaching(denied,[(key,found) for (_,key),found in edges.items()]))
-                state = self._filter(raw_state, hidden, edges)
-                withheld = self._withheld(raw_state, state, self._restricted(conn, sources), edges)
+            hidden = set()
+            state, withheld = ((self._inflate(rows), {}) if self.scope == 'evolution' else
+                               self._visible(conn, rows, stubs=True, hidden=hidden))
             receipt_rows = conn.execute('SELECT operation_id,fingerprint,revision,parent,result,withdrawn_by FROM gizmo_pg_receipts '
                                        'WHERE workspace=%s AND scope=%s', (self.workspace,self.scope)).fetchall()
             receipts = {key:{'fingerprint':fp,'revision':rev,'parent':parent,'result':result,
@@ -723,7 +773,7 @@ class PostgresStore:
         snapshot = PostgresSnapshot(self,revision,state,seq)
         # Never a state key: it is not a collection and must never be written back.
         snapshot.withheld_records = withheld
-        snapshot.hidden = hidden
+        snapshot.hidden = frozenset(hidden)
         return revision, revision, snapshot, receipts
 
     @staticmethod
@@ -846,7 +896,7 @@ class PostgresStore:
                                 'collection,record_id,payload FROM gizmo_pg_record_versions WHERE workspace=%s AND scope=%s '
                                 'AND seq<=%s ORDER BY collection,record_id,seq DESC) history WHERE payload IS NOT NULL',
                                 (self.workspace,self.scope,row[0])).fetchall()
-            return PostgresSnapshot(self,revision,self._filter(self._inflate(rows), self._denied(conn)),row[0])
+            return PostgresSnapshot(self,revision,self._visible(conn, rows)[0],row[0])
 
     def changed_paths(self, older, newer):
         """Files published after one revision of this scope and up to another."""

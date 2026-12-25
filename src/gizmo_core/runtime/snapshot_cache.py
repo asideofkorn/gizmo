@@ -14,9 +14,12 @@ dropped rather than brought up again. A database that can't be reached fails the
 Callers share what they get and must not change it. Each request gets its own snapshot shell around it
 (PostgresStore._load), and tests/test_snapshot_cache.py fingerprints what is kept around every read tool.
 
-Purged text must not wait in an idle process: a daemon thread, which runs only while something is kept, drops it all
-IDLE_SECONDS after the last read that asked for it. Forking servers call suspend() in the parent, which must stay
-single-threaded and keeps nothing; a forked child starts empty.
+Purged text must not wait in an idle process. A daemon thread, which runs only while something is kept, asks the
+database every RECHECK_SECONDS without a read whether anything but plain additions and changes was published
+(PostgresStore._still_published), and drops everything if so, if the
+question fails, or if it has no answer after ANSWER_SECONDS. It also drops everything IDLE_SECONDS after the last read
+that asked for it. Forking servers call suspend() in the parent, which must stay single-threaded and keeps nothing; a
+forked child starts empty.
 """
 import gc
 import os
@@ -24,8 +27,10 @@ import threading
 import time
 
 IDLE_SECONDS = 120
+RECHECK_SECONDS = 5
+ANSWER_SECONDS = 5
 RELOAD_SECONDS = 600
-DEFAULT_MB = 256
+DEFAULT_MB = 128
 # Python objects take about four times their marshalled size (measured on fictional workspaces of 10 and 110 MB).
 OBJECT_FACTOR = 4
 
@@ -38,9 +43,16 @@ def limit_bytes():
         return 0
 
 
+def advances():
+    """Whether what is kept may be brought up to a later snapshot. GIZMO_SNAPSHOT_ADVANCE=0 always loads again."""
+    return os.environ.get('GIZMO_SNAPSHOT_ADVANCE', '1').strip().lower() not in ('0', 'off', 'false', 'no')
+
+
 class SnapshotCache:
-    def __init__(self, idle_seconds=IDLE_SECONDS):
+    def __init__(self, idle_seconds=IDLE_SECONDS, recheck_seconds=RECHECK_SECONDS, answer_seconds=ANSWER_SECONDS):
         self.idle_seconds = idle_seconds
+        self.recheck_seconds = recheck_seconds
+        self.answer_seconds = answer_seconds
         self.suspended = False
         self._reset()
 
@@ -51,12 +63,22 @@ class SnapshotCache:
         self._identity = None
         self._kept = {}
         self._bytes = 0
+        self._still = None
         self._used = 0.0
         self._loaded = 0.0  # when the oldest value kept was read in full
         self._cleared = 0
+        self._scanned = None
 
     def _drop(self):
-        self._identity, self._kept, self._bytes = None, {}, 0
+        self._identity, self._kept, self._bytes, self._still = None, {}, 0, None
+
+    def scanned(self, moment):
+        """What scan(moment, found) was last told, if that was at this very moment of the database; else None."""
+        last = self._scanned
+        return last[1] if last is not None and last[0] == moment else None
+
+    def scan(self, moment, found):
+        self._scanned = (moment, found)
 
     def enabled(self):
         return not self.suspended and limit_bytes() > 0
@@ -85,7 +107,7 @@ class SnapshotCache:
                 return None
             return self._identity, dict(self._kept)
 
-    def advance(self, old, identity, kept, generation):
+    def advance(self, old, identity, kept, generation, still=lambda: True):
         """Replace everything kept for old with kept, {slot: (value, size)} for identity, unless something else
         happened to the cache meanwhile or it no longer fits."""
         with self._lock:
@@ -93,12 +115,13 @@ class SnapshotCache:
             if self.suspended or generation != self._cleared or self._identity != old or size > limit_bytes() \
                     or kept.keys() != self._kept.keys():
                 return False
-            self._identity, self._kept, self._bytes = identity, kept, size
+            self._identity, self._kept, self._bytes, self._still = identity, kept, size, still
             self._used = time.monotonic()
             return True
 
-    def put(self, identity, slot, value, size, generation):
-        """Keep value unless it doesn't fit, the cache was cleared since generation, or no thread can expire it."""
+    def put(self, identity, slot, value, size, generation, still=lambda: True):
+        """Keep value unless it doesn't fit, the cache was cleared since generation, or no thread can expire it.
+        still() says whether what was read under identity is still the current publication, asked while idle."""
         with self._lock:
             if self.suspended or generation != self._cleared:
                 return False
@@ -116,7 +139,7 @@ class SnapshotCache:
                 self._thread = thread
             if not self._kept:
                 self._loaded = time.monotonic()
-            self._identity = identity
+            self._identity, self._still = identity, still
             self._kept[slot] = (value, size)
             self._bytes = held + size
             self._used = time.monotonic()
@@ -136,15 +159,46 @@ class SnapshotCache:
         self.suspended = False
 
     def _expire(self):
+        checked = 0.0
         while True:
             with self._lock:
-                left = self._used + self.idle_seconds - time.monotonic()
-                if not self._kept or left <= 0:
+                if self._thread is not threading.current_thread():
+                    break  # Its question took too long and all was dropped. What was kept since has its own thread.
+                now = time.monotonic()
+                if not self._kept or now >= self._used + self.idle_seconds:
                     self._drop()
                     self._thread = None
                     break
-            time.sleep(left)
+                # A read checks for itself, so only quiet time counts.
+                wake = min(max(self._used, checked) + self.recheck_seconds, self._used + self.idle_seconds)
+                identity, still = self._identity, self._still
+            if now < wake:
+                time.sleep(wake - now)
+                continue
+            try:
+                overdue = threading.Timer(self.answer_seconds, self._abandon, (threading.current_thread(),))
+                overdue.daemon = True
+                overdue.start()  # A dead network can leave the question hanging for much longer than IDLE_SECONDS.
+                try:
+                    unchanged = still()
+                finally:
+                    overdue.cancel()
+            except Exception:
+                unchanged = False
+            checked = time.monotonic()
+            if not unchanged:
+                with self._lock:
+                    if self._identity == identity:
+                        self._drop()
         gc.collect()  # A failed read's traceback can hold the state in a cycle nothing else would collect while idle.
+
+    def _abandon(self, thread):
+        with self._lock:
+            if self._thread is not thread:
+                return
+            self._drop()
+            self._thread = None
+        gc.collect()
 
 
 CACHE = SnapshotCache()

@@ -2,8 +2,8 @@
 
 Used only when everything in between was a plain addition or change; anything else returns None and the caller loads the
 workspace again. Refused: a withdrawal or removal, a purge, a restricted source, a source row that existed before and
-changed, direct SQL that moved seq or touched the source table, a replaced or restored history, a rewritten receipt, and
-any changed row that is, or cites something, the role may not see.
+changed, direct SQL that moved seq or touched a row of any table that was read, a replaced or restored history, a
+rewritten receipt, and any changed row that is, or cites something, the role may not see.
 
 Why the access sets need no recomputing: what a role may not see is the smallest set holding the withdrawn and
 restricted sources and every row that depends on a member (postgres_store._filter). When no changed row is in the set
@@ -23,9 +23,10 @@ SOURCES = ('inputs', 'source_registry')  # The collections, with the withdrawals
 class Changes:
     """The rows published between two snapshots, all plain additions or changes."""
 
-    def __init__(self, tips, rows, sources, receipts):
+    def __init__(self, tips, rows, paths, sources, receipts):
         self.tips = tips  # {scope: (revision, seq)}, only scopes that published
-        self.rows = rows  # [(scope, collection, key, payload)], oldest first
+        self.rows = rows  # [(scope, collection, key, payload)], each record once, as it is now
+        self.paths = paths  # {(path, source ID)} in every version published, also one replaced since
         self.sources = sources  # [(source ID, path, allowed roles, what its metadata cites)], all new
         self.receipts = receipts  # {scope: {operation ID: receipt}}, all new
 
@@ -83,9 +84,7 @@ class Changes:
         return (revision, revision, snapshot, {**receipts, **new}), sizes([*added, *new.values()])
 
     def _bindings(self, bindings, sizes):
-        named = {(path, key) for key, path, _, _ in self.sources if path is not None}
-        named |= {(row['path'], key) for scope, collection, key, row in self.rows
-                  if scope == 'core' and collection in SOURCES and isinstance(row.get('path'), str)}
+        named = self.paths | {(path, key) for key, path, _, _ in self.sources if path is not None}
         if not named:
             return bindings, 0
         found = dict(bindings)
@@ -94,10 +93,16 @@ class Changes:
         return found, sizes([[path, key] for path, key in named])
 
 
-def between(conn, workspace, old, new, collections, fingerprint):
+def _tally(versions):
+    """(count, sum) from PostgresStore._row_versions' text."""
+    count, total = versions.split(':')
+    return int(count), int(total)
+
+
+def between(conn, workspace, old, new, collections):
     """The Changes from identity old to identity new (PostgresStore._snapshot_identity), or None when only a full load
-    is safe. conn reads new's snapshot. fingerprint is the SQL the identity takes of the source table."""
-    (*place, before, revisions, sources), (*same, after, current, _) = old, new
+    is safe. conn reads new's snapshot."""
+    (*place, before, revisions, versions), (*same, after, current, now) = old, new
     if place != same or not 0 < after - before <= MAX_PUBLICATIONS:
         return None
     published = conn.execute(
@@ -118,41 +123,64 @@ def between(conn, workspace, old, new, collections, fingerprint):
     if any(type(count) is not int for count in expected.values()) or sum(expected.values()) > MAX_ROWS:
         return None
 
-    names = [row[2] for row in published]
-    # Every source row not written by these publications must be exactly as it was. An old row that one of them wrote is
-    # missing here, so it fails this too.
-    if conn.execute(f'SELECT {fingerprint} FROM gizmo_pg_sources WHERE workspace=%s AND revision<>ALL(%s)',
-                    (workspace, names)).fetchone()[0] != sources:
-        return None
-    added = conn.execute('SELECT source_id,path,withdrawn,allowed_roles,metadata FROM gizmo_pg_sources '
-                         'WHERE workspace=%s AND revision=ANY(%s)', (workspace, names)).fetchall()
-    if any(withdrawn for _, _, withdrawn, _, _ in added):
-        return None
-
-    rows = conn.execute('SELECT seq,scope,collection,record_id,payload FROM gizmo_pg_record_versions '
-                        'WHERE workspace=%s AND seq>%s ORDER BY seq', (workspace, before)).fetchall()
-    for seq, _, collection, _, payload in rows:
-        if payload is None or collection.startswith('withdrawn_') or seq not in expected:
-            return None
-        if collection == '__fields__':
-            if payload.get('collection') is not True:
-                return None  # A value of the whole scope, such as its format.
-        elif collection not in collections:
+    written = conn.execute(
+        "SELECT seq,scope,collection,record_id,payload IS NULL,CASE WHEN jsonb_typeof(payload->'path')='string' "
+        "THEN payload->>'path' END,xmin::text::bigint FROM gizmo_pg_record_versions WHERE workspace=%s AND seq>%s",
+        (workspace, before)).fetchall()
+    keys, paths, history = set(), set(), []
+    for seq, scope, collection, key, removed, path, version in written:
+        if removed or collection.startswith('withdrawn_') or seq not in expected \
+                or collection != '__fields__' and collection not in collections:
             return None
         expected[seq] -= 1
+        keys.add((scope, collection, key))
+        if scope == 'core' and collection in SOURCES:
+            history.append(version)
+            if path is not None:
+                paths.add((path, key))
     if any(expected.values()):
         return None
 
-    receipts = {}
-    for scope, key, *values, withdrawn in conn.execute(
-            'SELECT scope,operation_id,fingerprint,revision,parent,result,withdrawn_by FROM gizmo_pg_receipts '
-            'WHERE workspace=%s AND (revision=ANY(%s) OR withdrawn_by=ANY(%s))',
-            (workspace, names, [row[3] for row in published])).fetchall():
-        if withdrawn:
-            return None  # A withdrawal rewrites the receipts of what it withdrew.
-        receipts.setdefault(scope, {})[key] = dict(zip(('fingerprint', 'revision', 'parent', 'result'), values))
-    if {(scope, key, row['revision']) for scope, found in receipts.items() for key, row in found.items()} \
-            != {(scope, key, revision) for _, scope, revision, key, *_ in published}:
+    # The rows themselves come from the tables a full load reads, each by its key.
+    named = [list(column) for column in zip(*sorted(keys))] or [[], [], []]
+    match = ('JOIN unnest(%s::text[],%s::text[],%s::text[]) AS k(scope,collection,record_id) ON t.scope=k.scope '
+             'AND t.collection=k.collection AND t.record_id=k.record_id WHERE t.workspace=%s')
+    rows = conn.execute('SELECT t.scope,t.collection,t.record_id,t.payload,t.xmin::text::bigint FROM gizmo_pg_records t '
+                        + match, (*named, workspace)).fetchall()
+    if len(rows) != len(keys) or any(row[1] == '__fields__' and row[3].get('collection') is not True for row in rows):
+        return None  # Removed by hand, or a value of the whole scope, such as its format.
+    # What each changed record's row was before: a publication writes a record and its version in one transaction.
+    replaced = [version for *_, removed, version in conn.execute(
+        'SELECT DISTINCT ON(t.scope,t.collection,t.record_id) t.scope,t.payload IS NULL,t.xmin::text::bigint '
+        'FROM gizmo_pg_record_versions t ' + match + ' AND t.seq<=%s ORDER BY t.scope,t.collection,t.record_id,t.seq DESC',
+        (*named, workspace, before)).fetchall() if not removed]
+    added = conn.execute('SELECT source_id,path,withdrawn,allowed_roles,metadata,xmin::text::bigint FROM gizmo_pg_sources '
+                         'WHERE workspace=%s AND source_id=ANY(%s)',
+                         (workspace, sorted({key for scope, collection, key in keys
+                                             if scope == 'core' and collection in SOURCES}))).fetchall()
+    if any(withdrawn for _, _, withdrawn, *_ in added):
         return None
-    return Changes(tips, [row[1:] for row in rows],
-                   [(key, path, roles, withdrawn_support.refs(metadata)) for key, path, _, roles, metadata in added], receipts)
+    receipts, issued = {}, []
+    for scope, key, *values, withdrawn, version in conn.execute(
+            'SELECT t.scope,t.operation_id,t.fingerprint,t.revision,t.parent,t.result,t.withdrawn_by,t.xmin::text::bigint '
+            'FROM gizmo_pg_receipts t JOIN unnest(%s::text[],%s::text[]) AS k(scope,operation_id) '
+            'ON t.scope=k.scope AND t.operation_id=k.operation_id WHERE t.workspace=%s',
+            ([row[1] for row in published], [row[3] for row in published], workspace)).fetchall():
+        if withdrawn:
+            return None
+        receipts.setdefault(scope, {})[key] = dict(zip(('fingerprint', 'revision', 'parent', 'result'), values))
+        issued.append(version)
+    if len(issued) != len(published):
+        return None
+
+    # Every other row of every table that was read must be the very row that was kept: taking the rows above out of
+    # the current counts and sums, and putting back the ones they replaced, must give the old ones. A source that
+    # already existed, a rewritten receipt and any edit by hand fail this.
+    taken = ([row[-1] for row in added], [row[-1] for row in rows], issued, history)
+    for table, (was, is_now, out) in enumerate(zip(versions, now, taken, strict=True)):
+        back = replaced if table == 1 else []
+        (old_count, old_sum), (count, total) = _tally(was), _tally(is_now)
+        if (count - len(out) + len(back), total - sum(out) + sum(back)) != (old_count, old_sum):
+            return None
+    return Changes(tips, [row[:4] for row in rows], paths,
+                   [(key, path, roles, withdrawn_support.refs(metadata)) for key, path, _, roles, metadata, _ in added], receipts)
