@@ -71,6 +71,48 @@ class ClaimUpdateTests(unittest.TestCase):
         self.assertEqual(self.row(claim)['versions'][0], before)
         self.assertEqual(len(self.view()['matches']), 1)
 
+    def test_summary_rows_only_remove_and_keep_counts_conflicts_and_gaps(self):
+        claim = self.loan(); self.update(claim, {'stage': 'ready'})
+        gone = self.note('Lent to someone else.')
+        rival = self.agent.capture_claim(self.op(), 'library', 'Tidal Atlas', 'loan', {**VALUE, 'stage': 'lent'},
+                                         [gone], self.rev())['result']['claim_id']
+        alone = self.agent.capture_claim(self.op(), 'library', 'Reef Almanac', 'loan', {**VALUE, 'title': 'Reef Almanac'},
+                                         [self.source], self.rev())['result']['claim_id']
+        self.agent.capture_claim(self.op(), 'library', 'Third Atlas', 'loan', VALUE, [gone], self.rev(),
+                                 approval='proposed')
+
+        def same(**asked):
+            full = self.agent.query_domain('library', **asked)
+            short = self.agent.query_domain('library', detail='summary', **asked)
+            for key in set(full) - {'matches', 'provisional', 'history', 'gaps'}:
+                self.assertEqual(short[key], full[key], key)  # counts, paging, status and proposals
+            for key in ('matches', 'provisional', 'history', 'gaps'):
+                self.assertEqual(len(short.get(key, [])), len(full.get(key, [])))
+                for row, whole in zip(short.get(key, []), full.get(key, [])):
+                    self.assertTrue(all(whole[name] == value for name, value in row.items()))
+                    self.assertFalse({'sources', 'evidence', 'field_updates', 'support'} & set(row))
+            return full, short
+        full, short = same()
+        self.assertEqual({row['claim_id']: row['reason'] for row in short['provisional']},
+                         {claim: 'cardinality_conflict', rival: 'cardinality_conflict'})
+        self.assertEqual([row['claim_id'] for row in short['matches']], [alone])
+        self.assertEqual(len(short['proposed']), 1)
+        same(limit=1); same(limit=1, offset=1); same(query='Reef lent', include_history=True); same(subject='Reef Almanac')
+        narrow = self.agent.query_domain('library', detail='summary', value_fields=['stage'])
+        self.assertEqual(narrow['matches'][0]['value'], {'stage': 'requested'})
+        self.assertEqual(narrow['value_fields_left_out'], ['checked_on', 'shelf', 'title'])
+        self.assertEqual(self.agent.query_domain('library', query=alone)['matches'][0]['sources'], [self.source])
+        # A withdrawn source: the claim stays a gap, with nothing it said.
+        self.withdraw(gone)
+        _, short = same()
+        self.assertEqual([row['claim_id'] for row in short['gaps']], [rival])
+        self.assertTrue(short['gaps'][0]['affected_by_withdrawal'])
+        self.assertNotIn('lent', json.dumps(short).casefold())
+        for wrong in ({'detail': 'short'}, {'value_fields': ['stage']}, {'detail': 'summary', 'value_fields': []},
+                      {'detail': 'summary', 'evidence_format': 'compact_v1'}):
+            with self.subTest(wrong), self.assertRaises(ValueError):
+                self.agent.query_domain('library', **wrong)
+
     def test_second_update_replaces_only_the_support_of_the_fields_it_changes(self):
         claim = self.loan(); ready, shelved, lent = (self.note(w) for w in ('Ready.', 'Now on B2.', 'Lent.'))
         self.update(claim, {'stage': 'ready'}, ready)

@@ -90,8 +90,16 @@ DESCRIPTIONS = {
     "get_image_original": (
         "Retrieve and hash-verify the original base64 bytes for an active image or PDF source ID in this workspace."
     ),
-    "list_tasks": "List open or completed commitments in this workspace. Use open tasks for planning.",
-    "find_tasks": "Find candidate tasks, their source IDs, revisions and status history. Clarify ambiguous matches.",
+    "list_tasks": (
+        "List open or completed commitments in this workspace. Use open tasks for planning. Pass "
+        'detail="summary" first: it lists every task in a short row (task_id, title, status, and due_date and '
+        "priority when recorded); then read the ones that matter in full with find_tasks(query=<task_id>). "
+        "The default, full, repeats every task's sources and history."
+    ),
+    "find_tasks": (
+        "Find candidate tasks, their source IDs, revisions and status history. Clarify ambiguous matches. "
+        'detail="summary" returns the short rows of list_tasks.'
+    ),
     "capture_task": (
         "Capture a personal commitment from a pinned input or inventory observation. For several "
         "commitments in one input, give each its locator (timestamp or line). Leave priority and "
@@ -516,7 +524,7 @@ def build_server(root, writable, can_execute, worker_id=None, client_label="cli"
         "words with capture_input and link the place or person; never add details they did not say, "
         "and tell them in one line what you saved. Use capture_input "
         "for verbatim source material, following get_capture_skill, and capture_observation for interpreted facts. "
-        "For everyday planning, consult open commitments with list_tasks. "
+        "For everyday planning, consult open commitments with list_tasks(detail='summary'). "
         "Never drop something the user asked to record because no operation fits it exactly: record it as a "
         "pending observation (inventory capture, or capture_observation elsewhere) and say what is still open. "
         "Preserve the supplied coverage and provenance. Read with get_context and cite "
