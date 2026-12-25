@@ -2,6 +2,7 @@
 only the sources a write touches. Generated fictional payloads; no database."""
 import copy
 import enum
+import os
 import random
 import unittest
 from unittest.mock import patch
@@ -139,7 +140,9 @@ class AccessLookupTests(unittest.TestCase):
 
     def test_a_read_request_uses_its_own_denied_set(self):
         conn, reader = Sources([('in-0', True, ['reader'], {}), ('in-1', False, ['reader'], {})]), store()
-        with patch.object(read_session.Session, 'verify', lambda self: None), read_session.scope():
+        # This store has no database whose snapshot the cache between reads could ask about, so that cache is off.
+        with patch.dict(os.environ, GIZMO_SNAPSHOT_CACHE_MB='0'), \
+                patch.object(read_session.Session, 'verify', lambda self: None), read_session.scope():
             for _ in range(3):
                 self.assertEqual(reader._denied_among(conn, ['in-0', 'in-1']), {'in-0'})
         self.assertEqual((conn.asked, conn.whole), ([], 1))
