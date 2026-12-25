@@ -9,15 +9,18 @@ import json
 import copy
 import hashlib
 import asyncio
+import collections
 import concurrent.futures
 import contextlib
 import itertools
+import random
 import re
 import sys
 from tempfile import TemporaryDirectory
 import os
 from pathlib import Path
 import subprocess
+import threading
 import unittest
 from unittest.mock import patch
 from uuid import uuid4
@@ -985,6 +988,229 @@ class PostgresWriteWorkTests(unittest.TestCase):
             with self.subTest(name), self.assertRaises(PermissionError):
                 store.transact('op-' + name, {'fixture': name}, None, apply)
         self.assertEqual(self.stored(self.core), before)
+
+
+class PostgresAccessLookupTests(unittest.TestCase):
+    """A save decides access from the few sources it touches (_denied_among). Against a real database it must decide
+    what the whole denied set decides, on any citation graph and whatever is withdrawn while the save runs."""
+
+    ROLES = ('operator', 'reader', 'proposer', 'reviewer')
+
+    def setUp(self):
+        if not os.environ.get('GIZMO_TEST_PG_DSN'):
+            self.skipTest('Set GIZMO_TEST_PG_DSN')
+        temp = TemporaryDirectory(); self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.store = PostgresStore.initialize(self.root, os.environ['GIZMO_TEST_PG_DSN'], 'synthetic-' + uuid4().hex,
+                                              dsn_env='GIZMO_TEST_PG_DSN')
+
+    @classmethod
+    def plain_refs(cls, value):
+        found = set()
+        for key, item in value.items() if isinstance(value, dict) else enumerate(value) if isinstance(value, list) else ():
+            if key in ('source_id', 'input_id') and isinstance(item, str):
+                found.add(item)
+            elif key in ('sources', 'source_ids', 'approval_sources') and isinstance(item, list):
+                found.update(one for one in item if isinstance(one, str))
+            found |= cls.plain_refs(item)
+        return found
+
+    @classmethod
+    def plain_denied(cls, rows, role):
+        """The definition: withdrawn or not for this role, or citing such a source, however far."""
+        cites = {key: cls.plain_refs(metadata) for key, _, _, metadata in rows}
+        denied = {key for key, withdrawn, roles, _ in rows if withdrawn or role not in roles}
+        while True:
+            more = denied | {key for key, found in cites.items() if found & denied}
+            if more == denied:
+                return denied
+            denied = more
+
+    def graph(self, rng):
+        """Sources with cycles, self-citations, unknown IDs, chains past the lookup's rounds, wide fans, roles and withdrawals."""
+        count = rng.choice([3, 12, 40]); ids = [f'in-{n}' for n in range(count)]
+        bad = rng.choice([0, .03, .15])
+        cites = {key: rng.sample([*ids, 'in-unknown'], rng.choice([0, 0, 1, 1, 2, 3]) if count > 3 else 1) for key in ids}
+        shape = rng.randrange(4)
+        for n, key in enumerate(ids):
+            if shape == 1:  # one long chain, closed into a cycle half the time
+                cites[key] = [ids[n + 1]] if n + 1 < count else [ids[0]] * rng.randrange(2)
+            if shape == 2 and n == 0:
+                cites[key] = ids
+        field = lambda found: rng.choice([{'sources': found}, {'source_ids': found}, {'nested': [{'source_id': key} for key in found]},
+                                          {'versions': [{'approval_sources': found, 'claim_id': rng.choice(ids)}]}])
+        return [(key, rng.random() < bad, sorted(rng.sample(self.ROLES, 3 if rng.random() < bad else 4)), field(cites[key])) for key in ids]
+
+    def insert(self, conn, rows, paths):
+        workspace = self.store.workspace
+        revision = conn.execute("SELECT revision FROM gizmo_pg_scopes WHERE workspace=%s AND scope='core'", (workspace,)).fetchone()[0]
+        conn.execute('DELETE FROM gizmo_pg_sources WHERE workspace=%s', (workspace,))
+        for key, withdrawn, roles, metadata in rows:
+            conn.execute('INSERT INTO gizmo_pg_sources(workspace,source_id,path,revision,withdrawn,allowed_roles,metadata) '
+                         'VALUES (%s,%s,%s,%s,%s,%s,%s)', (workspace, key, paths.get(key), revision, withdrawn, roles, postgres_store._json(metadata)))
+
+    def compare(self, seed, graphs):
+        rng, seen = random.Random(seed), collections.Counter()
+        for number in range(graphs):
+            rows = self.graph(rng); ids = [row[0] for row in rows]
+            paths = {key: f'inputs/{rng.randrange(len(ids))}.md' for key in ids}  # some share one
+            with self.store._connect() as conn:
+                self.insert(conn, rows, paths)
+            for role in self.ROLES:
+                store = PostgresStore(self.root, role=role)
+                wanted = self.plain_denied(rows, role)
+                with store._connect() as conn:
+                    self.assertEqual(store._denied(conn), wanted)
+                    asked = [{key} for key in rng.sample(ids, min(len(ids), 6))] + [set(ids), {'in-unknown'}] + \
+                        [set(rng.sample([*ids, 'in-unknown'], rng.randrange(1, 4))) for _ in range(3)]
+                    for some in asked:
+                        found = store._denied_among(conn, some)
+                        self.assertEqual(found & some, wanted & some, (seed, number, role, some, rows))
+                        seen['denied' if wanted & some else 'allowed'] += 1
+                    for path in set(rng.sample(sorted(paths.values()), 3)):
+                        self.assertEqual(store._path_allowed(conn, path), not {k for k, at in paths.items() if at == path} & wanted)
+                cited = rng.choice(ids)
+                record = {'revision': 'pg:any', 'result': {'source_id': cited, 'note': 'words', 'more': {'sources': rng.sample(ids, 2)},
+                                                           'source_bindings': rng.sample(ids, 1), 'rows': [{'input_id': rng.choice(ids), 'n': 1}]}}
+                result = copy.deepcopy(record['result'])
+                if self.plain_refs(result) & wanted:
+                    result = postgres_store._redact(result, wanted); seen['redacted'] += 1
+                self.assertEqual(store._receipt('op', record, {})['result'], result)
+        return seen
+
+    def test_generated_graphs_give_every_role_what_the_whole_set_gives(self):
+        seen = self.compare(20261224, 60)
+        self.assertGreater(min(seen[kind] for kind in ('denied', 'allowed', 'redacted')), 50, seen)
+
+    def cite(self, store, operation, key, cited):
+        def apply(state, _):
+            state.setdefault('source_registry', {})[key] = {'source_id': key, 'sources': list(cited)}
+            return {'source_id': key, 'text': 'words'}
+        return store.transact(operation, {'fixture': operation}, None, apply)
+
+    def withdraw(self, store, operation, key):
+        def apply(state, _):
+            state.get('source_registry', {}).pop(key, None)
+            state.setdefault('withdrawn_records', {})[key] = {'source_id': key, 'status': 'withdrawn'}
+            return {'source_id': key, 'status': 'withdrawn'}
+        return store.transact(operation, {'fixture': operation}, None, apply)
+
+    def race(self, seed, savers, writes, withdrawals):
+        """Writers cite random sources, seen or not, while others are withdrawn or limited to a role; then every
+        stored publication is checked against the sources as they were just before it."""
+        rng = random.Random(seed); ids = [f'in-{n}' for n in range(12)]
+        for n, key in enumerate(ids):
+            self.cite(self.store, f'op-seed-{n}', key, ids[n - 1:n] if n % 4 else [])
+        withdrawn, done = rng.sample(ids, withdrawals), threading.Event()
+        def saver(n):
+            mine, own, counts = random.Random(seed * 100 + n), PostgresStore(self.root), collections.Counter()
+            for k in range(writes + 2):
+                key = mine.choice([f'new-{n}-{k}', f'new-{n}-{k}', mine.choice(ids)])
+                cited = mine.sample([*ids, f'new-{(n + 1) % savers}-{k // 2}'], mine.randrange(3))
+                if k >= writes:  # whatever the timing: one save that must work and one that must be refused
+                    done.wait(60)
+                    key, cited = f'last-{n}-{k}', [withdrawn[0]] if k > writes else []
+                try:
+                    self.cite(own, f'op-{n}-{k}', key, cited)
+                    counts['saved'] += 1
+                except PermissionError:
+                    counts['refused'] += 1
+                except Conflict:
+                    counts['gave up'] += 1
+            return counts
+        def withdrawer():
+            own = PostgresStore(self.root)
+            try:
+                for n, key in enumerate(withdrawn):
+                    if n % 3 == 2:
+                        def limit(state, _, key=key):
+                            if key in state.get('source_registry', {}):
+                                state['source_registry'][key]['allowed_roles'] = ['reader']
+                            return {}
+                        own.transact(f'op-limit-{n}', {'fixture': n}, None, limit)
+                    else:
+                        self.withdraw(own, f'op-withdraw-{n}', key)
+            finally:
+                done.set()
+        with concurrent.futures.ThreadPoolExecutor(savers + 1) as pool:
+            running = pool.submit(withdrawer)
+            counts = sum(pool.map(saver, range(savers)), collections.Counter())
+            running.result()
+        with self.store._connect() as conn:
+            published = conn.execute("SELECT seq,collection,record_id,payload FROM gizmo_pg_record_versions WHERE workspace=%s AND "
+                                     "collection IN ('source_registry','withdrawn_records') AND payload IS NOT NULL ORDER BY seq,collection",
+                                     (self.store.workspace,)).fetchall()
+            saved = conn.execute("SELECT count(*) FROM gizmo_pg_receipts WHERE workspace=%s AND operation_id ~ '^op-[0-9]'",
+                                 (self.store.workspace,)).fetchone()[0]
+        self.assertEqual(saved, counts['saved'])
+        rows = {}
+        for _, group in itertools.groupby(published, key=lambda row: row[0]):
+            group = list(group)
+            denied = self.plain_denied(list(rows.values()), 'operator')
+            for _, collection, key, payload in group:
+                if collection == 'source_registry':
+                    self.assertNotIn(key, denied)
+                    self.assertFalse(self.plain_refs(payload) & denied, (seed, key, payload))
+            for _, collection, key, payload in group:
+                roles = payload.get('allowed_roles', rows[key][2] if key in rows else list(self.ROLES))
+                rows[key] = (key, collection == 'withdrawn_records', roles, payload)
+        return counts
+
+    def test_no_save_cites_what_was_withdrawn_or_limited_before_it(self):
+        counts = self.race(7, savers=4, writes=8, withdrawals=6)
+        self.assertGreaterEqual(min(counts['saved'], counts['refused']), 4, counts)
+
+    def test_a_withdrawal_at_any_point_of_a_save_ends_as_it_does_with_the_whole_set(self):
+        """The withdrawal commits while the save's domain code runs, once it has run, or once the save has committed."""
+        def outcome(point, plain, distance):
+            run = f'{point}-{plain}-{distance}'
+            chain = [f'{run}-{n}' for n in range(distance)]
+            for n, key in enumerate(chain):
+                self.cite(self.store, f'op-seed-{key}', key, chain[n + 1:n + 2])
+            path = f'inputs/{run}.md'
+            def file(state, _):
+                state['source_registry'][chain[0]]['path'] = path
+                state.write_bytes(path, b'private words')
+                return {}
+            self.store.transact(f'op-file-{run}', {'fixture': run}, None, file)
+            fired = []
+            def once(at):
+                if at == point and not fired:
+                    fired.append(at)
+                    self.withdraw(PostgresStore(self.root), f'op-withdraw-{run}', chain[-1])
+            flatten, answer = PostgresStore._flatten, PostgresStore._receipt
+            passes = []
+            def flattened(state):
+                passes.append(1)
+                if len(passes) == 2:
+                    once('before the lock')
+                return flatten(state)
+            def answered(store, key, record, receipts):
+                if key == f'op-save-{run}':
+                    once('after the commit')
+                return answer(store, key, record, receipts)
+            def apply(state, _):
+                once('in domain code')
+                state.setdefault('source_registry', {})[f'{run}-new'] = {'source_id': f'{run}-new', 'sources': [chain[0]]}
+                return {'text': state.read_bytes(path).decode(), 'source_id': chain[0]}
+            whole = [patch.object(PostgresStore, '_denied_among', lambda store, conn, ids: store._denied(conn))] if plain else []
+            with contextlib.ExitStack() as stack:
+                for one in [*whole, patch.object(PostgresStore, '_flatten', staticmethod(flattened)), patch.object(PostgresStore, '_receipt', answered)]:
+                    stack.enter_context(one)
+                try:
+                    found = self.store.transact(f'op-save-{run}', {'fixture': run}, None, apply)['result']
+                except (PermissionError, KeyError) as error:
+                    found = f'{type(error).__name__}: {error}'
+            self.assertEqual(fired, [point])
+            stored = f'{run}-new' in PostgresStore(self.root).read()[1].get('source_registry', {})
+            self.assertFalse(stored)  # it cites what is now withdrawn, so no read shows it
+            return json.dumps(found).replace(run, 'RUN')
+        for distance in (1, 3, 12):
+            for point in ('in domain code', 'before the lock', 'after the commit'):
+                with self.subTest(point, distance=distance):
+                    found = outcome(point, False, distance)
+                    self.assertEqual(found, outcome(point, True, distance))
+                    self.assertNotIn('private words', found)
 
 
 class PostgresEndToEndTests(unittest.TestCase):
