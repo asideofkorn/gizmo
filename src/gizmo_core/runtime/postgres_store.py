@@ -377,6 +377,8 @@ class PostgresStore:
 
     def _open_snapshot(self):
         """A read-only repeatable-read transaction: all its queries see the database as of its first query."""
+        # Before anything is read: a purge by this process after this point stops the request from keeping what it reads.
+        generation = snapshot_cache.CACHE.generation()
         import psycopg
         from psycopg import IsolationLevel
         try:
@@ -387,6 +389,7 @@ class PostgresStore:
             connection.isolation_level = IsolationLevel.REPEATABLE_READ
             connection.read_only = True
             conn = _Connection(connection)
+            conn.cache_generation = generation
             request_metrics.count('read_snapshots')
             conn.execute("SELECT set_config('gizmo.workspace', %s, true)", (self.workspace,))
             conn.execute("SELECT set_config('statement_timeout', '15000', true)")
@@ -583,16 +586,16 @@ class PostgresStore:
         return value
 
     def _snapshot_identity(self):
-        """(what identifies the database snapshot this request reads, the cache's generation), read in the request's
-        own transaction. None instead of an identity when the workspace isn't one this runtime can load.
+        """(what identifies the database snapshot this request reads, the cache's generation when it opened), read in
+        the request's own transaction. None instead of an identity when the workspace isn't one this runtime can load.
 
         Every publication and purge moves seq and its own scope's revision, a new random one. All three scopes count:
         a Core withdrawal changes what the Work scope may show, and a purge rewrites every scope while only Core's
         revision moves. The database's OID tells a recreated database from the one it replaced. The row versions of
         the source table catch an operator's direct SQL there (a withdrawal, a role change) that moved no revision;
         POSTGRES.md says what direct SQL on other tables must do."""
-        generation = snapshot_cache.CACHE.generation()
         with self._connect() as conn:
+            generation = conn.cache_generation
             database,versions,seq,revisions,sources = conn.execute(
                 'SELECT (SELECT oid::text FROM pg_database WHERE datname=current_database()),'
                 '(SELECT array_agg(version) FROM gizmo_pg_schema),'

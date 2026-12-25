@@ -390,9 +390,7 @@ class ChangeTests(Fixture, unittest.TestCase):
 
         def read():
             store = PostgresStore(self.root, 'evolution')
-            with store._connect() as conn:
-                store._denied(conn)  # The request's snapshot opens, and it keeps something, before the purge.
-            self.assertTrue(CACHE._kept)
+            store.guard_token()  # The request's snapshot opens, and nothing has asked the cache yet.
             purge = threading.Thread(target=self.core.store.purge_withdrawn)
             purge.start()
             purge.join()

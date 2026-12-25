@@ -5,7 +5,8 @@ revisions. One thing outlives a call elsewhere: a PostgreSQL store may keep the
 loaded state and access sets of a database snapshot in the process
 (snapshot_cache) and serve them to a later read request, only after that request's
 own transaction shows the database is unchanged; the values are then those of its
-own snapshot. File contents, checked evidence and answers are never kept. A PostgreSQL store reads every query of the request through one
+own snapshot. File contents, checked evidence and answers are never kept.
+A PostgreSQL store reads every query of the request through one
 read-only repeatable-read transaction, so the request sees the database as it
 was when its first query ran: a publication committed meanwhile neither blocks
 nor fails the read, and the next request sees it. A git store has no such
