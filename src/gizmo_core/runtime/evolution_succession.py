@@ -88,7 +88,7 @@ def refuse_approved_dates(engine, state, row):
     # Two claims of equal standing hold each other back in the view; the one saved first still counts here.
     matches += [other for other in provisional if other['reason'] == 'cardinality_conflict']
     # A claim the owner approved keeps its dates while it holds a field awaiting review or rolled back: it is out of
-    # matches only so that no addition changes standing, not because the owner's word lapsed.
+    # matches only because the field is unreviewed, not because the owner's word lapsed.
     import evolution_additions
     matches += [other for other in provisional if other['reason'] in evolution_additions.NOT_GAPS
                 and evolution_approval.held(other)]

@@ -581,10 +581,11 @@ class Evolution:
     def _worker_contract(self, state, domain):
         """What a worker drafts from: the reviewed contract, with the owner's rollbacks listed beside it. Provisional
         additions are not shown: drafting reads owner-only (see _view), so an addition never changes an assignment."""
-        reviewed, active = self._reviewed(state, domain), self._active(state, domain)
+        import evolution_additions
+        reviewed = self._reviewed(state, domain)
+        active = evolution_additions.owner_only(state, domain, reviewed)
         if reviewed is None or active is reviewed:
             return reviewed
-        import evolution_additions
         shown = copy.deepcopy(reviewed)
         # The owner's rollback is a decision too: drafting is told, so it doesn't propose undoing it.
         listed = {key: copy.deepcopy(active[key]) for key in ('rolled_back_fields',) if key in active}
@@ -692,10 +693,10 @@ class Evolution:
         Provisional additions are kept out of authority entirely, and this is where that is enforced: a claim that
         holds a value in a field the owner hasn't reviewed (provisional, by the predicate it was saved under or the
         one it reads under) is listed under provisional with reason provisional_field, whatever its approval, and
-        one holding a rolled-back field with reason rolled_back_field. Neither is ever in matches or in a
-        cardinality group, so adding, confirming nothing, rolling back, superseding or withdrawing an addition never
-        changes the standing of any other claim. Only the owner's confirmation, which writes a reviewed version, brings
-        such a claim into matches.
+        one holding a rolled-back field with reason rolled_back_field. Neither is ever in matches; both take part
+        in their cardinality group (closing earlier dated claims, and held back in any conflict), so adding,
+        rolling back or withdrawing an addition never takes another claim out of matches by conflict. Only the owner's confirmation, which
+        writes a reviewed version, brings such a claim into matches.
 
         owner_only=True reads against the reviewed version (or contract) with only the owner's rollbacks laid over
         it, as if no provisional addition existed: drafting, evaluation and promotion use it, so an agent's addition
@@ -712,7 +713,7 @@ class Evolution:
             if contract is None:
                 contract, overlay = (active or {}).get('contract'), active
             unconfirmed = evolution_additions.unsettled(state, domain)
-        matches, provisional, gaps = [], [], []
+        matches, provisional, gaps, labelled = [], [], [], []
         rule_status, restricted = {}, None
         for claim in self._claims(state, domain):
             evidence = self._evidence(claim)
@@ -735,14 +736,26 @@ class Evolution:
                 if not issue and evolution_additions.unreviewed(unconfirmed, overlay, claim, item):
                     # In the owner-only view the only unsettled names are rolled back (reached through a rename).
                     issue = 'rolled_back_field' if owner_only else evolution_additions.PROVISIONAL_FIELD
+                elif issue == 'object_fields' and not owner_only and evolution_additions.only_unsettled(
+                        unconfirmed, contract, claim, item):
+                    # A provisional field out of force (what it cites was withdrawn) keeps its label, so a
+                    # withdrawal doesn't move the claim in or out of its cardinality group.
+                    issue = evolution_additions.PROVISIONAL_FIELD
             if any(row['canonical'] is None for row in self._entity_status(claim).values()):
                 issue = 'unknown_entity'
-            if issue:
+            if issue in evolution_additions.NOT_GAPS and not owner_only:
+                labelled.append(item | {'reason': issue})
+            elif issue:
                 provisional.append(item | {'reason': issue})
             else:
                 matches.append(item)
-        groups = {}
-        for item in matches:
+        # For readers, a provisional or rolled-back field changes how a claim is labelled, never whether it takes
+        # part in cardinality and temporal closing: it closes its predecessor and is closed by a later claim. In a
+        # conflict it is the one held back, never the claim it disagrees with. It is listed under provisional with
+        # its label, never in matches. Drafting and evaluation (owner_only) read it as without the addition:
+        # object_fields, outside every group.
+        groups, unsettled_ids = {}, {item['claim_id'] for item in labelled}
+        for item in matches + labelled:
             groups.setdefault((item['subject'], item['predicate']), []).append(item)
         conflicted = set()
         for (_, predicate), items in groups.items():
@@ -756,13 +769,20 @@ class Evolution:
                 for right in items[index + 1:]:
                     if evolution_succession.overlap(left, right) and left['value'] != right['value']:
                         ranks = evolution_approval.rank(left), evolution_approval.rank(right)
-                        if ranks[0] > ranks[1]:
+                        held = [item['claim_id'] for item in (left, right) if item['claim_id'] in unsettled_ids]
+                        if len(held) == 1:
+                            # An unreviewed field never takes a claim out of matches: its holder is held back,
+                            # whatever its approval, as it would be without the addition.
+                            conflicted.add(held[0])
+                        elif ranks[0] > ranks[1]:
                             conflicted.add(right['claim_id'])
                         elif ranks[1] > ranks[0]:
                             conflicted.add(left['claim_id'])
                         else:
                             conflicted.update((left['claim_id'], right['claim_id']))
         provisional.extend(item | {'reason': 'cardinality_conflict'} for item in matches if item['claim_id'] in conflicted)
+        provisional.extend(item | ({'cardinality_conflict': True} if item['claim_id'] in conflicted else {})
+                           for item in labelled)
         return [item for item in matches if item['claim_id'] not in conflicted], provisional, gaps
 
     def _restricted(self):
@@ -820,7 +840,8 @@ class Evolution:
                        'entities':[self._entity_status(c) for c in claims]})
 
     def _draft_version(self, state, domain):
-        active_contract = (self._active(state, domain) or {}).get('contract')
+        # The reviewed version, never the overlay: a provisional nested field must not change a draft's spec.
+        active_contract = (self._reviewed(state, domain) or {}).get('contract')
         if active_contract and uses_nested_fields(active_contract):
             return 4
         return 4 if any(
@@ -1041,7 +1062,7 @@ class Evolution:
         if candidate_id not in candidates:
             candidates[candidate_id] = {'candidate_id': candidate_id, 'domain': domain,
                 'status': 'nominated', 'reason': reason, 'base_fingerprint': fingerprint,
-                'base_version': (self._active(state, domain) or {}).get('version'), 'created_at': now(),
+                'base_version': (self._reviewed(state, domain) or {}).get('version'), 'created_at': now(),
                 'source_bindings':[copy.deepcopy(s) for c in self._claims(state,domain) for s in c['sources']]}
             work_id = self._job(state, 'domain-draft', domain, {'candidate_id':candidate_id}, candidate_id)
             candidates[candidate_id]['work_id'] = work_id
@@ -1880,7 +1901,7 @@ class Evolution:
         if (candidate.get('base_fingerprint')!=pinned['base_fingerprint']
                 or type(candidate.get('base_version')) is not type(pinned['base_version'])
                 or candidate.get('base_version')!=pinned['base_version']
-                or (self._active(state,job['domain']) or {}).get('version')!=pinned['base_version']
+                or (self._reviewed(state,job['domain']) or {}).get('version')!=pinned['base_version']
                 or 'contract' not in candidate or digest(candidate['contract'])!=pinned['candidate_contract_sha256']):
             raise ValueError('Pinned evaluation candidate identity or contract changed.')
         if not self._candidate_available(candidate):

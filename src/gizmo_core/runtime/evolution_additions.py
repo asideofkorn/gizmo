@@ -21,9 +21,10 @@ tombstone in retired_contract_fields, keyed by domain, predicate and field, hold
 anything never removes or hides it. A rollback changes no claim: claims holding the field keep their value and read
 as provisional with reason rolled_back_field.
 
-Provisional fields are kept out of authority entirely. A claim holding one, or a rolled-back one, is never in matches
-or in a cardinality group, whatever its approval (Evolution._view), so no addition, rollback or withdrawal changes
-the standing of another claim, and the owner's confirmation is refused if it would. Drafting, evaluation and
+Provisional fields are kept out of authority entirely. A claim holding one, or a rolled-back one, is never in matches,
+whatever its approval (Evolution._view). A field changes how a claim is labelled, never whether it takes part in its
+cardinality group: it closes earlier dated claims and, in a conflict, is always the side held back, so it never takes
+a claim out of matches; rolling it back or withdrawing what it cites leaves it in the group. Drafting, evaluation and
 promotion never see a provisional addition: they read owner-only (owner_only, Evolution._view), with the owner's
 rollbacks and nothing an agent added, so an addition can neither block nor change a promotion; promotion then
 supersedes the provisional fields the draft declares, leaving claims read exactly as evaluated. No standing rule
@@ -285,22 +286,29 @@ def standing_refusal(reviewed, predicate, after, gone=()):
 
 
 HELD_REFUSAL = ("The owner's approval can't rest on a field they haven't reviewed: this claim would hold {what}. "
-                'Ask the owner to confirm the field first with review_contract_additions, then approve the value; or save '
-                "it without the field, or as your own (approval='none'), where it reads as provisional_field.")
+                'Ask the owner to confirm the field first with review_contract_additions, then approve the value; or '
+                'leave the field out of the approved value (on update_claim, set it to null to remove it).')
 
 
-def refuse_held(engine, state, domain, predicate, value):
+def refuse_held(engine, state, domain, predicate, value, approved=None):
     """For a claim version about to carry the owner's explicit approval: refuse if it holds a provisional or
     rolled-back field, by the predicate it is saved under or the one it reads under. No owner-approved claim then
-    depends on an unreviewed field, so nothing an agent adds, nor its rollback or withdrawal, can move one."""
+    depends on an unreviewed field, so nothing an agent adds, nor its rollback or withdrawal, can move one.
+
+    approved is the value the claim's previous version held under the owner's own explicit approval, if it did. A
+    field it already held with the same value is the owner's earlier word, not this approval resting on an agent's
+    addition, so it is not refused: an unattended addition of a name the owner's claim already uses never blocks
+    the owner's later update of that claim."""
     if not isinstance(value, dict) or not (state.get('contract_additions') or state.get('retired_contract_fields')):
         return
     version = engine._active(state, domain)
     names = set(unsettled(state, domain))
     target = (((version or {}).get('contract') or {}).get('migrations') or {}).get(predicate, {}).get('predicate', predicate)
-    hit = sorted({field for field in value if (predicate, field) in names or (target, field) in names}
-                 | set(value) & set((version or {}).get('provisional_fields', {}).get(target, {}))
-                 | set(value) & set((version or {}).get('rolled_back_fields', {}).get(target, [])))
+    kept = approved if isinstance(approved, dict) else {}
+    hit = sorted(field for field in ({field for field in value if (predicate, field) in names or (target, field) in names}
+                                     | set(value) & set((version or {}).get('provisional_fields', {}).get(target, {}))
+                                     | set(value) & set((version or {}).get('rolled_back_fields', {}).get(target, [])))
+                 if not (field in kept and kept[field] == value[field]))
     if hit:
         raise PermissionError(HELD_REFUSAL.format(what=f'{", ".join(hit)} on {predicate!r}'))
 
@@ -312,6 +320,22 @@ def unreviewed(names, version, claim, item):
     if isinstance(value, dict) and any((claim['predicate'], field) in names for field in value):
         return True
     return bool(marked(version, item))
+
+
+def only_unsettled(names, contract, claim, item):
+    """Whether a claim fits the contract it is read against apart from fields that are all names the owner hasn't
+    settled (names: unsettled()), by the predicate it was saved with or the one it reads under."""
+    value = item.get('value')
+    spec = ((contract or {}).get('predicates') or {}).get(item['predicate']) or {}
+    if not isinstance(value, dict) or spec.get('value_type') != 'object':
+        return False
+    extra = set(value) - set(spec.get('fields', {}))
+    if not extra or not all((item['predicate'], field) in names or (claim['predicate'], field) in names
+                            for field in extra):
+        return False
+    from evolution import projected  # the rest of the claim must fit, as a claim in force would
+    return projected({**item, 'value': {k: v for k, v in value.items() if k not in extra}},
+                     {'predicates': {item['predicate']: spec}})[1] is None
 
 
 def public(row):

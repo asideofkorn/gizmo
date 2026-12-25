@@ -84,13 +84,17 @@ def prepared(engine, state, claim, sources, changes, value, as_of, correction=Fa
                              else 'This claim is a single value: supply value.')
         after = {**before, **copy.deepcopy(changes)} if changes is not None else copy.deepcopy(value)
         if changes is not None:
-            # Setting a field the owner rolled back to null removes it, so the claim can leave rolled_back_field.
+            # Setting a provisional or rolled-back field to null removes it, so the claim can leave
+            # provisional_field or rolled_back_field (and an approval can leave the field out).
             import evolution_additions
             active = engine._active(state, claim['domain'])
             if active:
                 predicate = projected(claim, active['contract'])[0]['predicate']
-                for field in active.get('rolled_back_fields', {}).get(predicate, []):
-                    if field in changes and changes[field] is None:
+                names = set(evolution_additions.unsettled(state, claim['domain']))
+                for field, new in changes.items():
+                    if new is None and (field in active.get('rolled_back_fields', {}).get(predicate, [])
+                                        or field in active.get('provisional_fields', {}).get(predicate, {})
+                                        or (predicate, field) in names or (claim['predicate'], field) in names):
                         after.pop(field, None)
     fields = changed_fields(before, after)
     if not fields:
@@ -184,7 +188,8 @@ def apply(engine, state, claim_id, sources, reason, changes, value, as_of, recor
                'writer': provenance.current()}
     if version.get('approval') == approval_levels.EXPLICIT:
         import evolution_additions
-        evolution_additions.refuse_held(engine, state, claim['domain'], claim['predicate'], after)
+        evolution_additions.refuse_held(engine, state, claim['domain'], claim['predicate'], after,
+                                        claim['value'] if approval_levels.level(claim) == approval_levels.EXPLICIT else None)
     row['versions'].append(version)
     claim_proposals.settle_update(state, claim_id, version, fields)
     nomination = (engine._nominate(state, claim['domain'], 'A correction requires a model review.') if correction

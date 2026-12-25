@@ -182,10 +182,15 @@ route: capture claims in the new shape, `nominate_domain` drafts a candidate, an
    - A retry with the same operation ID returns the first result and adds nothing.
 3. **Use it.** `capture_claim` and `update_claim` accept it at once, with the usual sources. `query_domain`
    lists claims that hold it under `provisional` with reason `provisional_field` and `provisional_fields`
-   naming the fields, whatever their approval, never under `matches`. Claims that hold none are unchanged and
-   unmarked. The owner's explicit approval is refused for a claim that would hold a provisional or rolled-back
-   field: the owner confirms the field first, then approves the value. Drafting never sees the addition: for
-   `nominate_domain` and workers such a claim is a model gap, exactly as it would be without the addition.
+   naming the fields, whatever their approval, never under `matches`. Such a claim still takes part in its
+   cardinality group: on a temporal predicate it closes the claim before it and is closed by a later one. Where it
+   disagrees with another claim for the same dates it is the one held back, whatever either approval (it is then
+   marked `cardinality_conflict: true`), so it never takes a claim out of `matches`. Claims that hold none are unmarked. The owner's explicit approval is refused for a claim that would
+   newly rest on a provisional or rolled-back field: the owner confirms the field first, then approves the value.
+   A field their claim already held, unchanged, under their own earlier approval doesn't block their later update
+   of it, and setting a provisional or rolled-back field to null removes it from the claim. Drafting never sees
+   the addition: for `nominate_domain` and workers such a claim is a model gap, exactly as it would be without the
+   addition.
 4. **The owner reviews it.** `discover_evolution(domain)` lists each provisional field, with its `addition_id`,
    reason, sources, contributor and writer, under the contract's `provisional_fields`, marked `reviewed: false`
    with the `cited_trust` of what it cites (`query_domain` shows the same; worker assignments get no level), and a
@@ -242,16 +247,19 @@ route: capture claims in the new shape, `nominate_domain` drafts a candidate, an
 - **The invariant.** Provisional fields are kept out of authority entirely. No claim matches, whatever its
   approval, while it holds a field the owner hasn't reviewed: never added, provisional, out of force, rolled back,
   or reached through a rename, judged by the predicate it was saved under and the one it reads under. No
-  owner-approved claim depends on such a field. No addition, rollback, supersession or withdrawal changes the
-  standing of a claim that doesn't hold the field, and the owner's confirmation is refused if it would. And an
-  agent's addition can neither block nor change a promotion: nomination, evaluation, the promotion-time re-check,
-  the lost-claims report and what matches afterwards are what they would be with no addition at all
-  (`tests/test_contract_additions.py` checks this for each kind of draft, with and without a rival claim holding
-  the field, and for each time the addition can happen). It is enforced in five places:
+  owner-approved claim newly depends on such a field. A provisional field changes how a claim is labelled, never
+  whether it takes part in cardinality and temporal closing. And an agent's addition can neither block nor change
+  a promotion: nomination, the draft's spec, evaluation, a later `nominate_domain`, the promotion-time re-check,
+  the lost-claims report and what the operator's checks see afterwards are what they would be with no addition at
+  all (`tests/test_contract_additions.py` checks this as a matrix: flat, nested and list fields and a field on a
+  temporal predicate; each kind of draft; no claim holding the field, a holder, and a rival in the matched claim's
+  group; and each time the addition can happen; `DraftingNeverReadsTheOverlay` fails if any drafting path reads
+  the provisional overlay). It is enforced in five places:
   - **Where claims are read** (`query_domain` and the dates check, through one view). A claim that
-    holds a provisional field reads as `provisional_field` and one holding a rolled-back field as
-    `rolled_back_field`. Both are outside `matches` and outside every cardinality group, so they neither outrank
-    nor tie anything. The dates check still protects an owner-approved dated claim listed that way.
+    holds a provisional field reads as `provisional_field`, also once the field is out of force, and one holding a
+    rolled-back field as `rolled_back_field`. Both are outside `matches` but inside their cardinality group:
+    they close earlier dated claims, and in a conflict they are the side held back, so they never take a claim
+    out of `matches`. The dates check still protects an owner-approved dated claim listed that way.
   - **Where the owner's approval is written.** `approval='explicit'` is refused for a claim version that would hold
     a provisional or rolled-back field (`capture_claim`, `update_claim` and an answered proposal).
     `approval='standing'` is refused for a claim that would hold a field or use a predicate the reviewed contract
@@ -261,11 +269,12 @@ route: capture claims in the new shape, `nominate_domain` drafts a candidate, an
     declares or migrates away (listed under `superseded_additions`), so claims read afterwards exactly as the
     draft was evaluated. A draft that declares a rolled-back name fails evaluation
     (`provisional_additions_declared`), and `review_domain_change` refuses it: the rollback is the owner's word.
-    Confirming is refused, with nothing saved, if a claim holding the field would take a claim out of `matches`
-    (a cardinality conflict); the refusal names the claims, so the owner settles the conflict first.
-  - **Where drafts are made, evaluated and promoted.** `nominate_domain`, worker assignments, evaluation and the
-    promotion-time re-check read claims against the reviewed contract (or the draft) with only the owner's
-    rollbacks laid over it, never a provisional field. Workers see `rolled_back_fields` and a `provisional_note`,
+    Confirming is refused, with nothing saved, if a claim holding the field would then take a claim out of
+    `matches` (a tie it was held back from); the refusal names the claims, so the owner settles the conflict first.
+  - **Where drafts are made, evaluated and promoted.** `nominate_domain`, the draft's spec version, worker
+    assignments, evaluation and the promotion-time re-check read claims against the reviewed contract (or the
+    draft) with only the owner's rollbacks laid over it, never a provisional field. There a claim holding one reads
+    as it would without the addition (`object_fields`, outside every group). Workers see `rolled_back_fields` and a `provisional_note`,
     not the provisional fields.
   - **Wherever the version in force changes.** Additions and rollbacks are keyed by predicate and field beside the
     versioned contract, so each operation that changes the version in force has a rule (listed together in
@@ -289,11 +298,15 @@ route: capture claims in the new shape, `nominate_domain` drafts a candidate, an
   sources withdrawn, has no readable version to go back to; that predates additions.) The owner can settle any
   provisional field in force while the contract is readable.
 
-  **Claims without the field keep their standing.** Because a claim holding a provisional or rolled-back field
-  is never in a cardinality group, adding a field, rolling it back and withdrawing what it cites leave every other
-  claim where it was. A promotion that supersedes the field changes standings only as its evaluation reported,
-  the same as it would without the addition. An addition also leaves a draft waiting for the operator valid: its
-  fingerprint covers the reviewed contract, not the provisional fields.
+  **What an addition can change for readers.** A claim holding the field takes part in its cardinality group from
+  the moment the field is added; rolling the field back and withdrawing what it cites keep it there. In a conflict
+  it is always the side held back, so no addition, rollback or withdrawal takes a claim out of `matches` by
+  conflict. The one change it can make is temporal: a claim that already held the name and is dated later closes
+  the claim before it, as it will once the field is reviewed (any agent could already do that by capturing a
+  later-dated claim). Using the field on the current claim of a temporal predicate keeps the claim it closed
+  closed. A promotion that supersedes the field changes standings only as its
+  evaluation reported, the same as it would without the addition. An addition also leaves a draft waiting for the
+  operator valid: its fingerprint and the draft's spec cover the reviewed contract, not the provisional fields.
 
   What this narrows: a claim that holds a provisional field is usable but never matches until the owner confirms
   the field (or an operator promotes a version declaring it); the owner can't approve a value in such a field
@@ -301,7 +314,8 @@ route: capture claims in the new shape, `nominate_domain` drafts a candidate, an
   never write a field outside the reviewed contract (before, a standing capture could save an undeclared field
   and list the claim as provisional); `update_claim` refuses to set a rolled-back field even where the version in
   force declares it (setting it to null removes it from the claim); the owner's confirmation waits until no matched
-  claim would conflict with a claim holding the field; and a rolled-back name never comes back, by add, by draft or by moving the version in force.
+  claim would tie with a claim holding the field; and a rolled-back name never comes back, by add, by draft or by
+  moving the version in force.
 - **Which contract each reader sees.** With the provisional fields: `capture_claim`, `update_claim`,
   `retire_claims` when it splits a claim, the dates check and `query_domain` (so claims can use them, under the
   invariant above), and `discover_evolution` (marked). The reviewed contract with only the owner's rollbacks:
