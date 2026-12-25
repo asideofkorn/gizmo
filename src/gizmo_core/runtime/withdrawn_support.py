@@ -92,7 +92,7 @@ def hold(held, collection, key, row):
     """Add a record's stub to held, which has one per ID: a second record under an ID adds what it cites."""
     new = stub(collection, key, row)
     if key in held:
-        new = {**held[key], 'sources': list(dict.fromkeys(cited(key, held[key]) + cited(key, row)))}
+        new = {**held[key], 'sources': sorted((refs(held[key]) | refs(row)) - {key})}
     held[key] = new
 
 
