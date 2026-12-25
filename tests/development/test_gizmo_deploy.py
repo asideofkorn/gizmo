@@ -322,7 +322,7 @@ class ServiceFileTests(unittest.TestCase):
                 self.assertEqual(plistlib.load(stream)["Label"], path.stem)
 
     def test_services_that_answer_calls_are_not_throttled(self):
-        """launchd runs a job without ProcessType below ordinary programs, so a busy Mac starves it."""
+        """macOS throttles a launchd job without ProcessType, so a busy Mac can starve it."""
         import plistlib
         ops = Path(__file__).resolve().parents[2] / "ops"
         interactive = set()

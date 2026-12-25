@@ -9,8 +9,8 @@
     <string>/bin/sh</string>
     <string>__RUNTIME__/ops/start-postgres.sh</string>
   </array>
-  <!-- Someone waits for every answer. Without this key launchd runs a job below ordinary programs (priority 20
-       against 31), so a call that takes 2 seconds takes 30 or more while a build keeps all cores busy. -->
+  <!-- Someone waits for every answer. Without this key macOS runs the job below ordinary programs (seen as
+       priority 20 against 31), so programs that keep every core busy starve it. -->
   <key>ProcessType</key>
   <string>Interactive</string>
   <key>RunAtLoad</key>
