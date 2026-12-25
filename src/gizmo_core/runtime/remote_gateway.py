@@ -88,7 +88,9 @@ KNOWN_METHODS = {"initialize", "notifications/initialized", "ping", "tools/list"
                  "resources/list", "resources/templates/list", "prompts/list", "notifications/cancelled"}
 IDENTITY_LOG_LIMIT = 60  # audit lines per RATE_WINDOW for genuine tokens that belong to someone else
 OTHER_PATH_LOG_LIMIT = 60  # audit lines per RATE_WINDOW for requests to paths that aren't served
-READ_THREADS = int(os.environ.get('PROTO_READS', 4))  # reads running at once; more wait their turn
+# Reads running at once, over all tokens; more wait their turn. Each may hold a loaded workspace and they share one
+# interpreter lock: with four, reads of a huge workspace ran into the 15-second statement timeout.
+READ_THREADS = 2
 # These run inside a read-only session (gateway._instrument), which refuses to publish anything.
 READ_TOOLS = set(gateway.READS) | set(evolution.READ_TOOLS)
 HEARTBEAT_SECONDS = 60  # how often the audit file shows the server is alive

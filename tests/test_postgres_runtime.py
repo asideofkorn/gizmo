@@ -31,6 +31,7 @@ import test_claim_updates
 import test_standing_approval
 import test_source_trust
 import test_withdrawn_support
+import test_remote_concurrency
 from test_claim_updates import VALUE
 from store import Conflict
 
@@ -941,6 +942,90 @@ class PostgresEndToEndTests(unittest.TestCase):
                     listed = {tool.name for tool in (await session.list_tools()).tools}
                     self.assertNotIn('capture_input', listed)
         asyncio.run(run())
+
+
+class PostgresRemoteConcurrencyTests(PostgreSQLFixture, test_remote_concurrency.ConcurrencyCase):
+    """serve-http on PostgreSQL: requests of different clients and roles overlap, and none sees another's view."""
+
+    async def saved(self, number, words, token='one-write'):
+        return await self.ok('capture_input', {'operation_id': f'fixture-in-{number}', 'title': f'Fixture {number}',
+            'input_type': 'observation', 'content': words, 'coverage': 'full', 'author': 'Fixture',
+            'captured': '2026-12-05', 'tags': ['fixture'],
+            'expected_revision': (await self.ok('discover', {}, token))['revision']}, token)
+
+    async def test_a_read_finishes_while_a_save_runs_and_sees_the_state_before_it(self):
+        held = self.hold('capture_entity')
+        async with self.serve():
+            write = asyncio.create_task(self.entity('fixture-op', label='Lighthouse'))
+            await held.reached()
+            for token in ('one-read', 'two-write'):
+                found = await asyncio.wait_for(self.ok('resolve_entity', {'query': 'Lighthouse'}, token), 30)
+                self.assertNotIn('"entity_id"', json.dumps(found))
+            held.release.set()
+            made = await write
+            self.assertIn(made['result']['entity_id'], json.dumps(await self.ok('resolve_entity', {'query': 'Lighthouse'}, 'two-read')))
+
+    async def test_roles_writers_and_withdrawals_hold_under_concurrent_requests(self):
+        private, going = 'Fictional private harbour note.', 'Fictional withdrawn harbour note.'
+        async with self.serve():
+            public = await self.saved('public', 'Fictional public harbour note.')
+            secret, gone = await self.saved('private', private), await self.saved('going', going)
+            store = Core(self.root, writable=True).store
+
+            def restrict(state, _):
+                state['inputs'][secret['result']['source_id']]['allowed_roles'] = ['operator']
+                return {}
+            store.transact('fixture-restrict', {'fixture': 'restrict'}, store.read()[0], restrict)
+            queries = [dict(query=row['result']['source_id'], domain='inputs') for row in (public, secret)]
+            queries.append(dict(query='harbour', domain='inputs'))
+            withdrawn = asyncio.Event()
+            shown = {True: 0, False: 0}
+
+            async def read(token):
+                for turn in range(8):
+                    after = withdrawn.is_set()  # before the request is sent
+                    text = json.dumps(await self.ok('get_context', queries[turn % 3], token))
+                    if token.endswith('read'):
+                        self.assertNotIn('private harbour', text)
+                        self.assertNotIn('Fixture private', text)
+                    elif turn % 3 == 1:
+                        self.assertIn('private harbour', text)
+                    if turn % 3 == 0:
+                        self.assertIn('public harbour', text)
+                    if after:
+                        self.assertNotIn('withdrawn harbour', text)
+                    shown[after] += 1
+
+            async def write(token):
+                for turn in range(4):
+                    await self.entity(f'{token}-{turn}', token, f'{token} {turn}')
+
+            async def withdraw():
+                await self.ok('withdraw_input', {'operation_id': 'fixture-withdraw', 'source_id': gone['result']['source_id'],
+                    'reason': 'Fictional withdrawal', 'expected_revision': (await self.ok('discover', {}, 'one-write'))['revision']}, 'one-write')
+                withdrawn.set()
+            await withdraw_then(withdraw, *(read(token) for token in test_remote_concurrency.TOKENS for _ in range(2)),
+                                write('one-write'), write('two-write'))
+            self.assertGreater(shown[True], 0)
+            one = await self.ok('get_context', queries[2], 'one-read')
+            for answer in await asyncio.gather(*(self.ok('get_context', queries[2], 'two-read') for _ in range(8))):
+                self.assertEqual(answer, one)
+        for token, client in (('one-write', test_remote_concurrency.CLIENT), ('two-write', test_remote_concurrency.OTHER)):
+            for turn in range(4):
+                self.assertEqual(store.writer_of(f'{token}-{turn}')['agent'], f'oauth-client:{client}')
+
+
+async def withdraw_then(withdraw, *others):
+    """Run others at once, with the withdrawal among them, retried when another save moved the revision first."""
+    async def persist():
+        for _ in range(50):
+            try:
+                return await withdraw()
+            except AssertionError as error:
+                if 'revision' not in str(error).casefold():
+                    raise
+        raise AssertionError('The withdrawal never found a current revision.')
+    await asyncio.gather(persist(), *others)
 
 
 def load_tests(loader, tests, pattern):
