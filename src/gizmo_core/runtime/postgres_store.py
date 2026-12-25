@@ -489,8 +489,8 @@ class PostgresStore:
 
     def _filter(self, state, denied, edges=None):
         """The state without anything that reaches a denied ID. The state passed in keeps every collection and
-        record (_withheld compares against it); the result shares its rows, so a caller hands over a state it
-        built itself and changes neither afterwards except through the result."""
+        record (_withheld compares against it), and the result shares its rows. Only _visible calls this, with a
+        state nothing else holds."""
         if not denied:
             # Nothing is withdrawn or role-restricted, so every payload is returned unchanged.
             return state
@@ -510,6 +510,17 @@ class PostgresStore:
             elif not _dependencies(value).isdisjoint(denied):
                 del result[collection]
         return result
+
+    def _visible(self, conn, rows, *, stubs=False):
+        """(the state this role may see, stubs of the derived records left out) from rows just fetched. It takes
+        rows, never a state: the result shares its records with the unfiltered state, so that one is built here
+        and dropped here, and no caller can pass one that is kept or used elsewhere."""
+        raw = self._inflate(rows)
+        sources = functools.cache(lambda: self._source_access(conn))  # for this call only, and only if asked
+        denied = self._denied(conn, sources)
+        edges = _edges(raw) if denied else None
+        state = self._filter(raw, denied, edges)
+        return state, self._withheld(raw, state, self._restricted(conn, sources), edges) if stubs else {}
 
     @staticmethod
     def _flatten(state):
@@ -660,18 +671,12 @@ class PostgresStore:
             revision,seq = row
             rows = conn.execute('SELECT collection,record_id,payload FROM gizmo_pg_records WHERE workspace=%s AND scope=%s',
                                 (self.workspace,self.scope)).fetchall()
-            raw_state = self._inflate(rows)
             # Evolution validators need unavailable binding identities to emit
             # gaps and withhold dependent contracts, rather than silently losing
             # the candidate which supplies the authorization dependency. Public
             # Evolution reads revalidate every binding against current Core.
-            state, withheld = raw_state, {}
-            if self.scope != 'evolution':
-                sources = functools.cache(lambda: self._source_access(conn))  # for this load only, and only if asked
-                denied = self._denied(conn, sources)
-                edges = _edges(raw_state) if denied else None
-                state = self._filter(raw_state, denied, edges)
-                withheld = self._withheld(raw_state, state, self._restricted(conn, sources), edges)
+            state, withheld = ((self._inflate(rows), {}) if self.scope == 'evolution' else
+                               self._visible(conn, rows, stubs=True))
             receipt_rows = conn.execute('SELECT operation_id,fingerprint,revision,parent,result,withdrawn_by FROM gizmo_pg_receipts '
                                        'WHERE workspace=%s AND scope=%s', (self.workspace,self.scope)).fetchall()
             receipts = {key:{'fingerprint':fp,'revision':rev,'parent':parent,'result':result,
@@ -807,7 +812,7 @@ class PostgresStore:
                                 'collection,record_id,payload FROM gizmo_pg_record_versions WHERE workspace=%s AND scope=%s '
                                 'AND seq<=%s ORDER BY collection,record_id,seq DESC) history WHERE payload IS NOT NULL',
                                 (self.workspace,self.scope,row[0])).fetchall()
-            return PostgresSnapshot(self,revision,self._filter(self._inflate(rows), self._denied(conn)),row[0])
+            return PostgresSnapshot(self,revision,self._visible(conn, rows)[0],row[0])
 
     def changed_paths(self, older, newer):
         """Files published after one revision of this scope and up to another."""
