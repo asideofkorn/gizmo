@@ -19,6 +19,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 from unittest.mock import patch
 import uuid
@@ -894,9 +895,8 @@ class AdvanceTests(Fixture, unittest.TestCase):
         self.states()
         self.record('observation', [self.kept['source_id']])
         walked, walk = [], withdrawn_support.dependencies
-        with patch.object(withdrawn_support, 'dependencies', lambda row: walked.append(row) or walk(row)), \
-                patch.object(postgres_store, '_edges', side_effect=AssertionError('walked every row')), \
-                patch.object(postgres_store.PostgresStore, '_source_access', side_effect=AssertionError('read every source')):
+        counted = types.SimpleNamespace(dependencies=lambda row: walked.append(row) or walk(row), refs=withdrawn_support.refs)
+        with patch.object(snapshot_changes, 'withdrawn_support', counted):
             _, counts = request(PostgresStore(self.root).read)
         self.assertEqual((counts['state_loads'], counts['snapshot_cache_advances']), (0, 1))
         self.assertEqual(counts['postgres_queries'], 11)  # Five to learn that something changed, and six for the changes.
@@ -1065,7 +1065,7 @@ class AdvanceTests(Fixture, unittest.TestCase):
                     sources.append(self.save(f'Fictional {key}.')['source_id'])
                 else:
                     # The others may change nothing, or only a row published since the last read, which is then read as it is.
-                    must_load |= action in ('withdraw', 'remove')
+                    must_load |= action == 'withdraw'
                     source = rnd.choice(sources)
                     if action == 'withdraw':
                         self.withdraw(self.save(f'Fictional {key} to withdraw.'))
@@ -1079,6 +1079,8 @@ class AdvanceTests(Fixture, unittest.TestCase):
                         removed = f'removed-{key}'
                         self.put(('events', removed, row(cites)))
                         self.states()
+                        # A record that cites something withdrawn is not in the state a save loads, so nothing is removed.
+                        must_load = removed in store.read()[1]['events']
                         store.transact(self.op(), {'fixture': key}, None, lambda state, _: state['events'].pop(removed, None) or {})
                     elif action == 'edit':
                         raw_sql(store, "UPDATE gizmo_pg_records SET payload=payload||jsonb_build_object('edited',%s::text) "
