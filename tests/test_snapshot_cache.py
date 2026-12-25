@@ -209,6 +209,53 @@ class CacheTests(unittest.TestCase):
         cache._thread.join(10)
         self.assertEqual(cache._kept, {})
 
+    def test_a_quiet_process_asks_whether_what_it_keeps_is_still_current(self):
+        for name, replies in (('changed', [True, True, False]), ('no answer', [True, ConnectionError('fictional outage')])):
+            with self.subTest(name):
+                still = unittest.mock.Mock(side_effect=replies)
+                cache = SnapshotCache(idle_seconds=600, recheck_seconds=.1)
+                self.assertTrue(cache.put('one', 'slot', 'erased elsewhere', 1, 0, still))
+                thread = cache._thread
+                thread.join(10)
+                self.assertFalse(thread.is_alive())
+                self.assertEqual((cache._kept, still.call_count), ({}, len(replies)))
+
+    def test_reads_that_keep_coming_leave_nothing_to_ask(self):
+        asked = []
+        cache = SnapshotCache(idle_seconds=600, recheck_seconds=1)
+        cache.put('one', 'slot', 1, 1, 0, lambda: asked.append(1) or True)
+        for _ in range(20):
+            time.sleep(.1)
+            cache.get('one', 'slot')
+        self.assertEqual(asked, [])
+        cache.clear()
+
+    def test_a_question_that_hangs_drops_everything_and_never_a_later_value(self):
+        answer, asked = threading.Event(), threading.Event()
+        self.addCleanup(answer.set)
+        cache = SnapshotCache(idle_seconds=600, recheck_seconds=.1, answer_seconds=.3)
+        cache.put('one', 'slot', 'erased elsewhere', 1, 0, lambda: asked.set() or answer.wait(30))
+        stuck = cache._thread
+        self.assertTrue(asked.wait(10))
+        for _ in range(100):
+            if cache._thread is None:
+                break
+            time.sleep(.05)
+        self.assertEqual((cache._kept, cache._thread), ({}, None))
+        self.assertTrue(cache.put('one', 'slot', 'later', 1, 0))  # Even under the same identity.
+        self.assertIsNot(cache._thread, stuck)
+        answer.set()
+        stuck.join(10)
+        self.assertFalse(stuck.is_alive())
+        self.assertEqual(cache.get('one', 'slot'), ('later',))
+        self.assertTrue(cache._thread.is_alive())
+        cache.clear()
+
+    def test_the_default_limit(self):
+        with patch.dict(os.environ):
+            os.environ.pop('GIZMO_SNAPSHOT_CACHE_MB', None)
+            self.assertEqual(snapshot_cache.limit_bytes(), 128 * 2 ** 20)
+
     def test_a_process_that_cannot_start_the_thread_keeps_nothing(self):
         with patch.object(threading.Thread, 'start', side_effect=RuntimeError("can't start new thread")):
             self.assertFalse(self.cache.put('one', 'slot', 1, 1, 0))
@@ -402,11 +449,13 @@ class ChangeTests(Fixture, unittest.TestCase):
 
     def test_an_idle_process_forgets_the_text_another_process_purged(self):
         self.withdraw(self.gone)
-        cache = SnapshotCache(idle_seconds=3)
+        cache = SnapshotCache(idle_seconds=600, recheck_seconds=.5)  # So only asking the database can end it.
         with patch.object(snapshot_cache, 'CACHE', cache):
             request(PostgresStore(self.root, 'evolution').read)
             kept, thread = weakref.ref(cache._kept[('state', 'evolution', 'operator')][0][2]), cache._thread
             self.assertIn(SECRET, json.dumps(kept()))
+            time.sleep(2)
+            self.assertIsNotNone(kept())  # Asking changes nothing while nothing was published.
             new_process(self.root, "Core(root, writable=True).store.purge_withdrawn()")
             thread.join(30)  # Nothing reads any more.
         self.assertFalse(thread.is_alive())
@@ -530,6 +579,43 @@ class ChangeTests(Fixture, unittest.TestCase):
                 raw_sql(store, statement, store.workspace, source)
                 self.compare(before)
 
+    def test_direct_sql_on_the_other_tables_is_noticed(self):
+        """No revision or seq moves. The rows' versions do, and what is served is what a new process reads."""
+        store, held = self.core.store, self.only
+        row = "workspace=%s AND scope='core' AND collection='events' AND record_id=%s"
+        for name, statement, key in (
+                ('edit a record', "UPDATE gizmo_pg_records SET payload=jsonb_set(payload,'{text}','\"Edited by hand\"') WHERE " + row, held),
+                ('delete a record', 'DELETE FROM gizmo_pg_records WHERE ' + row, held),
+                ('edit a receipt', "UPDATE gizmo_pg_receipts SET result=result||'{\"by_hand\":true}' WHERE workspace=%s "
+                                   "AND operation_id=%s", None),
+                ('delete a receipt', 'DELETE FROM gizmo_pg_receipts WHERE workspace=%s AND operation_id=%s', None),
+                ('edit a path binding', "UPDATE gizmo_pg_record_versions SET payload=jsonb_set(payload,'{path}',"
+                                        "'\"inputs/by-hand.md\"') WHERE workspace=%s AND scope='core' AND collection='inputs' "
+                                        'AND record_id=%s', self.kept['source_id'])):
+            with self.subTest(name):
+                before = self.warm()
+                if key is None:
+                    with store._connect() as conn:
+                        key = conn.execute("SELECT operation_id FROM gizmo_pg_receipts WHERE workspace=%s AND scope='work' "
+                                           'ORDER BY operation_id LIMIT 1', (store.workspace,)).fetchone()[0]
+                raw_sql(store, statement, store.workspace, key)
+                self.compare(before)
+
+    def test_row_versions_are_read_again_only_after_another_commit(self):
+        store = PostgresStore(self.root)
+        self.warm()
+        name = store.workspace + '-other'
+        other = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, other)
+        PostgresStore.initialize(other, store.dsn, name, dsn_env='GIZMO_TEST_PG_DSN')  # Any commit in the server counts.
+        _, counts = request(store.read)
+        self.assertEqual((counts['snapshot_cache_scans'], counts['snapshot_cache_hits'], counts['state_loads']), (1, 1, 0))
+        for _ in range(20):  # Others may be using this server; between their commits nothing is scanned.
+            if not request(store.read)[1]['snapshot_cache_scans']:
+                break
+        else:
+            self.fail('every read scanned the row versions')
+
     def test_an_incompatible_schema_or_missing_workspace_is_refused_as_before(self):
         self.warm()
         store = self.core.store
@@ -553,6 +639,50 @@ class ChangeTests(Fixture, unittest.TestCase):
                 self.assertEqual(found, warm)
                 self.assertEqual(counts['snapshot_cache_hits'], 0)
                 self.assertFalse([slot for slot in CACHE._kept if slot[0] == 'state'])
+
+
+    def test_switched_off_a_read_is_the_one_from_before_this_existed(self):
+        """The way back: with the switch off, a request runs the same statements and is handed the same objects as in a
+        session that knows nothing of reuse, and the cache is not asked for or given anything."""
+        self.warm()
+        CACHE.clear()
+
+        def run(session):
+            statements, handed = [], []
+            execute, load = postgres_store._Connection.execute, PostgresStore._load_uncached
+            token = read_session.CURRENT.set(session)
+
+            def recorded(conn, query, *args):
+                statements.append((str(query), repr(args)))
+                return execute(conn, query, *args)
+
+            def loading(store):
+                handed.append(load(store))
+                return handed[-1]
+            try:
+                with patch.object(postgres_store._Connection, 'execute', recorded), \
+                        patch.object(PostgresStore, '_load_uncached', loading):
+                    found = []
+                    for scope in SCOPES:
+                        for role in ROLES:
+                            store = PostgresStore(self.root, scope, role=role)
+                            got = store._load()
+                            self.assertIs(got, handed[-1])  # Not a copy or another shell around it.
+                            found.append(canonical(loaded(store)))
+                    found.append(canonical(Core(self.root).get_context('Atlas')))
+                return statements, found
+            finally:
+                read_session.CURRENT.reset(token)
+                session.close()
+        threads = threading.active_count()
+        with patch.dict(os.environ, GIZMO_SNAPSHOT_CACHE_MB='0'):
+            with patch.object(PostgresStore, '_snapshot_identity', side_effect=AssertionError), \
+                    patch.multiple(SnapshotCache, get=None, put=None, scan=None, scanned=None):
+                off = run(read_session.Session(reuse=True))
+        self.assertEqual(off, run(read_session.Session()))
+        self.assertGreater(len(off[0]), 12)
+        self.assertEqual(CACHE._kept, {})
+        self.assertLessEqual(threading.active_count(), threads)
 
 
 class SharingTests(Fixture, unittest.TestCase):
@@ -652,7 +782,8 @@ class SharingTests(Fixture, unittest.TestCase):
         self.warm()
         _, counts = request(PostgresStore(self.root).read)
         self.assertEqual((counts['snapshot_cache_hits'], counts['state_loads'], counts['read_snapshots']), (1, 0, 1))
-        self.assertEqual(counts['postgres_queries'], 4)  # Three settings and the snapshot's identity.
+        # Three settings and the snapshot's identity, and the row versions if anything in the server committed since.
+        self.assertEqual(counts['postgres_queries'], 4 + counts['snapshot_cache_scans'])
 
     def test_threads_of_one_process_read_their_own_role_and_snapshot(self):
         """serve-http: one process, many requests, several roles, while another writes."""
