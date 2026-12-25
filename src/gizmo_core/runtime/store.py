@@ -153,6 +153,7 @@ class Snapshot(dict):
         self._listing = None
         self._fetched = {}
         self.receipt_edits = {}
+        self.published = None  # the revision this state was published as, once its own write commits
 
     def source_revision(self, path):
         """Pin a committed file to the revision that last changed it in this snapshot."""
@@ -527,6 +528,7 @@ class Store:
             if record and record["fingerprint"] == fingerprint:
                 return self._receipt(operation_id, record, tip, latest)
             raise write_conflict("Concurrent workspace publication; reload and revalidate.")
+        state.published = revision
         return {"operation_id": operation_id, "revision": revision, "result": result}
 
     def purge_withdrawn(self):

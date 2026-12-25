@@ -117,6 +117,11 @@ the event sequence see one gapless history. A stale revision is handled like thi
 - Race errors raised outside a write, such as "Workspace changed while loading;
   retry." from a read, are ordinary conflicts (`Conflict`); retry the call.
 - A retry with the same operation ID returns the original receipt.
+- A save loads the workspace once per attempt, writes and validates only the
+  records it changed, and checks access against just the sources it touches and
+  what they cite, read from the database at that moment. It commits as one
+  transaction: if the connection drops first, nothing is saved, and a retry with
+  the same operation ID saves it once.
 
 Records are a collection and record ID (a task, an input, a claim, a contract
 draft); the checks use the existing version history, so there is no schema
