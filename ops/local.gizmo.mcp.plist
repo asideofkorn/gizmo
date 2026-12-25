@@ -32,6 +32,10 @@
     <key>LANG</key>
     <string>en_US.UTF-8</string>
   </dict>
+  <!-- Someone waits for every answer. Without this key launchd runs a job below ordinary programs (priority 20
+       against 31), so a call that takes 2 seconds takes 30 or more while a build keeps all cores busy. -->
+  <key>ProcessType</key>
+  <string>Interactive</string>
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>

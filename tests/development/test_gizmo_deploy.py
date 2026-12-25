@@ -321,6 +321,18 @@ class ServiceFileTests(unittest.TestCase):
             with self.subTest(path.name), path.open("rb") as stream:
                 self.assertEqual(plistlib.load(stream)["Label"], path.stem)
 
+    def test_services_that_answer_calls_are_not_throttled(self):
+        """launchd runs a job without ProcessType below ordinary programs, so a busy Mac starves it."""
+        import plistlib
+        ops = Path(__file__).resolve().parents[2] / "ops"
+        interactive = set()
+        for path in ops.glob("*.plist"):
+            with path.open("rb") as stream:
+                if plistlib.load(stream).get("ProcessType") == "Interactive":
+                    interactive.add(path.stem)
+        # Scheduled jobs (backups, deploys, reviews) stay below what the user is waiting for.
+        self.assertEqual(interactive, {"local.gizmo.mcp", "local.gizmo.postgres"})
+
 
 if __name__ == "__main__":
     unittest.main()
