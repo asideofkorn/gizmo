@@ -390,7 +390,7 @@ Use the [worker setup guide](../REPAIR.md#local-setup) to connect a proposer, a 
 
 For existing Codex desktop chats, the [optional direct-dispatch pilot](../REPAIR.md#optional-direct-dispatch-for-codex-desktop-chats) shows how to hand work from one chat to the next and verify the Gizmo receipt before advancing.
 
-Choose and record exact models, effort and budgets before a native trial. The legacy `evolve --client` path still uses a default model and is not a qualified execution path for the new strict manifest requirement. Source withdrawal blocks dependent work; deterministic validation is not semantic verification.
+Choose and record exact models, effort and budgets before a native trial. The legacy `evolve --client` path still uses a default model and is not a qualified execution path for the new strict manifest requirement. It reads the queue as the MCP server does: each read sees one consistent view, which closes before the model step and before any write. Source withdrawal blocks dependent work; deterministic validation is not semantic verification.
 
 
 Full contributor reputation, broad connectors, permanent scheduling, new database infrastructure and generated executable capabilities are outside this milestone. A later benchmark should compare direct retrieval, a strong Markdown/wiki baseline, selected memory systems and Gizmo on useful answers, evidence fidelity and total cost. It has not been executed.

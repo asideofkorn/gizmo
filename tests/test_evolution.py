@@ -461,12 +461,12 @@ class EvolutionTests(unittest.TestCase):
     def queue_extractions(self, count, claims=0):
         """Jobs that each extract from their own input, in a domain whose claims cite inputs of their own."""
         def cite(name):
-            r = self.core.capture_input(operation_id=f'input-{name}', title=f'Fictional note {name}', input_type='observation',
+            r = self.core.capture_input(operation_id=self.op(), title=f'Fictional note {name}', input_type='observation',
                 content=f'Person {name} works at Example Labs.', author='Fixture source', captured='2026-12-03',
                 coverage='full', tags=['fixture'], expected_revision=self.core.discover()['revision'])
             return {'source_id': r['result']['source_id'], 'revision': r['revision'], 'locator': 'line 1'}
         for i in range(claims):
-            self.e.capture_claim(self.op(), 'people', f'Person c{i}', 'employer', 'Example Labs', [cite(f'c{i}')], self.rev())
+            self.e.capture_claim(self.op(), 'people', f'Person c{self.n}', 'employer', 'Example Labs', [cite(f'c{self.n}')], self.rev())
         return [self.e.enqueue_evolution_work(self.op(), 'claim-extract', 'people', [cite(f'j{i}')], self.rev())['result']['work_id']
                 for i in range(count)]
 
@@ -491,7 +491,7 @@ class EvolutionTests(unittest.TestCase):
             self.assertEqual(report['submitted'], 1, report)
             return len(calls)
         few = loads()
-        for i in range(6): self.claim('employer', f'Example Labs {i}')
+        self.queue_extractions(0, claims=6)
         self.assertEqual(loads(), few)
         self.assertEqual({self.w.store.read()[1]['jobs'][w]['status'] for w in work}, {'complete'})
 
@@ -534,6 +534,30 @@ class EvolutionTests(unittest.TestCase):
         state = self.e.store.read()[1]
         self.assertEqual((state.get('claims', {}), state['jobs'][work]['attempt']), ({}, 1))
         self.assertEqual(self.run_worker(self.w, self.extract, max_jobs=1)['submitted'], 1)
+
+    def test_worker_run_sees_what_another_worker_changed_between_its_two_reads(self):
+        self.boot(); first, second = self.queue_extractions(2)
+        other = Evolution(self.root, writable=True, worker_id='worker-b', clock=lambda: self.tick[0])
+        taken = self.w.list_evolution_work()['eligible'][0]['work_id']
+        claimed, steps, seen = self.w.claim_evolution_work, [], []
+        def claim_then_change(operation_id, work_id):
+            if not steps:
+                steps.append('taken'); other.claim_evolution_work('other-claim', taken)
+            result = claimed(operation_id, work_id)
+            if 'saved' not in steps:
+                steps.append('saved')
+                other.submit_evolution_result('other-submit', taken, 1, {'claims': [{'subject': 'Person other', 'predicate': 'employer',
+                    'value': 'Example Labs', 'sources': self.e.store.read()[1]['jobs'][taken]['inputs']['sources']}]})
+            return result
+        def handler(context, *, timeout):
+            seen.append((context['work_id'], [claim['subject'] for claim in context['inputs']['claims']]))
+            return self.extract(context, timeout=timeout)
+        with patch.object(self.w, 'claim_evolution_work', claim_then_change):
+            report = self.run_worker(self.w, handler)
+        left = second if taken == first else first
+        self.assertEqual([(row['work_id'], row['status'], row.get('error')) for row in report['jobs']],
+                         [(taken, 'rejected', 'claim_unavailable'), (left, 'submitted', None)])
+        self.assertEqual(seen, [(left, ['Person other'])])  # Each read opens its own view of the queue.
 
     def test_two_workers_at_once_never_both_finish_a_job(self):
         self.boot(); work = self.queue_extractions(4)
