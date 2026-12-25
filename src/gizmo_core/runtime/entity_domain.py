@@ -76,13 +76,17 @@ def canonical(state, entity_id):
     return entity_id if entity_id in rows else None
 
 
-def active(state):
+def active(state, only=None, questions=True):
     """Current handles. A merge is applied at read time: the surviving handle shows every member's names,
-    keys, sources and evidence, so withdrawing one member's source takes its details with it."""
+    keys, sources and evidence, so withdrawing one member's source takes its details with it.
+
+    only limits the result to these IDs. questions=False leaves out what each handle may be the same as or is
+    distinct from, most of the work here: enough to match names and keys. Rows are shared; don't change them."""
     rows = state.get("entities") or {}
+    chosen = rows if only is None else {k: row for k, row in rows.items() if k in only}
     if not any(row.get("merged_into") or row.get("distinct_from") or row.get("retired") or row.get("removed_names")
                or row.get("removed_keys") or row.get("possible_same_as") for row in rows.values()):
-        return dict(rows)
+        return dict(chosen)
     members = {}
     for entity_id, row in rows.items():
         if row.get("merged_into"):
@@ -90,9 +94,9 @@ def active(state):
             if root:
                 members.setdefault(root, []).append(entity_id)
     distinct = {frozenset((canonical(state, k), canonical(state, d)))
-                for k, row in rows.items() for d in row.get("distinct_from", [])}
+                for k, row in rows.items() for d in row.get("distinct_from", [])} if questions else set()
     known = {}
-    for root, row in rows.items():
+    for root, row in chosen.items():
         if row.get("merged_into") or row.get("retired"):
             continue
         group = [row, *(rows[m] for m in sorted(members.get(root, [])))]
@@ -116,6 +120,9 @@ def active(state):
             hidden, dropped = set(row.get("removed_names", [])), set(row.get("removed_keys", []))
             merged["aliases"] = [a for a in merged.get("aliases", []) if _norm(a) not in hidden]
             merged["keys"] = [k for k in merged.get("keys", []) if k not in dropped]
+        if not questions:
+            known[root] = merged
+            continue
         possible, seen = [], set()
         for member in group:
             for item in member.get("possible_same_as", []):
@@ -142,9 +149,11 @@ def group(state, entity_id):
 def candidates(state, names=(), keys=(), exclude=(), pool=None, known=None):
     """Every plausible match with its reasons. pool limits the comparison to these IDs (an index lookup)."""
     wanted_keys = {normalize_key(k) for k in keys}
-    query_names = [n for n in names if _norm(n)]
+    queries = [(norm, set(norm.split())) for norm in map(_norm, names) if norm]
     found = []
-    known = active(state) if known is None else known
+    # Only the handles returned need their open questions, so match on names and keys first.
+    unasked = known is None
+    known = active(state, only=pool, questions=False) if unasked else known
     rows = known.items() if pool is None else ((i, known[i]) for i in pool if i in known)
     for entity_id, row in rows:
         if entity_id in exclude:
@@ -152,10 +161,10 @@ def candidates(state, names=(), keys=(), exclude=(), pool=None, known=None):
         reasons = set()
         if wanted_keys & set(row.get("keys", [])):
             reasons.add("key")
-        for name in query_names:
-            q_norm, q_tokens = _norm(name), _tokens(name)
-            for other in [row["label"], *row.get("aliases", [])]:
-                o_norm, o_tokens = _norm(other), _tokens(other)
+        for other in [row["label"], *row.get("aliases", [])] if queries else ():
+            o_norm = _norm(other)
+            o_tokens = set(o_norm.split())
+            for q_norm, q_tokens in queries:
                 if q_norm == o_norm:
                     reasons.add("exact")
                 elif q_tokens and o_tokens and (q_tokens <= o_tokens or o_tokens <= q_tokens):
@@ -167,7 +176,12 @@ def candidates(state, names=(), keys=(), exclude=(), pool=None, known=None):
                                                "reasons": sorted(reasons, key=RANK.get),
                                                "possible_same_as": row.get("possible_same_as", []),
                                                **({"merged_from": row["merged_from"]} if row.get("merged_from") else {})}))
-    return [row for _, _, row in sorted(found, key=lambda item: (item[0], item[1]))][:LIMIT]
+    found = [row for _, _, row in sorted(found, key=lambda item: (item[0], item[1]))][:LIMIT]
+    if unasked and found:
+        full = active(state, only={row["entity_id"] for row in found})
+        for row in found:
+            row["possible_same_as"] = full[row["entity_id"]].get("possible_same_as", [])
+    return found
 
 
 def resolve(state, query, kind=None):
@@ -187,7 +201,7 @@ def create(state, operation_id, label, kind, aliases, keys, sources, distinct_fr
     aliases = [a for a in (aliases or []) if isinstance(a, str) and a.strip()]
     keys = sorted({normalize_key(k) for k in (keys or [])})
     distinct_from = list(distinct_from or [])
-    known = active(state)
+    known = active(state, only=set(distinct_from), questions=False) if distinct_from else {}
     for other in distinct_from:
         if other not in known:
             raise ValueError(f"Unknown entity in distinct_from: {other}")
@@ -233,7 +247,7 @@ class Index:
 
 def create_many(state, operation_id, cards, source_id, revision):
     """Handles for every card in one file. Likely matches, in the workspace or the same file, are flagged."""
-    index = Index(dict(active(state)))
+    index = Index(active(state, questions=False))
     created, flagged = [], 0
     for number, card in enumerate(cards, start=1):
         keys = sorted({normalize_key(k) for k in card["keys"]})
@@ -308,7 +322,7 @@ def _refuse_retired(state, entity_id):
 
 def _names(state, root):
     """Every name a handle answers to now (label first), with its merged handles' names."""
-    known = active(state)
+    known = active(state, only={root}, questions=False)
     row = known.get(root) or {**state["entities"][root], "aliases": state["entities"][root].get("aliases", [])}
     return [row["label"], *row.get("aliases", [])], list(row.get("keys", []))
 
@@ -422,10 +436,10 @@ REPEATS = 2
 DECISIONS = ("same", "different", "unsure")
 
 
-def open_pairs(known):
-    """Unsettled flags, in both directions: {(a, b): reasons} with a < b."""
+def open_pairs(known, rows=None):
+    """Unsettled flags, in both directions: {(a, b): reasons} with a < b. rows limits whose flags are read."""
     pairs = {}
-    for entity_id, row in known.items():
+    for entity_id, row in (known if rows is None else rows).items():
         for item in row.get("possible_same_as", []):
             if item["entity_id"] in known and item["entity_id"] != entity_id:
                 pairs.setdefault(tuple(sorted((entity_id, item["entity_id"]))), set()).update(item.get("reasons", []))
@@ -601,7 +615,9 @@ def _refuse_unknown(state, known, value, where=""):
 
 
 def validate_links(state, entities, relations):
-    known = active(state)
+    if not entities and not relations:
+        return
+    known = active(state, questions=False)
     for entity_id in entities or []:
         if canonical(state, entity_id) not in known:
             _refuse_unknown(state, known, entity_id)
@@ -669,9 +685,19 @@ def view(state, entity_id, revision, known=None):
     return result
 
 
+def _flagging(state, known, ids):
+    """The current handles whose flags can name one of these: themselves, and every handle flagged against them."""
+    members = {m for entity_id in ids for m in (entity_id, *known[entity_id].get("merged_from", []))}
+    return set(ids) | {canonical(state, k) for k, row in (state.get("entities") or {}).items()
+                       if any(item["entity_id"] in members for item in row.get("possible_same_as", []))}
+
+
 def _with_questions(state, known, views):
     """Mark views whose handle has an open identity question, so the client can ask if it matters."""
-    pairs = open_pairs(known) if views else {}
+    pairs = {}
+    if views:
+        flagging = _flagging(state, known, [item["entity_id"] for item in views])
+        pairs = open_pairs(known, active(state, only=flagging))
     for item in views:
         others = [p[1] if p[0] == item["entity_id"] else p[0] for p in pairs if item["entity_id"] in p]
         if others:
@@ -681,7 +707,7 @@ def _with_questions(state, known, views):
 
 def search(state, revision, query):
     """Entity views for entities the query names (any label or alias word, a key, or an exact ID)."""
-    known = active(state)
+    known = active(state, questions=False)
     text = (query or "").strip()
     if canonical(state, text) in known:
         return _with_questions(state, known, [view(state, canonical(state, text), revision, known)])

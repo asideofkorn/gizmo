@@ -625,7 +625,7 @@ class Core(UploadTools):
             center = file_metadata.point(near)
             if center is None:
                 place = entity_domain.canonical(state, near.strip()) if isinstance(near, str) else None
-                keys = entity_domain.active(state).get(place, {}).get("keys", []) if place else []
+                keys = entity_domain.active(state, only={place}).get(place, {}).get("keys", []) if place else []
                 center = next((file_metadata.point(k) for k in keys if k.startswith("geo:") and file_metadata.point(k)), None)
                 if place is None:
                     raise ValueError("near is \"LAT,LON\" or the ID of a saved place.")
@@ -1784,7 +1784,7 @@ class Core(UploadTools):
                 continue  # validated against the subject below
             handle = entity_domain.canonical(state, source)
             if handle:
-                cited = [s for s in entity_domain.active(state).get(handle, {}).get("sources", []) if s in ids]
+                cited = [s for s in entity_domain.active(state, only={handle}).get(handle, {}).get("sources", []) if s in ids]
                 raise ValueError(f"{source!r} is an entity handle, not a source. Cite the input or record the "
                                  f"statement comes from" + (f", such as {', '.join(cited)}" if cited else "") +
                                  ". Where the tool takes entities, list the handle there.")
