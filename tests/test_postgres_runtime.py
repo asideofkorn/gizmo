@@ -290,7 +290,9 @@ class PostgresClaimEvidenceWorkTests(PostgreSQLFixture, test_claim_evidence_work
             return original(store, revision)
         token = request_metrics.CURRENT.set(attempt)
         try:
-            with patch.object(PostgresStore, 'historical_state', counting):
+            # The request loads for itself: what a process keeps between reads (PRs 109 and 118) would change the count.
+            with patch.dict(os.environ, GIZMO_SNAPSHOT_CACHE_MB='0'), \
+                    patch.object(PostgresStore, 'historical_state', counting):
                 view = self.request()
         finally:
             request_metrics.CURRENT.reset(token)
