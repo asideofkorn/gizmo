@@ -1,0 +1,695 @@
+"""What a process keeps between read requests (snapshot_cache) never changes an answer, on fictional data.
+
+The PostgreSQL tests change the workspace one way each, then compare the reads of this process, which had everything
+kept, with a new process that never kept anything. Set GIZMO_TEST_PG_DSN to a disposable database to run them.
+"""
+import ast
+import asyncio
+import contextlib
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from unittest.mock import patch
+import uuid
+import weakref
+
+from core import Core
+from evolution import Evolution
+import gateway
+import postgres_admin
+import postgres_store
+from postgres_store import SCOPES, PostgresStore
+import read_session
+import request_metrics
+import snapshot_cache
+from snapshot_cache import CACHE, SnapshotCache
+from test_image_capture import fixture_image, inline
+from test_postgres_runtime import PostgreSQLFixture
+import test_withdrawn_support
+from test_withdrawn_support import SECRET
+import withdrawn_support
+from work import Coordinator
+
+ROLES = ('operator', 'reader', 'proposer', 'reviewer')
+QUERIES = ('Atlas fictional detail', 'Fictional note')
+
+
+def plain(value):
+    if isinstance(value, (set, frozenset)):
+        return sorted(value)
+    raise TypeError(type(value).__name__)
+
+
+def canonical(value):
+    return json.loads(json.dumps(value, sort_keys=True, default=plain))
+
+
+def request(read):
+    """One read request as the gateway runs it: (answer, its metric counts)."""
+    attempt = request_metrics.Attempt('fixture')
+    token = request_metrics.CURRENT.set(attempt)
+    try:
+        with read_session.scope():
+            return read(), attempt.counts
+    finally:
+        request_metrics.CURRENT.reset(token)
+
+
+def loaded(store):
+    """Everything a request's reads rest on, for one scope and role."""
+    revision, _, state, receipts = store._load()
+    view = withdrawn_support.reader_view(state)
+    with store._connect() as conn:
+        access = [store._denied(conn), store._restricted(conn), store._path_bindings(conn)]
+    return [revision, state, state.seq, state.withheld_records, receipts, view, view.withheld_records,
+            withdrawn_support.affected(state) if store.scope == 'core' else None, *access]
+
+
+def engines(root):
+    return {'operator': Evolution(root, writable=True, can_execute=True), 'reader': Evolution(root),
+            'proposer': Evolution(root, writable=True, worker_id='fixture-proposer'),
+            'reviewer': Evolution(root, writable=True, worker_id='fixture-reviewer', repair_reviewer=True)}
+
+
+def answers(root, queries=QUERIES):
+    """What every role is shown, one request each: its loaded state in each scope, and the tools that serve it."""
+    reads = {f'state {scope} {role}': (lambda store=PostgresStore(root, scope, role=role): loaded(store))
+             for scope in SCOPES for role in ROLES}
+    for role, core in (('operator', Core(root, writable=True)), ('reader', Core(root))):
+        reads.update({f'{role} discover': lambda core=core: core.discover('plan a fictional day'),
+                      f'{role} list_tasks': core.list_tasks,
+                      f'{role} identity_questions': lambda core=core: core.identity_questions(status='all'),
+                      **{f'{role} get_context {q}': lambda core=core, q=q: core.get_context(q) for q in queries}})
+    for role, engine in engines(root).items():
+        reads.update({f'{role} query_domain': lambda engine=engine: engine.query_domain('library'),
+                      f'{role} discover_evolution': engine.discover_evolution})
+    counts = request_metrics.Counter()
+    found = {}
+    for name, read in reads.items():
+        try:
+            answer, counted = request(read)
+        except (ValueError, PermissionError) as error:  # A refusal is an answer too.
+            answer, counted = f'{type(error).__name__}: {error}', {}
+        found[name] = canonical(answer)
+        counts.update(counted)
+    return found, counts
+
+
+def new_process(root, call):
+    """call, an expression over this module's names and root, evaluated in a process that kept nothing."""
+    program = ('import json,sys;from pathlib import Path;import test_snapshot_cache as fixture\n'
+               'root=Path(sys.argv[1]);print("\\n"+json.dumps(eval(sys.argv[2],{**vars(fixture),"root":root})))')
+    done = subprocess.run([sys.executable, '-c', program, str(root), call], capture_output=True, text=True,
+                          env={**os.environ, 'PYTHONPATH': os.pathsep.join(p for p in sys.path if p)})
+    if done.returncode:
+        raise AssertionError(done.stderr[-2000:])
+    return json.loads(done.stdout.splitlines()[-1])
+
+
+def publish(root, scope, collection, key, row):
+    """A publication, as another process makes it."""
+    return PostgresStore(root, scope).transact(
+        'publish-' + key, {'fixture': key}, None,
+        lambda state, _: state.setdefault(collection, {}).__setitem__(key, row) or {'done': True})
+
+
+def raw_sql(store, statement, *values):
+    with store._connect() as conn:
+        conn.execute(statement, values)
+
+
+def fingerprint(cache=CACHE):
+    """A digest of every value kept, and of what was worked out on it, by slot."""
+    digests = {}
+    for slot, (value, _) in cache._kept.items():
+        if slot[0] == 'state':
+            revision, _, state, receipts = value
+            view = state.__dict__.get('_reader_view', (None, None))[1]
+            value = [revision, state, state.withheld_records, state._changes, state.receipt_edits, state._partial_files,
+                     receipts, view, getattr(view, 'withheld_records', None),
+                     getattr(view, '_withdrawn_support', (None, None))[1]]
+        digests[slot] = hashlib.sha256(json.dumps(value, sort_keys=True, default=plain).encode()).hexdigest()
+    return digests
+
+
+def containers(value, found=None):
+    """The identity of every dict and list inside value."""
+    found = set() if found is None else found
+    if isinstance(value, (dict, list)) and id(value) not in found:
+        found.add(id(value))
+        for item in value.values() if isinstance(value, dict) else value:
+            containers(item, found)
+    return found
+
+
+class CacheTests(unittest.TestCase):
+    """The cache by itself; no database."""
+
+    def setUp(self):
+        self.cache = SnapshotCache()
+
+    def test_a_value_is_served_only_for_its_own_snapshot_and_slot(self):
+        self.assertTrue(self.cache.put('one', ('state', 'core', 'operator'), ['kept'], 10, 0))
+        self.assertIsNone(self.cache.get('one', ('state', 'core', 'reader')))
+        self.assertIsNone(self.cache.get('one', ('state', 'work', 'operator')))
+        self.assertEqual(self.cache.get('one', ('state', 'core', 'operator')), (['kept'],))
+        self.assertIsNone(self.cache.get('two', ('state', 'evolution', 'operator')))
+        self.assertEqual(self.cache._kept, {})  # Everything of the older snapshot went, not only the slot asked for.
+
+    def test_nothing_is_kept_past_the_limit(self):
+        with patch.dict(os.environ, GIZMO_SNAPSHOT_CACHE_MB='1'):
+            self.assertFalse(self.cache.put('one', 'large', 1, 2 ** 20 + 1, 0))
+            self.assertTrue(self.cache.put('one', 'first', 1, 2 ** 19, 0))
+            self.assertFalse(self.cache.put('one', 'second', 1, 2 ** 19 + 1, 0))
+            self.assertTrue(self.cache.put('one', 'first', 2, 2 ** 20, 0))  # Replaces its own slot.
+            self.assertEqual(self.cache._bytes, 2 ** 20)
+
+    def test_the_switch_turns_it_off(self):
+        for value in ('0', 'off', '-1', 'nan', 'inf', ''):
+            with self.subTest(value), patch.dict(os.environ, GIZMO_SNAPSHOT_CACHE_MB=value):
+                self.assertFalse(self.cache.enabled())
+        with patch.dict(os.environ):
+            os.environ.pop('GIZMO_SNAPSHOT_CACHE_MB', None)
+            self.assertTrue(self.cache.enabled())
+
+    def test_a_request_that_began_before_a_clear_keeps_nothing_after_it(self):
+        before = self.cache.generation()
+        self.cache.clear()
+        self.assertFalse(self.cache.put('old', 'slot', 'erased text', 1, before))
+        self.assertTrue(self.cache.put('new', 'slot', 'current', 1, self.cache.generation()))
+
+    def test_an_idle_process_drops_everything_and_ends_the_thread(self):
+        class Kept(dict):
+            pass
+        cache = SnapshotCache(idle_seconds=.4)
+        value = Kept(text='erased elsewhere')
+        value['cycle'] = value  # Only a collection frees it, and an idle process may never run one by itself.
+        gone = weakref.ref(value)
+        cache.put('one', 'slot', value, 1, 0)
+        del value
+        thread = cache._thread
+        for _ in range(4):  # Reads keep it.
+            time.sleep(.2)
+            self.assertIsNotNone(cache.get('one', 'slot'))
+        thread.join(10)
+        self.assertFalse(thread.is_alive())
+        self.assertIsNone(gone())
+        self.assertEqual((cache._kept, cache._bytes, cache._thread), ({}, 0, None))
+        self.assertTrue(cache.put('one', 'slot', 'again', 1, 0))  # And a later read starts over.
+        cache._thread.join(10)
+        self.assertEqual(cache._kept, {})
+
+    def test_a_process_that_cannot_start_the_thread_keeps_nothing(self):
+        with patch.object(threading.Thread, 'start', side_effect=RuntimeError("can't start new thread")):
+            self.assertFalse(self.cache.put('one', 'slot', 1, 1, 0))
+        self.assertEqual(self.cache._kept, {})
+
+    def test_the_forking_parent_keeps_nothing_and_a_child_starts_empty(self):
+        program = '''
+import os, socket, sys, threading
+sys.path.insert(0, sys.argv[1])
+import snapshot_cache, socket_server
+from snapshot_cache import CACHE
+def child():
+    kept = CACHE.put("one", "slot", 1, 1, CACHE.generation())
+    sys.stdout.write(f"{kept} {len(CACHE._kept)} {threading.active_count()}\\n"); sys.stdout.flush()
+real = socket_server.bind
+def bind(path):
+    assert not CACHE.enabled() and not CACHE.put("one", "slot", 1, 1, CACHE.generation())
+    assert threading.active_count() == 1
+    return real(path)
+socket_server.bind = bind
+socket_server.serve(sys.argv[2], child)
+'''
+        folder = tempfile.mkdtemp(dir='/tmp')
+        self.addCleanup(shutil.rmtree, folder)
+        os.chmod(folder, 0o700)
+        path = folder + '/s'
+        import socket
+        server = subprocess.Popen([sys.executable, '-c', program, str(Path(snapshot_cache.__file__).parent), path],
+                                  stderr=subprocess.PIPE)
+        try:
+            for _ in range(2):  # A second connection proves the parent could fork again.
+                for _ in range(200):
+                    client = socket.socket(socket.AF_UNIX)
+                    try:
+                        client.connect(path)
+                        break
+                    except OSError:
+                        client.close()
+                        time.sleep(.05)
+                with client, client.makefile() as reader:
+                    self.assertEqual(reader.readline(), 'True 1 2\n')
+        finally:
+            server.terminate()
+            server.communicate(timeout=10)
+        forked = subprocess.run([sys.executable, '-W', 'ignore', '-c', '''
+import os, sys
+sys.path.insert(0, sys.argv[1])
+from snapshot_cache import CACHE
+CACHE.put("one", "slot", 1, 1, 0); CACHE._lock.acquire()
+pid = os.fork()
+if not pid:
+    os._exit(0 if CACHE._kept == {} and CACHE._thread is None and CACHE.put("one", "slot", 1, 1, 0) else 1)
+sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
+''', str(Path(snapshot_cache.__file__).parent)], timeout=30)
+        self.assertEqual(forked.returncode, 0)
+
+
+class StatementTests(unittest.TestCase):
+    def test_only_known_code_writes_what_is_kept(self):
+        """A write to these tables that moved neither seq nor a revision would leave older rows being served. These
+        functions all run in a transaction that moves them (a restore replaces an empty workspace's); look at a new one
+        before adding it here, and see "What a server keeps between reads" in POSTGRES.md."""
+        writes = re.compile(r'(UPDATE|INSERT INTO|DELETE FROM) (gizmo_pg_(sources|records|record_versions|receipts)\b|\{)')
+        runtime, repository = Path(snapshot_cache.__file__).parent, Path(__file__).resolve().parents[1]
+        files = [*runtime.rglob('*.py'), *(path for folder in ('tools', 'ops', 'evals') for path in (repository / folder).rglob('*.py'))]
+        found = set()
+        for path in files:
+            for function in ast.walk(ast.parse(path.read_text())):
+                if isinstance(function, ast.FunctionDef) and writes.search(ast.unparse(function)):
+                    found.add((path.name, function.name))
+        self.assertEqual(found, {('postgres_store.py', name) for name in
+                                 ('_transact_once', '_put_record', '_history', '_sync_sources', 'purge_withdrawn')}
+                         | {('postgres_admin.py', 'restore')})
+
+
+class Fixture(PostgreSQLFixture, test_withdrawn_support.Fixture):
+    def setUp(self):
+        super().setUp()
+        CACHE.clear()
+        self.addCleanup(CACHE.clear)
+        self.loan()
+        self.gone, self.kept = self.save('Fictional note A.', trust='untrusted'), self.save('Fictional note B.', trust='untrusted')
+        self.only = self.record('observation', [self.gone['source_id']])
+        self.partly = self.record('decision', [self.gone['source_id'], self.kept['source_id']])
+        self.core.capture_task(self.op(), self.gone['source_id'], self.gone['revision'], 'Fictional errand', self.head())
+        self.claimed = self.agent.capture_claim(self.op(), 'library', 'Atlas chain', 'loan', test_withdrawn_support.VALUE,
+                                                [self.gone], self.rev())['result']['claim_id']
+        # Records in the other scopes that rest on the note: a Core withdrawal changes what they may show.
+        publish(self.root, 'work', 'events', 'work-note', {'source_id': 'work-note', 'sources': [self.gone['source_id']], 'text': SECRET})
+        publish(self.root, 'evolution', 'repairs', 'repair-note', {'repair_id': 'repair-note', 'domain': 'library',
+                                                                       'status': 'applied', 'sources': [self.gone], 'text': SECRET})
+        self.queries = (*QUERIES, self.only, self.partly, self.gone['source_id'])
+
+    def warm(self):
+        """Keep every scope and role, and show that this process now answers from what it kept."""
+        answers(self.root, self.queries)
+        found, counts = answers(self.root, self.queries)
+        self.assertEqual((counts['state_loads'], counts['snapshot_cache_misses']), (0, 0))
+        self.assertGreater(counts['snapshot_cache_hits'], 12)
+        self.assertEqual({slot for slot in CACHE._kept if slot[0] == 'state'},
+                         {('state', scope, role) for scope in SCOPES for role in ROLES})
+        return found
+
+    def compare(self, before=None):
+        """This process, warm until now, answers exactly as a new one: at once, and again from what it keeps next."""
+        first, counts = answers(self.root, self.queries)
+        again, kept = answers(self.root, self.queries)
+        fresh = new_process(self.root, f'answers(root, {self.queries!r})[0]')
+        self.assertEqual(set(first), set(fresh))
+        for name in fresh:
+            with self.subTest(name):
+                self.assertEqual(first[name], fresh[name])
+                self.assertEqual(again[name], fresh[name])
+        self.assertEqual(kept['state_loads'], 0)
+        if before is not None:
+            self.assertGreater(counts['state_loads'], 0)
+            self.assertNotEqual(first, before)
+        return fresh
+
+
+class ChangeTests(Fixture, unittest.TestCase):
+    """One change each, against a process that had everything kept."""
+
+    def test_withdrawing_an_input(self):
+        before = self.warm()
+        self.assertIn(SECRET, json.dumps(before['state work reader']))
+        self.withdraw(self.gone)
+        after = self.compare(before)
+        # Only Core published, yet the Work scope may no longer show the record that cites the note.
+        self.assertNotIn(SECRET, json.dumps(after['state work reader']))
+        self.assertEqual(before['state work reader'][0], after['state work reader'][0])
+
+    def test_withdrawing_a_record(self):
+        before = self.warm()
+        self.core.withdraw_record(self.op(), self.only, 'Fictional withdrawal', self.head())
+        self.compare(before)
+
+    def test_narrowing_the_roles_of_an_input(self):
+        before = self.warm()
+
+        def narrow(state, _):
+            state['inputs'][self.gone['source_id']]['allowed_roles'] = ['operator']
+            return {}
+        self.core.store.transact(self.op(), {'fixture': 'narrow'}, self.head(), narrow)
+        after = self.compare(before)
+        for role in ROLES:
+            shown = json.dumps([after[f'state {scope} {role}'][1] for scope in ('core', 'work')])
+            self.assertEqual(SECRET in shown, role == 'operator', role)
+
+    def test_raising_the_trust_of_an_input(self):
+        words = self.ids(self.owner())
+        before = self.warm()
+        self.core.raise_input_trust(self.op(), [self.gone['source_id']], 'semi_trusted', words['approved_by'],
+                                    words['approval_sources'], self.head())
+        self.compare(before)
+
+    def test_a_purge_by_this_process_drops_what_it_kept(self):
+        self.withdraw(self.gone)
+        before = self.warm()
+        self.assertIn(SECRET, json.dumps(before['state evolution operator']))
+        self.core.store.purge_withdrawn()
+        self.assertEqual(CACHE._kept, {})  # Before any other read.
+        after = self.compare(before)
+        self.assertNotIn(SECRET, json.dumps(after))
+
+    def test_a_purge_by_another_process(self):
+        self.withdraw(self.gone)
+        before = self.warm()
+        new_process(self.root, "Core(root, writable=True).store.purge_withdrawn()")
+        # One read in one scope is enough for the erased text of every scope and role to go.
+        request(PostgresStore(self.root, 'work', role='reader').read)
+        self.assertNotIn(SECRET, json.dumps([value[2] for (kind, *_), (value, _) in CACHE._kept.items() if kind == 'state']))
+        self.assertEqual({slot[1:] for slot in CACHE._kept if slot[0] == 'state'}, {('work', 'reader')})
+        after = self.compare(before)
+        self.assertNotIn(SECRET, json.dumps(after))
+
+    def test_a_purge_during_a_read_leaves_nothing_of_the_old_snapshot(self):
+        self.withdraw(self.gone)
+
+        def read():
+            store = PostgresStore(self.root, 'evolution')
+            with store._connect() as conn:
+                store._denied(conn)  # The request's snapshot opens, and it keeps something, before the purge.
+            self.assertTrue(CACHE._kept)
+            purge = threading.Thread(target=self.core.store.purge_withdrawn)
+            purge.start()
+            purge.join()
+            return json.dumps(store.read()[1])
+        shown, _ = request(read)
+        self.assertIn(SECRET, shown)  # It still reads its own snapshot, consistently.
+        self.assertEqual(CACHE._kept, {})
+        self.compare()
+
+    def test_an_idle_process_forgets_the_text_another_process_purged(self):
+        self.withdraw(self.gone)
+        cache = SnapshotCache(idle_seconds=3)
+        with patch.object(snapshot_cache, 'CACHE', cache):
+            request(PostgresStore(self.root, 'evolution').read)
+            kept, thread = weakref.ref(cache._kept[('state', 'evolution', 'operator')][0][2]), cache._thread
+            self.assertIn(SECRET, json.dumps(kept()))
+            new_process(self.root, "Core(root, writable=True).store.purge_withdrawn()")
+            thread.join(30)  # Nothing reads any more.
+        self.assertFalse(thread.is_alive())
+        self.assertIsNone(kept())
+        self.assertEqual(cache._kept, {})
+
+    def test_a_publication_by_another_process_in_each_scope(self):
+        for scope, collection in (('core', 'events'), ('evolution', 'repairs'), ('work', 'events')):
+            with self.subTest(scope):
+                before = self.warm()
+                row = {'source_id': 'new-' + scope, 'repair_id': 'new-' + scope, 'domain': 'library', 'kind': 'observation',
+                       'subject': 'Fictional', 'text': 'Published elsewhere', 'sources': [self.kept['source_id']]}
+                new_process(self.root, f'publish(root, {scope!r}, {collection!r}, {"new-" + scope!r}, {row!r})')
+                after = self.compare(before)
+                self.assertIn('Published elsewhere', json.dumps(after[f'state {scope} operator']))
+
+    def test_a_write_by_this_process_never_touches_what_is_kept(self):
+        before = self.warm()
+        digests = fingerprint()
+        shared = containers([value for value, _ in CACHE._kept.values()])
+        shared |= containers([value[2].__dict__['_reader_view'][1] for slot, (value, _) in CACHE._kept.items()
+                              if slot[:2] == ('state', 'core')])
+        store = PostgresStore(self.root)
+        handed = []
+
+        def spoil(state, _):
+            handed.append(state)
+            self.assertFalse(containers(state) & shared)
+            for rows in state.values():
+                for row in rows.values() if isinstance(rows, dict) else ():
+                    if isinstance(row, dict):
+                        row['spoiled'] = True
+            raise ValueError('Fictional refusal')
+        with self.assertRaises(ValueError):
+            store.transact(self.op(), {'fixture': 'spoil'}, None, spoil)
+        self.assertEqual(len(handed), 1)
+        self.assertEqual(fingerprint(), digests)
+        with self.assertRaisesRegex(PermissionError, 'read-only request scope'):
+            request(lambda: store.transact(self.op(), {'fixture': 'spoil'}, None, spoil))
+        self.record('observation', [self.kept['source_id']], 'Saved by this very process')
+        after = self.compare(before)
+        self.assertIn('Saved by this very process', json.dumps(after['state core operator']))
+
+    def test_a_write_s_evidence_checks_do_not_use_it(self):
+        self.warm()
+        attempt = request_metrics.Attempt('fixture')
+        token = request_metrics.CURRENT.set(attempt)
+        try:
+            self.agent.capture_claim(self.op(), 'library', 'Atlas second', 'loan', test_withdrawn_support.VALUE, [self.kept],
+                                     self.rev())
+        finally:
+            request_metrics.CURRENT.reset(token)
+        self.assertGreater(attempt.counts['state_loads'], 0)
+        self.assertFalse([name for name in attempt.counts if name.startswith('snapshot_cache')])
+
+    def test_a_publication_in_the_middle_of_a_read(self):
+        for started_warm in (True, False):
+            with self.subTest(warm=started_warm):
+                CACHE.clear()
+                before = self.warm()
+                if not started_warm:
+                    CACHE.clear()
+                core, name = PostgresStore(self.root, role='reader'), f'mid-read-{started_warm}'
+
+                def read():
+                    first = canonical(loaded(core))
+                    new_process(self.root, f"publish(root, 'core', 'events', {name!r}, "
+                                f"{{'source_id': {name!r}, 'domain': 'library', 'kind': 'observation', 'subject': 'Mid read', "
+                                f"'text': 'Mid read', 'sources': [{self.kept['source_id']!r}]}})")
+                    # Another request of this process sees the publication while this one is still running.
+                    other = {}
+                    thread = threading.Thread(target=lambda: other.update(found=request(core.read)[0][1]))
+                    thread.start()
+                    thread.join()
+                    self.assertIn(name, other['found']['events'])
+                    return first, canonical(loaded(core)), canonical(loaded(core.sibling('work')))
+                (first, second, work), _ = request(read)
+                self.assertEqual((first, second), (before['state core reader'],) * 2)
+                self.assertEqual(work, before['state work reader'])
+                self.compare(before)
+
+    def test_a_workspace_recreated_under_the_same_name(self):
+        before = self.warm()
+        self.erase()
+        PostgresStore.initialize(self.root, self.core.store.dsn, self.core.store.workspace, dsn_env='GIZMO_TEST_PG_DSN')
+        after = self.compare(before)
+        self.assertEqual(after['state core operator'][1], {})
+
+    def erase(self):
+        store = self.core.store
+        with store._connect() as conn:
+            conn.execute('SET CONSTRAINTS ALL DEFERRED')
+            for table in reversed(postgres_admin.TABLES):
+                conn.execute(f'DELETE FROM gizmo_pg_{table} WHERE workspace=%s', (store.workspace,))
+
+    def test_an_older_backup_restored_under_the_same_name(self):
+        store = self.core.store
+        folder = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, folder)
+        older = self.warm()
+        postgres_admin.backup(store, folder / 'backup')
+        self.withdraw(self.gone)
+        before = self.warm()
+        self.erase()
+        postgres_admin.restore(folder / 'backup', folder / 'restored', store.dsn, store.workspace, dsn_env='GIZMO_TEST_PG_DSN')
+        after = self.compare(before)
+        self.assertEqual(after, canonical(older))
+        # The restored rows carry the seq and revisions kept before; restrictions reapplied by hand must still show.
+        raw_sql(store, 'UPDATE gizmo_pg_sources SET withdrawn=true WHERE workspace=%s AND source_id=%s',
+                store.workspace, self.gone['source_id'])
+        self.compare(after)
+
+    def test_direct_sql_on_the_source_table_is_noticed(self):
+        store, source = self.core.store, self.gone['source_id']
+        for name, statement in (
+                ('narrow', "UPDATE gizmo_pg_sources SET allowed_roles='{operator}' WHERE workspace=%s AND source_id=%s"),
+                ('withdraw', 'UPDATE gizmo_pg_sources SET withdrawn=true WHERE workspace=%s AND source_id=%s'),
+                ('delete', 'DELETE FROM gizmo_pg_sources WHERE workspace=%s AND source_id=%s')):
+            with self.subTest(name):
+                before = self.warm()
+                raw_sql(store, statement, store.workspace, source)
+                self.compare(before)
+
+    def test_an_incompatible_schema_or_missing_workspace_is_refused_as_before(self):
+        self.warm()
+        store = self.core.store
+        with patch.object(postgres_store.PostgresStore, '_snapshot_identity', lambda _: (None, 0)), \
+                patch.object(postgres_store.PostgresStore, '_load_uncached', side_effect=ValueError('refused')):
+            with self.assertRaisesRegex(ValueError, 'refused'):
+                request(store.read)
+        self.erase()
+        with self.assertRaisesRegex(ValueError, 'not initialized'):
+            request(store.read)
+        with patch.object(store, 'dsn', 'host=/nonexistent dbname=none'):
+            with self.assertRaises(ConnectionError):
+                request(store.read)
+
+    def test_the_switch_and_the_limit_leave_every_read_as_it_was(self):
+        warm = self.warm()
+        for value in ('off', '0.001'):
+            with self.subTest(value), patch.dict(os.environ, GIZMO_SNAPSHOT_CACHE_MB=value):
+                CACHE.clear()
+                found, counts = answers(self.root, self.queries)
+                self.assertEqual(found, warm)
+                self.assertEqual(counts['snapshot_cache_hits'], 0)
+                self.assertFalse([slot for slot in CACHE._kept if slot[0] == 'state'])
+
+
+class SharingTests(Fixture, unittest.TestCase):
+    def test_no_read_tool_changes_what_is_kept(self):
+        """Every read tool a server offers: a new one fails here until it is added."""
+        head, rev = self.head, self.rev
+        image = self.core.capture_image(operation_id=self.op(), expected_revision=head(), mime_type='image/png',
+                                        data_base64=inline(fixture_image()), source_url='https://example.invalid/image',
+                                        source_revision='fixture-r1', captured='2026-12-05', author='Fictional archive')
+        capture = self.op()
+        self.core.capture_entity(capture, 'Robin Fixture', [self.kept['source_id']], head(), kind='person')
+        batch = self.agent.enqueue_evolution_batch(self.op(), 'library', [
+            {'work_type': 'claim-extract', 'sources': [self.gone]}], rev())['result']
+        self.withdraw(self.save('Fictional note C.'))
+        source = {'source_id': self.kept['source_id'], 'revision': self.kept['revision']}
+        import uploads
+        uploads.Links(self.core.store)
+        reads = {
+            'discover': [{'task': 'plan a fictional day'}, {'task': 'loans', 'domain': 'library'}],
+            'get_context': [{'query': q} for q in (*self.queries, 'Robin', self.claimed)] + [{'query': 'Atlas', 'domain': 'library'}],
+            'list_tasks': [{}, {'status': 'completed'}], 'find_tasks': [{'query': 'errand'}], 'resolve_entity': [{'query': 'Robin'}],
+            'identity_questions': [{'status': 'all'}], 'get_capture_receipt': [{'operation_id': capture}],
+            'find_input_captures': [{'source_url': 'https://example.invalid/image'}],
+            'get_image_original': [{'source_id': image['result']['source_id']}],
+            'get_input_passage': [{**source, 'start_line': 1, 'end_line': 1}, {**source, 'start_line': 1, 'end_line': 1, 'historical': True}],
+            'get_capture_skill': [{}], 'get_upload': [{}], 'get_backend_identity': [{}],
+            'discover_evolution': [{}, {'include_details': False}],
+            'query_domain': [{'domain': 'library'}, {'domain': 'library', 'query': 'Atlas', 'evidence_format': 'compact_v1',
+                                                     'include_contract': True, 'include_history': True}],
+            'get_evolution_worker_skill': [{}], 'list_claim_repairs': [{}],
+            'get_evolution_batch': [{'domain': 'library', 'batch_id': batch['batch_id']}],
+            'get_extraction_coverage': [{'work_id': batch['root_work_ids'][0]}], 'get_claim_history': [{'claim_id': self.claimed}]}
+        worker = {'list_evolution_work': [{}], 'get_evolution_worker_skill': [{}], 'get_backend_identity': [{}]}
+        coordinator = Coordinator(self.root, 'fixture-worker')
+        coordinator.enqueue('fixture-job', self.kept['source_id'], self.kept['revision'], 'Fictional note B.')
+        claimed = coordinator.claim_work(self.op(), 'fixture-job')['result']
+        servers = [(gateway.build_server(self.root, True, True), reads), (gateway.build_server(self.root, False, False), reads),
+                   (gateway.build_server(self.root, False, False, evolution_worker_id='fixture-proposer'), worker),
+                   (gateway.build_server(self.root, False, False, worker_id='fixture-worker'), 
+                    {'list_work': [{}], 'get_backend_identity': [{}],
+                     'get_work_context': [{'work_id': 'fixture-job', 'attempt': claimed['attempt']}]})]
+        worker['get_evolution_work'] = [self.agent_lease()]
+        self.warm()
+        before = fingerprint()
+        for server, calls in servers:
+            offered = {name for name, tool in server._tool_manager._tools.items() if tool.annotations.readOnlyHint}
+            self.assertEqual(offered, set(calls))
+            for name, variants in calls.items():
+                for arguments in variants:
+                    with self.subTest(tool=name, arguments=arguments), contextlib.redirect_stderr(io.StringIO()):
+                        asyncio.run(server.call_tool(name, arguments))
+                        self.assertEqual(fingerprint(), before)
+
+    def agent_lease(self):
+        worker = Evolution(self.root, writable=True, worker_id='fixture-proposer')
+        work_id = worker.list_evolution_work()['eligible'][0]['work_id']
+        return {'work_id': work_id, 'attempt': worker.claim_evolution_work(self.op(), work_id)['result']['attempt']}
+
+    def test_the_fingerprint_catches_an_edit_in_place(self):
+        self.warm()
+        store = PostgresStore(self.root)
+        edits = {'row': lambda state: state['events'][self.only].update(text='Edited'),
+                 'collection': lambda state: state['events'].pop(self.only),
+                 'view': lambda state: withdrawn_support.reader_view(state)['events'].pop(self.partly),
+                 'receipt': lambda state: next(iter(store._load()[3].values())).update(edited=True)}
+        for name, edit in edits.items():
+            with self.subTest(name):
+                before = fingerprint()
+                request(lambda: edit(store.read()[1]))
+                self.assertNotEqual(fingerprint(), before)
+
+    def test_each_request_has_its_own_snapshot(self):
+        self.warm()
+        store = PostgresStore(self.root)
+
+        def read():
+            state = store.read()[1]
+            view = withdrawn_support.reader_view(state)
+            for snapshot in (state, view):
+                snapshot.write_bytes('fixture/private.md', b'one request only')
+                snapshot['added'] = {}
+                snapshot.receipt_edits['one'] = None
+                snapshot.paths('inputs')
+            return state, view
+        (state, view), _ = request(read)
+        (next_state, next_view), _ = request(lambda: (store.read()[1], withdrawn_support.reader_view(store.read()[1])))
+        self.assertIsNot(state, next_state)
+        self.assertIsNot(view, next_view)
+        self.assertIs(state['events'], next_state['events'])  # The rows themselves are shared.
+        for snapshot in (next_state, next_view, CACHE._kept[('state', 'core', 'operator')][0][2]):
+            self.assertEqual((snapshot._changes, snapshot.receipt_edits, snapshot._partial_files, snapshot._partial_prefixes),
+                             ({}, {}, {}, {}))
+            self.assertNotIn('added', snapshot)
+        self.assertIs(next_view._store, store)
+
+    def test_a_warm_read_asks_the_database_only_whether_anything_changed(self):
+        self.warm()
+        _, counts = request(PostgresStore(self.root).read)
+        self.assertEqual((counts['snapshot_cache_hits'], counts['state_loads'], counts['read_snapshots']), (1, 0, 1))
+        self.assertEqual(counts['postgres_queries'], 4)  # Three settings and the snapshot's identity.
+
+    def test_threads_of_one_process_read_their_own_role_and_snapshot(self):
+        """serve-http: one process, many requests, several roles, while another writes."""
+        stop, errors, hits = threading.Event(), [], []
+
+        def reader(role, scope):
+            store = PostgresStore(self.root, scope, role=role)
+
+            def read():
+                kept = canonical(loaded(store))
+                revision, _, state, receipts = store._load_uncached()  # The same transaction, read again in full.
+                self.assertEqual(kept[:5], canonical([revision, state, state.seq, state.withheld_records, receipts]))
+            try:
+                while not stop.is_set():
+                    hits.append(request(read)[1]['snapshot_cache_hits'])
+            except BaseException as error:
+                errors.append(error)
+        threads = [threading.Thread(target=reader, args=(role, scope)) for role in ROLES for scope in ('core', 'work')]
+        for thread in threads:
+            thread.start()
+        try:
+            for n in range(6):
+                source = self.save(f'Fictional note {n}.')
+                if n % 2:
+                    self.withdraw(source)
+                time.sleep(.1)
+        finally:
+            stop.set()
+            for thread in threads:
+                thread.join()
+        if errors:
+            raise errors[0]
+        self.assertGreater(sum(hits), 0)
+        self.compare()
+
+
+if __name__ == '__main__':
+    unittest.main()

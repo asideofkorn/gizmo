@@ -17,6 +17,8 @@ import threading
 import traceback
 from pathlib import Path
 
+import snapshot_cache
+
 
 def peer_uid(conn):
     """The connecting process's uid: getpeereid on macOS/BSD, SO_PEERCRED on Linux."""
@@ -65,6 +67,8 @@ def bind(path):
 
 def serve(path, run_child, log=lambda event: None):
     """Accept connections until SIGTERM/SIGINT; run_child() serves one connection on fds 0 and 1."""
+    # Keeping a loaded state starts a thread, and this process must fork from a single one: only children keep any.
+    snapshot_cache.CACHE.suspend()
     listener = bind(path)
     identity = os.stat(path).st_ino
     children = set()
@@ -105,6 +109,7 @@ def serve(path, run_child, log=lambda event: None):
             if pid == 0:
                 code = 0
                 try:
+                    snapshot_cache.CACHE.resume()
                     listener.close()
                     for number in (signal.SIGCHLD, signal.SIGTERM, signal.SIGINT):
                         signal.signal(number, signal.SIG_DFL)

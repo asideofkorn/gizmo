@@ -1,7 +1,11 @@
 """Read-only, request-local memoization and one consistent view per request.
 
-No cache survives a call. Keys include the resolved workspace and immutable
-revisions. A PostgreSQL store reads every query of the request through one
+Nothing kept here survives a call. Keys include the resolved workspace and immutable
+revisions. One thing outlives a call elsewhere: a PostgreSQL store may keep the
+loaded state and access sets of a database snapshot in the process
+(snapshot_cache) and serve them to a later read request, only after that request's
+own transaction shows the database is unchanged; the values are then those of its
+own snapshot. File contents, checked evidence and answers are never kept. A PostgreSQL store reads every query of the request through one
 read-only repeatable-read transaction, so the request sees the database as it
 was when its first query ran: a publication committed meanwhile neither blocks
 nor fails the read, and the next request sees it. A git store has no such
@@ -25,11 +29,13 @@ MAX_BYTES = 32 * 1024 * 1024
 # Always kept, unsized: a request asks for these on nearly every check, and there are only a few of each (one per
 # scope, role or tip). Skipping the loaded state for its size reloaded the workspace on every read, hundreds of
 # times a request, while the request held the object anyway. Everything else is per file or per claim and bounded.
-PINNED = frozenset({'state', 'authorization', 'restricted', 'path_bindings', 'postgres_permission_epoch', 'lineage'})
+PINNED = frozenset({'state', 'authorization', 'restricted', 'path_bindings', 'postgres_permission_epoch', 'lineage',
+                    'snapshot_identity'})
 
 
 class Session:
-    def __init__(self):
+    def __init__(self, reuse=False):
+        self.reuse = reuse  # Only a read request may use what the process kept (snapshot_cache), never a write's checks.
         self.cache = {}
         self.guards = {}
         self.bytes = 0
@@ -72,7 +78,7 @@ def scope(enabled=True):
     if not enabled or CURRENT.get() is not None:
         yield
         return
-    session = Session()
+    session = Session(reuse=True)
     token = CURRENT.set(session)
     try:
         yield
