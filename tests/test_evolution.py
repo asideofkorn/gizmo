@@ -88,6 +88,32 @@ class EvolutionTests(unittest.TestCase):
         self.process({'candidate_id': candidate})
         return candidate
 
+    def test_reads_past_the_cache_budget_load_each_scope_once(self):
+        """The loaded state outgrowing the byte budget must not reload the workspace on every check."""
+        import read_session
+        import request_metrics
+        self.boot()
+        for n in range(4): self.claim('employer', f'Example Labs {n}')
+        def measure(read, **limits):
+            attempt = request_metrics.Attempt('fixture'); token = request_metrics.CURRENT.set(attempt)
+            try:
+                with patch.multiple(read_session, **{'MAX_BYTES': read_session.MAX_BYTES, **limits}), read_session.scope():
+                    return read(), attempt.counts
+            finally: request_metrics.CURRENT.reset(token)
+        for name, read in (('query_domain', lambda: self.e.query_domain('people')),
+                           ('get_context', lambda: self.core.get_context('Example Labs'))):
+            answer, normal = measure(read)
+            self.assertEqual(normal['state_loads'], 2, name)  # Core and evolution
+            self.assertGreater(normal['state_reads'], 2, name)
+            for limits in ({'MAX_BYTES': 1}, {'MAX_ENTRIES': 0}):
+                with self.subTest(name, **limits):
+                    same, counts = measure(read, **limits)
+                    self.assertEqual(same, answer)
+                    self.assertGreater(counts['cache_budget_skips'], 0)  # evidence and files are still bounded
+                    for category in read_session.PINNED:
+                        self.assertEqual(counts[category + '_cache_misses'], normal[category + '_cache_misses'], category)
+                    self.assertEqual(counts['state_loads'], 2)
+
     def test_nullable_and_bounded_lists_survive_review_correction_and_rollback(self):
         self.boot(); original=self.claim('employer','Example Labs')
         value={'organization':'Sample Studio','assigned_owner':None,'labels':['reported','question']}

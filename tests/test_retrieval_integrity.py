@@ -65,6 +65,23 @@ class RetrievalIntegrityTests(unittest.TestCase):
                 self.assertNotIn('marker',self.core.store.read()[1])
         with read_session.scope():self.assertEqual(self.core.store.read()[1]['marker'],'new')
 
+    def test_only_pinned_entries_escape_the_cache_limits(self):
+        import read_session
+        with patch.multiple(read_session,MAX_BYTES=1000,MAX_ENTRIES=8),read_session.scope():
+            session=read_session.CURRENT.get()
+            state={'rows':['x'*5000]}
+            self.assertIs(read_session.memo('state','core',lambda:state),state)
+            self.assertIs(read_session.memo('state','core',lambda:self.fail('reloaded')),state)
+            self.assertEqual(session.bytes,0)  # the state leaves the whole budget to the bounded entries
+            for n in range(4):read_session.memo('blob',n,lambda:b'y'*400)
+            self.assertEqual(sum(key[0]=='blob' for key in session.cache),2)
+            self.assertLessEqual(session.bytes,1000)
+            for n in range(20):read_session.memo('source',n,lambda:1,clone=True)
+            self.assertEqual(len(session.cache),8)
+            read_session.memo('authorization','reader',lambda:frozenset())
+            self.assertIn(('authorization','reader'),session.cache)
+        self.assertIsNone(read_session.CURRENT.get())
+
     def test_workspace_isolation_and_no_persistent_index_authority(self):
         import read_session
         with TemporaryDirectory() as folder:
