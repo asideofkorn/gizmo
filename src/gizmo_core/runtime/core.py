@@ -192,6 +192,15 @@ def _upload_salt(upload):
     return {"upload_salt": upload["salt"]} if upload and upload.get("salt") else {}
 
 
+def _refuse_taken(state, op):
+    """An operation ID becomes its new record's ID, so it may not be one that something else already has. Runs only
+    for a new operation: a retry is answered from its receipt first."""
+    if any(op in (state.get(name) or {}) for name in ("inputs", "events", "personal_tasks", "entities", "proposals", "uploads",
+                                                      "source_registry", "withdrawn_inputs", "withdrawn_records")) \
+            or op in withdrawn_support.stubs(state):
+        raise ValueError("This operation_id is already the ID of a saved record. Use a new, opaque operation ID.")
+
+
 def _refuse_affected(state, record_id, done):
     """A write must neither return the content reads withhold nor carry it forward under the remaining sources, as
     if those were what it rested on (withdrawn_support)."""
@@ -1734,6 +1743,7 @@ class Core(UploadTools):
             row["domain_status"] = "provisional"
 
         def apply(state, rev):
+            _refuse_taken(state, op)
             self._check_sources(state, rev, sources, domain)
             entity_domain.validate_links(state, details.get("entities"), details.get("relations"))
             if domain == "recipes":
@@ -2007,6 +2017,7 @@ class Core(UploadTools):
 
         def apply(state, rev):
             events = state.get("events", {})
+            _refuse_taken(state, operation_id)
             if record_id in state.get("withdrawn_records", {}):
                 raise ValueError("This record was withdrawn.")
             old = events.get(record_id)
@@ -2120,6 +2131,7 @@ class Core(UploadTools):
                              "withdraw_input.")
         module = inventory_domain if domains[action] == "inventory" else recipe_domain
         def apply(state, rev):
+            _refuse_taken(state, operation_id)
             preview = module.preview(state, rev, action, arguments)
             proposal = {"proposal_id": operation_id, "domain": domains[action], "action": action,
                         "arguments": arguments, "preview": preview, "base_revision": rev, "approval": "proposed"}

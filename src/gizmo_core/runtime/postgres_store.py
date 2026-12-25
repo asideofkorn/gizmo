@@ -414,18 +414,24 @@ class PostgresStore:
             return {}
         # The same dependency walk and fixed point as the reader's view, over every collection, seeded with what
         # this role may not read: anything that reaches a restricted source, by any edge, stays out entirely.
-        deps = {key: _dependencies(row) - {key} for collection in COLLECTIONS if not collection.startswith('withdrawn_')
-                and isinstance(raw.get(collection), dict) for key, row in raw[collection].items()}
+        # Two collections can hold one ID (withdrawn_support._records): it rests on what each of them cites.
+        deps = {}
+        for collection in COLLECTIONS:
+            if not collection.startswith('withdrawn_') and isinstance(raw.get(collection), dict):
+                for key, row in raw[collection].items():
+                    deps.setdefault(key, set()).update(_dependencies(row))
         blocked = set(restricted)
         while True:
             following = blocked | {key for key, found in deps.items() if found & blocked}
             if following == blocked:
                 break
             blocked = following
-        return {key: withdrawn_support.stub(collection, key, row)
-                for collection in withdrawn_support.DERIVED
-                for key, row in (raw.get(collection) or {}).items()
-                if key not in (filtered.get(collection) or {}) and key not in blocked}
+        held = {}
+        for collection in withdrawn_support.DERIVED:
+            for key, row in (raw.get(collection) or {}).items():
+                if key not in (filtered.get(collection) or {}) and key not in blocked:
+                    withdrawn_support.hold(held, collection, key, row)
+        return held
 
     def _path_bindings(self, conn):
         return read_session.memo('path_bindings', (str(self.root),self.workspace), lambda: self._path_bindings_uncached(conn))

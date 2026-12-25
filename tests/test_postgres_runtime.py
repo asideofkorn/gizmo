@@ -275,6 +275,28 @@ class PostgresWithdrawalRoleTests(PostgreSQLFixture, test_withdrawn_support.Fixt
         self.assertNotIn(second, json.dumps(Core(self.root).get_context(second)))
 
 
+    def test_a_record_sharing_an_id_with_something_private_stays_out(self):
+        """Every collection's citations count for an ID, whichever collection comes last."""
+        from core import Core
+        for shares in ('entity', 'input'):
+            with self.subTest(shares):
+                private, gone = self.save(f'Fictional private note, {shares}.'), self.save(f'Fictional public note, {shares}.')
+                shared = private['source_id'] if shares == 'input' else self.core.capture_entity(
+                    self.op(), 'Fictional Place', [private['source_id']], self.head())['result']['entity_id']
+                self.assertEqual(test_withdrawn_support.SharedIdTests.save_under(self, shared, [gone['source_id']]), shared)
+                citing = self.record('observation', [shared])
+                self.restrict(private)
+                self.withdraw(gone)
+                reader = Core(self.root)
+                everything = json.dumps([reader.get_context(query) for query in (shared, citing, gone['source_id'], 'Atlas')])
+                for hidden in (shared, citing):
+                    self.assertNotIn(hidden, everything)
+                self.assertEqual(reader.store.read()[1].withheld_records, {})
+                # The operator, who could read the private note, still sees what the withdrawal reached.
+                for record in (shared, citing):
+                    self.assertTrue(any(row.get('affected_by_withdrawal') for row in self.found(record)), record)
+
+
 class RestrictedAfterWithdrawalTests(unittest.TestCase):
     """The first review probe of this change, against the store's own functions with a fake connection."""
 

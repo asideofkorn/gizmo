@@ -82,6 +82,9 @@ what it cited, on both stores. Nothing is stored, so a withdrawal shows at once 
 - **Chains.** A cited record counts as withdrawn when it was withdrawn itself or when everything it rests on is,
   and as partly withdrawn (`partly_withdrawn_sources`) when its own support is. So a record citing a record that
   cites a withdrawn input is reached too.
+- **Shared IDs.** An operation ID becomes its record's ID, and a save refuses one that a saved record already has.
+  In a workspace that holds two records under one ID from before that check, every record under the ID counts:
+  what cites it is reached when any of them is.
 - **Records** (observations, decisions, feedback, outcomes, improvement proposals) **and saved tasks.**
   `get_context` lists an affected record or task with `affected_by_withdrawal: true`, its `support`, its ID, kind,
   domain and citations, and `content_withheld: true`: its text may quote what was withdrawn, so it is not served,
