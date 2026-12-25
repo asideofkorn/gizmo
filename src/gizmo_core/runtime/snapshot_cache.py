@@ -6,8 +6,10 @@ source IDs and path bindings. Never file contents, checked evidence, answers, er
 
 It is not an authority. Every request first reads the snapshot's identity in its own read-only repeatable-read
 transaction (PostgresStore._snapshot_identity) and gets kept values only when the identity is equal, so all of them
-belong to the database snapshot the request reads. The first request to see another identity drops everything kept
-under the old one, whatever its scope or role. A database that can't be reached fails the read as before.
+belong to the database snapshot the request reads. The first request to see another identity either brings everything
+kept up to its own snapshot, when only plain additions and changes were published since (snapshot_changes), or drops
+all of it, whatever its scope or role: nothing kept ever mixes two snapshots. What was loaded RELOAD_SECONDS ago is
+dropped rather than brought up again. A database that can't be reached fails the read as before.
 
 Callers share what they get and must not change it. Each request gets its own snapshot shell around it
 (PostgresStore._load), and tests/test_snapshot_cache.py fingerprints what is kept around every read tool.
@@ -22,6 +24,7 @@ import threading
 import time
 
 IDLE_SECONDS = 120
+RELOAD_SECONDS = 600
 DEFAULT_MB = 256
 # Python objects take about four times their marshalled size (measured on fictional workspaces of 10 and 110 MB).
 OBJECT_FACTOR = 4
@@ -49,6 +52,7 @@ class SnapshotCache:
         self._kept = {}
         self._bytes = 0
         self._used = 0.0
+        self._loaded = 0.0  # when the oldest value kept was read in full
         self._cleared = 0
 
     def _drop(self):
@@ -72,6 +76,27 @@ class SnapshotCache:
             found = self._kept.get(slot)
             return found[:1] if found else None
 
+    def held(self, identity, generation):
+        """(their identity, {slot: (value, size)}) kept from another snapshot and still fit to be brought up to
+        identity, or None. The values are shared: make new ones, change none."""
+        with self._lock:
+            if (not self._kept or self._identity == identity or generation != self._cleared
+                    or time.monotonic() - self._loaded >= RELOAD_SECONDS):
+                return None
+            return self._identity, dict(self._kept)
+
+    def advance(self, old, identity, kept, generation):
+        """Replace everything kept for old with kept, {slot: (value, size)} for identity, unless something else
+        happened to the cache meanwhile or it no longer fits."""
+        with self._lock:
+            size = sum(size for _, size in kept.values())
+            if self.suspended or generation != self._cleared or self._identity != old or size > limit_bytes() \
+                    or kept.keys() != self._kept.keys():
+                return False
+            self._identity, self._kept, self._bytes = identity, kept, size
+            self._used = time.monotonic()
+            return True
+
     def put(self, identity, slot, value, size, generation):
         """Keep value unless it doesn't fit, the cache was cleared since generation, or no thread can expire it."""
         with self._lock:
@@ -89,6 +114,8 @@ class SnapshotCache:
                 except RuntimeError:
                     return False
                 self._thread = thread
+            if not self._kept:
+                self._loaded = time.monotonic()
             self._identity = identity
             self._kept[slot] = (value, size)
             self._bytes = held + size

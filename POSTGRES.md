@@ -181,8 +181,15 @@ it for the next read when nothing changed (`snapshot_cache.py`).
   transaction, for the workspace's sequence number, the revisions of all three scopes,
   the database's identity and the row versions of the source table. What was kept is
   used only if all of them are the same, so a save, a withdrawal, a role change or a
-  purge by any process shows on the next read. If anything differs, everything kept
-  is dropped first. If the database can't be reached, the read fails as before.
+  purge by any process shows on the next read. If the database can't be reached, the
+  read fails as before.
+- **When something changed.** If every publication since was a plain addition or change,
+  the read fetches only those rows and brings everything kept up to its own snapshot
+  (`snapshot_changes.py`). Anything else drops everything kept, and the read loads the
+  workspace again: a withdrawal or removal, a purge, a restricted or changed source, a
+  row that is or cites something the role may not see, `seq` moved by hand, a restored
+  history, or more than 200 publications or 2,000 rows. What was loaded in full 10
+  minutes ago is never brought up again, only dropped.
 - **How long.** Everything is dropped 120 seconds after the last read that used it, by
   a timer that also runs in an idle process. The parent of `serve-socket` keeps nothing.
 - **Erasure.** `purge-withdrawn` empties its own process at once. Another process that
@@ -194,14 +201,15 @@ it for the next read when nothing changed (`snapshot_cache.py`).
   by an estimate of four times the data's size. A state that would pass the limit is
   loaded for every read, as before. `GIZMO_SNAPSHOT_CACHE_MB=0` turns all of this off.
 - **Metrics.** Request metrics count `snapshot_cache_hits` and `snapshot_cache_misses`
-  (loaded states used again, and loaded), and `snapshot_cache_skips` (loaded but not kept).
+  (loaded states used again, and loaded), `snapshot_cache_skips` (loaded but not kept) and
+  `snapshot_cache_advances` (reads that brought what was kept up to date by its changes).
 
 **Rule for direct SQL.** Gizmo's own code always moves the sequence number and a
 revision when it changes data. Hand-written SQL must do the same, or stop the servers
 first. A change to `gizmo_pg_sources` (withdrawing a source, narrowing its
 `allowed_roles`) is noticed at the next read without this. A change to
 `gizmo_pg_records`, `gizmo_pg_record_versions` or `gizmo_pg_receipts` is not: servers can
-go on showing the old rows until they are dropped. In the same transaction, run
+go on showing the old rows until they are dropped, also after later saves. In the same transaction, run
 `UPDATE gizmo_pg_workspaces SET seq=seq+1 WHERE workspace='...'`.
 
 ## Shared local server

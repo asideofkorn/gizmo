@@ -22,6 +22,7 @@ import read_session
 import request_metrics
 import search_terms
 import snapshot_cache
+import snapshot_changes
 import withdrawn_support
 from store import Conflict, Snapshot, _encode, _path, counted, since_filter, write_conflict
 
@@ -31,6 +32,10 @@ SCOPES = ('core', 'evolution', 'work')
 WRITE_ATTEMPTS = 24
 # Up to these, _denied_among asks for the few source rows it needs; past them it reads the table once instead.
 LOOKUP_IDS, LOOKUP_ROUNDS = 500, 8
+# What tells one set of source rows from another without reading them: how many, and which row versions.
+SOURCE_ROWS = "concat_ws(',',count(*),sum(xmin::text::bigint),max(xmin::text::bigint))"
+
+
 def _task_reads(payload, old):
     """The records a task edit or status change reads, or None when it reads more than this
     check can cover. Its outcome is the task row (the stored task), its visibility (a
@@ -143,14 +148,18 @@ def _redact(value,denied):
     return {key:_redact(item,denied) for key,item in value.items()}
 
 
+def _rows_bytes(rows):
+    try:
+        return snapshot_cache.OBJECT_FACTOR * sum(len(marshal.dumps(row,2)) for row in rows)
+    except ValueError:  # Nested too deeply to measure: too large to keep, never a failed read.
+        return float('inf')
+
+
 def _state_bytes(loaded):
     """About what a loaded state takes in memory: cheap next to loading it (some 3% of the time)."""
     _,_,state,receipts = loaded
     rows = [row for value in state.values() for row in (value.values() if isinstance(value,dict) else [value])]
-    try:
-        return snapshot_cache.OBJECT_FACTOR * sum(len(marshal.dumps(row,2)) for row in (*rows,*receipts.values()))
-    except ValueError:  # Nested too deeply to measure: too large to keep, never a failed read.
-        return float('inf')
+    return _rows_bytes([*rows,*receipts.values()]) + _set_bytes(state.hidden)
 
 
 def _set_bytes(ids):
@@ -176,6 +185,7 @@ class PostgresSnapshot(Snapshot):
     def __init__(self, store, revision, state, seq):
         super().__init__(store, revision, state)
         self.seq = seq
+        self.hidden = frozenset()  # Every ID the load left out for this role (_filter), for snapshot_changes.
         self._file_cache = None
         self._file_cache_token = None
         # Files fetched by prefix or explicit path before any full load. Same
@@ -619,7 +629,7 @@ class PostgresStore:
         session = read_session.CURRENT.get()
         if session is None or not session.reuse or not snapshot_cache.CACHE.enabled():
             return load()
-        identity,generation = read_session.memo('snapshot_identity', (self.dsn,self.workspace), self._snapshot_identity)
+        identity,generation = read_session.memo('snapshot_identity', (self.dsn,self.workspace), self._request_identity)
         if identity is None:
             return load()
         slot = (kind,scope,self.role)
@@ -632,6 +642,20 @@ class PostgresStore:
         if not snapshot_cache.CACHE.put(identity, slot, value, size(value), generation):
             request_metrics.count('snapshot_cache_skips')
         return value
+
+    def _request_identity(self):
+        """_snapshot_identity, after bringing what is kept from an earlier snapshot up to it when only plain additions
+        and changes were published since (snapshot_changes). Otherwise the cache drops it on the next get."""
+        identity,generation = self._snapshot_identity()
+        held = snapshot_cache.CACHE.held(identity,generation) if identity is not None else None
+        if held is not None:
+            old,kept = held
+            with self._connect() as conn:
+                changes = snapshot_changes.between(conn,self.workspace,old,identity,COLLECTIONS,SOURCE_ROWS)
+            advanced = changes.apply(kept,_rows_bytes) if changes is not None else None
+            if advanced is not None and snapshot_cache.CACHE.advance(old,identity,advanced,generation):
+                request_metrics.count('snapshot_cache_advances')
+        return identity,generation
 
     def _snapshot_identity(self):
         """(what identifies the database snapshot this request reads, the cache's generation when it opened), read in
@@ -649,7 +673,7 @@ class PostgresStore:
                 '(SELECT array_agg(version) FROM gizmo_pg_schema),'
                 '(SELECT seq FROM gizmo_pg_workspaces WHERE workspace=%(workspace)s),'
                 "(SELECT array_agg(scope||'='||revision ORDER BY scope) FROM gizmo_pg_scopes WHERE workspace=%(workspace)s),"
-                "(SELECT concat_ws(',',count(*),sum(xmin::text::bigint),max(xmin::text::bigint)) FROM gizmo_pg_sources "
+                f'(SELECT {SOURCE_ROWS} FROM gizmo_pg_sources '
                 'WHERE workspace=%(workspace)s)', {'workspace':self.workspace}).fetchone()
         if versions != [1] or seq is None or len(revisions or ()) != len(SCOPES):
             return None,generation  # The load itself says what is wrong.
@@ -677,12 +701,14 @@ class PostgresStore:
             # gaps and withhold dependent contracts, rather than silently losing
             # the candidate which supplies the authorization dependency. Public
             # Evolution reads revalidate every binding against current Core.
-            state, withheld = raw_state, {}
+            state, withheld, hidden = raw_state, {}, frozenset()
             if self.scope != 'evolution':
                 sources = functools.cache(lambda: self._source_access(conn))  # for this load only, and only if asked
                 denied = self._denied(conn, sources)
                 edges = _edges(raw_state) if denied else None
-                state = self._filter(raw_state, denied, edges)
+                if denied:
+                    hidden = frozenset(_reaching(denied,[(key,found) for (_,key),found in edges.items()]))
+                state = self._filter(raw_state, hidden, edges)
                 withheld = self._withheld(raw_state, state, self._restricted(conn, sources), edges)
             receipt_rows = conn.execute('SELECT operation_id,fingerprint,revision,parent,result,withdrawn_by FROM gizmo_pg_receipts '
                                        'WHERE workspace=%s AND scope=%s', (self.workspace,self.scope)).fetchall()
@@ -697,6 +723,7 @@ class PostgresStore:
         snapshot = PostgresSnapshot(self,revision,state,seq)
         # Never a state key: it is not a collection and must never be written back.
         snapshot.withheld_records = withheld
+        snapshot.hidden = hidden
         return revision, revision, snapshot, receipts
 
     @staticmethod

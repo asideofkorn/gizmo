@@ -10,6 +10,7 @@ import hashlib
 import io
 import json
 import os
+import random
 from pathlib import Path
 import re
 import shutil
@@ -32,6 +33,7 @@ from postgres_store import SCOPES, PostgresStore
 import read_session
 import request_metrics
 import snapshot_cache
+import snapshot_changes
 from snapshot_cache import CACHE, SnapshotCache
 from test_image_capture import fixture_image, inline
 from test_postgres_runtime import PostgreSQLFixture
@@ -312,8 +314,9 @@ class Fixture(PostgreSQLFixture, test_withdrawn_support.Fixture):
                          {('state', scope, role) for scope in SCOPES for role in ROLES})
         return found
 
-    def compare(self, before=None):
-        """This process, warm until now, answers exactly as a new one: at once, and again from what it keeps next."""
+    def compare(self, before=None, advanced=False):
+        """This process, warm until now, answers exactly as a new one: at once, and again from what it keeps next.
+        advanced: it read only what was published since, instead of loading everything again."""
         first, counts = answers(self.root, self.queries)
         again, kept = answers(self.root, self.queries)
         fresh = new_process(self.root, f'answers(root, {self.queries!r})[0]')
@@ -324,7 +327,11 @@ class Fixture(PostgreSQLFixture, test_withdrawn_support.Fixture):
                 self.assertEqual(again[name], fresh[name])
         self.assertEqual(kept['state_loads'], 0)
         if before is not None:
-            self.assertGreater(counts['state_loads'], 0)
+            if advanced:
+                self.assertEqual((counts['state_loads'], counts['snapshot_cache_advances']), (0, 1))
+            else:
+                self.assertGreater(counts['state_loads'], 0)
+                self.assertEqual(counts['snapshot_cache_advances'], 0)
             self.assertNotEqual(first, before)
         return fresh
 
@@ -420,7 +427,7 @@ class ChangeTests(Fixture, unittest.TestCase):
                 row = {'source_id': 'new-' + scope, 'repair_id': 'new-' + scope, 'domain': 'library', 'kind': 'observation',
                        'subject': 'Fictional', 'text': 'Published elsewhere', 'sources': [self.kept['source_id']]}
                 new_process(self.root, f'publish(root, {scope!r}, {collection!r}, {"new-" + scope!r}, {row!r})')
-                after = self.compare(before)
+                after = self.compare(before, advanced=True)
                 self.assertIn('Published elsewhere', json.dumps(after[f'state {scope} operator']))
 
     def test_a_write_by_this_process_never_touches_what_is_kept(self):
@@ -447,7 +454,7 @@ class ChangeTests(Fixture, unittest.TestCase):
         with self.assertRaisesRegex(PermissionError, 'read-only request scope'):
             request(lambda: store.transact(self.op(), {'fixture': 'spoil'}, None, spoil))
         self.record('observation', [self.kept['source_id']], 'Saved by this very process')
-        after = self.compare(before)
+        after = self.compare(before, advanced=True)
         self.assertIn('Saved by this very process', json.dumps(after['state core operator']))
 
     def test_a_write_s_evidence_checks_do_not_use_it(self):
@@ -486,7 +493,7 @@ class ChangeTests(Fixture, unittest.TestCase):
                 (first, second, work), _ = request(read)
                 self.assertEqual((first, second), (before['state core reader'],) * 2)
                 self.assertEqual(work, before['state work reader'])
-                self.compare(before)
+                self.compare()
 
     def test_a_workspace_recreated_under_the_same_name(self):
         before = self.warm()
@@ -686,6 +693,272 @@ class SharingTests(Fixture, unittest.TestCase):
         if errors:
             raise errors[0]
         self.assertGreater(sum(hits), 0)
+        self.compare()
+
+
+class AdvanceTests(Fixture, unittest.TestCase):
+    """What was kept is brought up to a later snapshot by its changes alone (snapshot_changes), or not at all."""
+    HISTORIES, STEPS = range(3), 40
+
+    def states(self):
+        """Every scope and role as a request sees it, and the metric counts of them all."""
+        found, counts = {}, request_metrics.Counter()
+        for scope in SCOPES:
+            for role in ROLES:
+                answer, counted = request(lambda: canonical(loaded(PostgresStore(self.root, scope, role=role))))
+                found[scope, role] = answer
+                counts.update(counted)
+        return found, counts
+
+    def check(self, advanced):
+        """The kept state equals a cold load; advanced says whether it had to get there without loading (None: either)."""
+        found, counts = self.states()
+        with patch.dict(os.environ, GIZMO_SNAPSHOT_CACHE_MB='0'):
+            cold, _ = self.states()
+        for name in cold:
+            self.assertEqual(found[name], cold[name], name)
+        if advanced is not None:
+            self.assertEqual((counts['state_loads'] == 0, counts['snapshot_cache_advances']), (advanced, int(advanced)))
+        return counts['snapshot_cache_advances']
+
+    def put(self, *rows, scope='core', files=()):
+        def apply(state, _):
+            for collection, key, row in rows:
+                state.setdefault(collection, {})[key] = row
+            for path in files:
+                state.write_bytes(path, b'Fictional bytes')
+            return {'sources': [key for _, key, _ in rows]}
+        name = self.op()
+        PostgresStore(self.root, scope).transact(name, {'fixture': name}, None, apply)
+
+    def test_each_plain_change_is_read_alone(self):
+        kept = self.kept['source_id']
+        steps = {
+            'input': lambda: self.save('Fictional note C.'), 'record': lambda: self.record('decision', [kept]),
+            'task': lambda: self.core.capture_task(self.op(), kept, self.kept['revision'], 'Fictional call', self.head()),
+            'entity': lambda: self.core.capture_entity(self.op(), 'Robin Fixture', [kept], self.head(), kind='person'),
+            'claim': lambda: self.agent.capture_claim(self.op(), 'library', 'Atlas third', 'loan',
+                                                      test_withdrawn_support.VALUE, [self.kept], self.rev()),
+            'several': lambda: [self.record('observation', [kept], f'Fictional {n}') for n in range(3)]}
+        self.states()
+        for name, step in steps.items():
+            with self.subTest(name):
+                step()
+                self.check(advanced=True)
+        task = next(iter(self.core.store.read()[1]['personal_tasks']))
+        self.core.set_task_status(self.op(), task, 'completed', self.head())
+        self.check(advanced=True)
+        self.withdraw(self.gone)  # The same with something withheld.
+        self.check(advanced=False)
+        for name, step in steps.items():
+            if name != 'entity':  # Saved already.
+                with self.subTest(name, withheld=True):
+                    step()
+                    self.check(advanced=True)
+
+    def test_an_advance_reads_a_bounded_number_of_rows_and_walks_only_what_changed(self):
+        self.withdraw(self.gone)
+        self.states()
+        self.record('observation', [self.kept['source_id']])
+        walked, walk = [], withdrawn_support.dependencies
+        with patch.object(withdrawn_support, 'dependencies', lambda row: walked.append(row) or walk(row)), \
+                patch.object(postgres_store, '_edges', side_effect=AssertionError('walked every row')), \
+                patch.object(postgres_store.PostgresStore, '_source_access', side_effect=AssertionError('read every source')):
+            _, counts = request(PostgresStore(self.root).read)
+        self.assertEqual((counts['state_loads'], counts['snapshot_cache_advances']), (0, 1))
+        self.assertEqual(counts['postgres_queries'], 9)  # The four of a warm read, and five for the changes.
+        self.assertEqual(len(walked), len(ROLES))  # The one new record, once for each kept Core state.
+
+    def test_anything_else_loads_everything_again(self):
+        self.withdraw(self.gone)
+        store, gone, kept = self.core.store, self.gone['source_id'], self.kept['source_id']
+        workspace = store.workspace
+        note = {'domain': 'library', 'kind': 'observation', 'subject': 'Fictional', 'text': SECRET}
+
+        def with_sql(statement, *values):
+            def step():
+                self.put(('events', self.op(), {**note, 'sources': [kept]}))
+                raw_sql(store, statement, *values)
+            return step
+        steps = {
+            'a record citing a withdrawn source': lambda: self.put(('events', 'on-gone', {**note, 'sources': [gone]})),
+            'a record citing a withheld record': lambda: self.put(('events', 'on-only', {**note, 'sources': [self.only]})),
+            'a withheld record that no longer cites it':
+                lambda: self.put(('events', 'on-gone', {**note, 'sources': [kept]})),
+            'the same in another scope': lambda: self.put(('events', 'work-note', {**note, 'sources': [kept]}), scope='work'),
+            'a removed record': lambda: store.transact(self.op(), {'fixture': 'remove'}, None,
+                                                       lambda state, _: {'gone': bool(state['events'].pop('on-gone'))}),
+            'a field of the whole scope': lambda: store.transact(self.op(), {'fixture': 'field'}, None,
+                                                                 lambda state, _: state.update(fixture_field=1) or {}),
+            'a restricted new source': lambda: self.put(
+                ('source_registry', 'src-narrow', {'source_id': 'src-narrow', 'path': 'archive/narrow.txt',
+                                                   'allowed_roles': ['operator']}), files=['archive/narrow.txt']),
+            'a changed source': lambda: self.put(
+                ('source_registry', 'src-narrow', {'source_id': 'src-narrow', 'path': 'archive/narrow.txt', 'note': 'Changed',
+                                                   'allowed_roles': ['operator']})),
+            'a withdrawal among plain changes': lambda: (self.record('observation', [kept]), self.withdraw(self.save('Fictional D.')),
+                                                         self.record('observation', [kept])),
+            'a purge': lambda: new_process(self.root, 'Core(root, writable=True).store.purge_withdrawn()'),
+            'seq moved by hand': with_sql('UPDATE gizmo_pg_workspaces SET seq=seq+1 WHERE workspace=%s', workspace),
+            'a source narrowed by hand': with_sql(
+                "UPDATE gizmo_pg_sources SET allowed_roles='{operator}' WHERE workspace=%s AND source_id=%s", workspace, kept),
+            'a source withdrawn by hand': with_sql(
+                'UPDATE gizmo_pg_sources SET withdrawn=true WHERE workspace=%s AND source_id=%s', workspace, kept),
+            'more rows than are worth it': lambda: self.put(
+                *(('entities', f'entity-{n}', {'label': f'Fictional {n}'}) for n in range(snapshot_changes.MAX_ROWS + 1)))}
+        self.states()
+        for name, step in steps.items():
+            with self.subTest(name):
+                step()
+                self.check(advanced=False)
+
+    def test_another_history_that_reaches_the_same_numbers(self):
+        store = self.core.store
+        folder = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, folder)
+        postgres_admin.backup(store, folder / 'backup')
+        self.record('observation', [self.kept['source_id']], 'Only in the first history')
+        self.states()
+        ChangeTests.erase(self)
+        postgres_admin.restore(folder / 'backup', folder / 'restored', store.dsn, store.workspace, dsn_env='GIZMO_TEST_PG_DSN')
+        for n in range(2):
+            self.record('observation', [self.kept['source_id']], f'Only in the second history {n}')
+        self.check(advanced=False)
+
+    def test_what_is_kept_is_loaded_in_full_again_after_a_while(self):
+        self.states()
+        with patch.object(snapshot_cache, 'RELOAD_SECONDS', 0):
+            self.record('observation', [self.kept['source_id']])
+            self.check(advanced=False)
+        self.record('observation', [self.kept['source_id']])
+        self.check(advanced=True)
+
+    def test_an_advance_that_no_longer_fits_or_was_cleared_keeps_nothing_old(self):
+        self.states()
+        self.record('observation', [self.kept['source_id']])
+        with patch.object(snapshot_cache, 'limit_bytes', lambda: 1):
+            _, counts = request(PostgresStore(self.root).read)
+        self.assertEqual((counts['snapshot_cache_advances'], counts['state_loads'], CACHE._kept), (0, 1, {}))
+        self.states()
+        self.record('observation', [self.kept['source_id']])
+        between = snapshot_changes.between
+        with patch.object(snapshot_changes, 'between', lambda *a: (between(*a), CACHE.clear())[0]):  # A purge meanwhile.
+            _, counts = request(PostgresStore(self.root).read)
+        self.assertEqual((counts['snapshot_cache_advances'], CACHE._kept), (0, {}))
+
+    def test_generated_histories_read_as_a_cold_load(self):
+        """Plain and other changes in any order, one or several between two reads, for every scope and role."""
+        advances = 0
+        for seed in self.HISTORIES:
+            with self.subTest(seed=seed):
+                advances += self.history(random.Random(seed), f'h{seed}')
+        self.assertGreater(advances, len(self.HISTORIES) * self.STEPS // 5)
+
+    def history(self, rnd, prefix):
+        store, workspace = self.core.store, self.core.store.workspace
+        sources, records, made, advances = [self.kept['source_id']], [self.partly], 0, 0
+        self.states()
+
+        def row(cites):
+            return {'domain': 'library', 'kind': 'observation', 'subject': 'Fictional', 'text': f'Fictional {rnd.random()}',
+                    **rnd.choice([{'sources': cites}, {'sources': cites[:1], 'approval_sources': cites[1:]},
+                                  {'detail': [{'source_ids': cites}]}, {'nested': {'input_id': cites[0]}},
+                                  {'claim_id': cites[0]}, {}])}
+        for _ in range(self.STEPS):
+            plain_only = True
+            for _ in range(rnd.choice((1, 1, 1, 2, 4))):
+                made += 1
+                cites = [rnd.choice(sources + records) for _ in range(rnd.randint(1, 2))]
+                action = rnd.choices(('record', 'change', 'source', 'save', 'withdraw', 'narrow', 'sql', 'remove', 'purge'),
+                                     (30, 20, 12, 8, 4, 2, 2, 2, 1))[0]
+                key = f'{prefix}-{made}'
+                if action in ('record', 'change'):
+                    if action == 'change' and records:
+                        key = rnd.choice(records)
+                    scope = rnd.choice(SCOPES)
+                    collection = rnd.choice({'core': ('events', 'entities', 'uploads'), 'work': ('events', 'proposals'),
+                                             'evolution': ('repairs', 'claim_proposals')}[scope])
+                    self.put((collection, key, {**row(cites), 'source_id': key}), scope=scope)
+                    records.append(key)
+                elif action == 'source':
+                    path = f'archive/{prefix}/{rnd.randint(1, 6)}.txt'
+                    try:
+                        self.put(('source_registry', key, {'source_id': key, 'path': path, **({'sources': cites} if made % 2 else {})}),
+                                 files=[path])
+                        sources.append(key)
+                    except PermissionError:  # It cites, or its path held, something withdrawn.
+                        pass
+                elif action == 'save':
+                    sources.append(self.save(f'Fictional {key}.')['source_id'])
+                else:
+                    plain_only = False
+                    source = rnd.choice(sources)
+                    if action == 'withdraw':
+                        self.withdraw(self.save(f'Fictional {key} to withdraw.'))
+                    elif action == 'narrow':
+                        raw_sql(store, 'UPDATE gizmo_pg_sources SET allowed_roles=%s WHERE workspace=%s AND source_id=%s',
+                                rnd.choice((['operator'], ['operator', 'reader'], list(ROLES))), workspace, source)
+                    elif action == 'sql':
+                        raw_sql(store, 'UPDATE gizmo_pg_sources SET withdrawn=NOT withdrawn WHERE workspace=%s AND source_id=%s',
+                                workspace, source)
+                    elif action == 'remove':
+                        removed = f'removed-{key}'
+                        self.put(('events', removed, row(cites)))
+                        self.states()
+                        store.transact(self.op(), {'fixture': key}, None, lambda state, _: state['events'].pop(removed, None) or {})
+                    else:
+                        store.purge_withdrawn()
+            advances += self.check(advanced=None if plain_only else False)
+        return advances
+
+    def test_a_publication_between_two_reads_while_others_write(self):
+        """Writers in three scopes, and withdrawals, while requests of every role advance: each request equals a full
+        load of its own transaction."""
+        stop, errors, counted = threading.Event(), [], request_metrics.Counter()
+
+        def guard(run):
+            def call():
+                try:
+                    run()
+                except BaseException as error:
+                    errors.append(error)
+                    stop.set()
+            return threading.Thread(target=call)
+
+        def write(scope):
+            def run():
+                for n in range(12):
+                    publish(self.root, scope, 'events' if scope != 'evolution' else 'repairs', f'{scope}-race-{n}',
+                            {'text': f'Fictional {n}', 'sources': [self.kept['source_id']]})
+                    time.sleep(.02)
+            return guard(run)
+
+        def read(role, scope):
+            store = PostgresStore(self.root, scope, role=role)
+
+            def once():
+                kept = canonical(loaded(store))
+                revision, _, state, receipts = store._load_uncached()
+                self.assertEqual(kept[:5], canonical([revision, state, state.seq, state.withheld_records, receipts]))
+
+            def run():
+                while not stop.is_set():
+                    counted.update(request(once)[1])
+            return guard(run)
+        readers = [read(role, scope) for role in ('operator', 'reader') for scope in SCOPES]
+        writers = [write(scope) for scope in SCOPES]
+        for thread in (*readers, *writers):
+            thread.start()
+        for thread in writers:
+            thread.join()
+        self.withdraw(self.gone)
+        time.sleep(.2)
+        stop.set()
+        for thread in readers:
+            thread.join()
+        if errors:
+            raise errors[0]
+        self.assertGreater(counted['snapshot_cache_advances'], 0)
         self.compare()
 
 
