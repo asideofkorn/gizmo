@@ -486,7 +486,8 @@ class EvolutionTests(unittest.TestCase):
         def loads():
             calls, original = [], store._load_uncached
             def counted(this): calls.append(1); return original(this)
-            with patch.object(store, '_load_uncached', counted):
+            # Each read loads for itself: what a process keeps between reads (PRs 109 and 118) would change the count.
+            with patch.dict('os.environ', GIZMO_SNAPSHOT_CACHE_MB='0'), patch.object(store, '_load_uncached', counted):
                 report = self.run_worker(self.w, self.extract, max_jobs=1)
             self.assertEqual(report['submitted'], 1, report)
             return len(calls)
