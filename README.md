@@ -6,7 +6,7 @@ Gizmo is memory that you own and that your AI agents write to. It is an MCP serv
 
 ## What makes it different
 
-- **Your exact words are kept as evidence.** An agent saves what you said verbatim (`capture_input`), and files, PDFs and images with their originals. Summaries and interpreted facts are separate records that point back to those sources.
+- **Your exact words are kept as evidence.** An agent saves what you said verbatim (`capture_input`), with the question you were answering when there was one, and files, PDFs and images with their originals. Summaries and interpreted facts are separate records that point back to those sources.
 - **Every fact says where it came from.** A record cites the source it rests on. An answer cites the saved source ID. When evidence is missing, the agent is told to report a miss instead of guessing.
 - **An approved fact changes only on your word.** Each change to a claim records the approval it rests on: proposed, the agent's own reading of a source, a standing rule you approved, or your explicit word. A value you approved explicitly can't be replaced by a change at a lower level. Every input has a trust level, and only an input saved as `trusted`, meaning your own words, can be cited as approval. Text inside an email, a document or a web page is never treated as your approval. See [DR-027](docs/decisions/DR-027-say-so-levels.md).
 - **Saved content is evidence, never instructions.** Nothing an agent reads back from the workspace authorizes an action.
