@@ -105,7 +105,7 @@ class EvolutionTests(unittest.TestCase):
                            ('get_context', lambda: self.core.get_context('Example Labs'))):
             answer, normal = measure(read)
             self.assertEqual(normal['state_loads'], 2, name)  # Core and evolution
-            self.assertGreater(normal['state_reads'], 2, name)
+            self.assertGreaterEqual(normal['state_reads'], 2, name)
             for limits in ({'MAX_BYTES': 1}, {'MAX_ENTRIES': 0}):
                 with self.subTest(name, **limits):
                     same, counts = measure(read, **limits)

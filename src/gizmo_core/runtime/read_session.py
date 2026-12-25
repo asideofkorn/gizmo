@@ -30,7 +30,7 @@ MAX_BYTES = 32 * 1024 * 1024
 # Always kept, unsized: a request asks for these on nearly every check, and there are only a few of each (one per
 # scope, role or tip). Skipping the loaded state for its size reloaded the workspace on every read, hundreds of
 # times a request, while the request held the object anyway. Everything else is per file or per claim and bounded.
-PINNED = frozenset({'state', 'authorization', 'restricted', 'path_bindings', 'postgres_permission_epoch', 'lineage',
+PINNED = frozenset({'state', 'authorization', 'restricted', 'path_bindings', 'postgres_permission_epoch', 'lineage', 'history',
                     'snapshot_identity'})
 
 
