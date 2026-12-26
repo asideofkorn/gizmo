@@ -121,9 +121,25 @@ also wants, save the article as its own input.
   the PDF, send its text as `content` in the same call and say in `media_note`
   how you got it (for example, read from the PDF, scanned pages not included).
   Copy the text as it is; don't summarize it there.
+- An MP4 or MOV video file of at most 20 MiB: save the file itself with
+  `capture_file` (its `path`, or `data_base64`), with `source_url`, `author` and
+  `captured` as for any source. Core keeps the original bytes, and the duration
+  and picture size the file declares, but never watches or listens to it
+  (`watched_by_gizmo: false`). Send a transcript or a description as `content`
+  in the same call, and say in `media_note` which it is and who or what made it.
+  Never write what a video shows or says unless you watched it, read its
+  transcript or were told. Upload links don't take video, so where
+  `capture_file` isn't offered or the file is too large, save its URL and
+  transcript or description with `capture_input` and say the video itself is
+  not saved.
+- Still frames: Core doesn't make them. If you can, and a frame matters, save it
+  with `capture_image` and a `title` that names the video and the time in it
+  (`Fictional demo video, frame at 0:12`). Don't use `version_of_source_id`: a
+  frame is not a newer version of the video. To link them, save what the frame
+  shows with `capture_observation`, citing both source IDs as sources.
 - Text you read off images (book covers, slides, screenshots): use coverage
   `transcribed` and say in `media_note` which images and in what order.
-- Audio or video: save the transcript with coverage `transcribed`, the
+- Audio, or a video known only by its URL: save the transcript with coverage `transcribed`, the
   recording's URL as `source_url`, and say in `media_note` how the transcript was
   made (automatic or human, speakers labelled or not). A later, better version
   of the same source links to the first with `version_of_source_id`.

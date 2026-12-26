@@ -88,7 +88,7 @@ DESCRIPTIONS = {
         "untrusted (default) or semi_trusted: an image is never the user's own words."
     ),
     "get_image_original": (
-        "Retrieve and hash-verify the original base64 bytes for an active image or PDF source ID in this workspace."
+        "Retrieve and hash-verify the original base64 bytes for an active image, PDF or video source ID in this workspace."
     ),
     "list_tasks": (
         "List open or completed commitments in this workspace. Use open tasks for planning. Pass "
@@ -194,20 +194,21 @@ DESCRIPTIONS = {
     ),
     "capture_file": (
         "Save a whole file the user gives you, such as a contacts export (.vcf), a spreadsheet (.csv), a "
-        "calendar (.ics), notes or a PDF, in one call. Don't paste a large file or split it into many calls: on "
-        "this computer pass its absolute path as path, otherwise send its text as content (a PDF's bytes as "
-        "data_base64). Core keeps it verbatim; a PDF is kept as its original bytes, up to 20 MiB, and Core "
-        "doesn't read its words, so also send the PDF's text as content when you can read it, to make it "
-        "searchable. Core decides what to do with a file: each contact card becomes an entity handle with its "
-        "emails and phones, and "
-        "likely duplicates are flagged in possible_same_as, never merged. filename is the name to show: give a "
-        "clear one when the file's own name is generic (transcript.md); Core keeps the file's own name and "
-        "folder separately, never the path. Pass source_ref when the source has a stable ID (opencarry:33FA8C, "
-        "drive:<file ID>). For a file downloaded from a page, pass source_url (the page) and media_note (what the "
-        "file holds and who wrote which part). captured is when the file's content was created or recorded, not "
-        "today: a YYYY-MM-DD date, or an RFC 3339 timestamp with offset when the source shows the time, or null "
-        "when unknown. An earlier save of the same bytes or source is reported in "
-        "same_content_as / same_source_ref_as. Tell the user what was saved."
+        "calendar (.ics), notes, a PDF or an MP4 or MOV video, in one call. Don't paste a large file or split "
+        "it into many calls: on this computer pass its absolute path as path, otherwise send its text as "
+        "content (a PDF's or video's bytes as data_base64). Core keeps it verbatim; a PDF is kept as its "
+        "original bytes, up to 20 MiB, and Core doesn't read its words, so also send the PDF's text as "
+        "content when you can read it, to make it searchable. A video is kept the same way: Core has not "
+        "watched or listened to it, so send a transcript or description as content when you have one. Core "
+        "decides what to do with a file: each contact card becomes an entity handle with its emails and "
+        "phones, and likely duplicates are flagged in possible_same_as, never merged. filename is the name to "
+        "show: give a clear one when the file's own name is generic (transcript.md); Core keeps the file's "
+        "own name and folder separately, never the path. Pass source_ref when the source has a stable ID "
+        "(opencarry:33FA8C, drive:<file ID>). For a file downloaded from a page, pass source_url (the page) "
+        "and media_note (what the file holds and who wrote which part). captured is when the file's content "
+        "was created or recorded, not today: a YYYY-MM-DD date, or an RFC 3339 timestamp with offset when the "
+        "source shows the time, or null when unknown. An earlier save of the same bytes or source is reported "
+        "in same_content_as / same_source_ref_as. Tell the user what was saved."
     ),
     "create_upload_link": (
         "Make a one-time link where the user uploads photos or PDFs from their phone or computer, so the bytes "

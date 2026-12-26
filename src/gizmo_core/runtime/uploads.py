@@ -72,6 +72,9 @@ IMAGE_PATH_REFUSED = (f"{NO_PATHS} Send the image as data_base64 when it fits in
                       f"{USE_A_LINK}. {SAME_MACHINE}")
 PDF_PATH_REFUSED = (f"{NO_PATHS} Send the PDF as data_base64 when it fits in one request; otherwise "
                     f"{USE_A_LINK}. {SAME_MACHINE}")
+# Upload links take no video, so none is offered.
+VIDEO_PATH_REFUSED = (f"{NO_PATHS} Send the video as data_base64 when it fits in one request; upload links don't "
+                      f"take video. {SAME_MACHINE}")
 TEXT_PATH_REFUSED = f"{NO_PATHS} Send the file's text as content. {SAME_MACHINE}"
 HASH_PATH_REFUSED = f"{NO_PATHS} Send content_sha256. {SAME_MACHINE}"
 PDF_NOT_AN_IMAGE = (f"capture_image keeps PNG, JPEG, GIF and HEIC/HEIF images. For a PDF, {USE_A_LINK}; a connection "

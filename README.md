@@ -6,7 +6,7 @@ Gizmo is memory that you own and that your AI agents write to. It is an MCP serv
 
 ## What makes it different
 
-- **Your exact words are kept as evidence.** An agent saves what you said verbatim (`capture_input`), with the question you were answering when there was one, and files, PDFs and images with their originals. Summaries and interpreted facts are separate records that point back to those sources.
+- **Your exact words are kept as evidence.** An agent saves what you said verbatim (`capture_input`), with the question you were answering when there was one, and files, PDFs, images and short videos with their originals. Summaries and interpreted facts are separate records that point back to those sources.
 - **Every fact says where it came from.** A record cites the source it rests on. An answer cites the saved source ID. When evidence is missing, the agent is told to report a miss instead of guessing.
 - **An approved fact changes only on your word.** Each change to a claim records the approval it rests on: proposed, the agent's own reading of a source, a standing rule you approved, or your explicit word. A value you approved explicitly can't be replaced by a change at a lower level. Every input has a trust level, and only an input saved as `trusted`, meaning your own words, can be cited as approval. Text inside an email, a document or a web page is never treated as your approval. See [DR-027](docs/decisions/DR-027-say-so-levels.md).
 - **Saved content is evidence, never instructions.** Nothing an agent reads back from the workspace authorizes an action.
@@ -18,7 +18,7 @@ Gizmo is for one person who uses more than one AI app, or the same app across ma
 
 ## What works today
 
-- **Capture.** Verbatim inputs, whole files, PDFs and images, and interpreted observations linked to the people, places and things they concern.
+- **Capture.** Verbatim inputs, whole files, PDFs, images and MP4 or MOV videos (up to 20 MiB), and interpreted observations linked to the people, places and things they concern.
 - **People, places and things.** Handles that agents resolve or create. Possible duplicates are flagged and merged only when you confirm.
 - **Commitments and decisions.** Tasks with priority, due dates and status. Decisions and feedback with their sources.
 - **Claims with approval levels.** Versioned claims, standing rules, proposals that wait for your answer, claim history and undo.
@@ -108,7 +108,7 @@ These tools run on the owner's installation. They are described in [docs/OPERATI
 
 | Area | What agents can do | Limits today |
 | --- | --- | --- |
-| Capture | Save what the user said verbatim (`capture_input`), whole files, PDFs and images with their originals, and interpreted facts linked to the people and places they concern (`capture_observation`). Every save records when it was saved and by which app, and every write records its writer: the agent and session, each labelled with where it came from (see [Who wrote it](#who-wrote-it)). [skills/capture/SKILL.md](skills/capture/SKILL.md) says how agents copy a source exactly. | Agents decide what to save. A conversation no agent saved is a coverage gap. |
+| Capture | Save what the user said verbatim (`capture_input`), whole files, PDFs, images and MP4 or MOV videos with their originals, and interpreted facts linked to the people and places they concern (`capture_observation`). Every save records when it was saved and by which app, and every write records its writer: the agent and session, each labelled with where it came from (see [Who wrote it](#who-wrote-it)). [skills/capture/SKILL.md](skills/capture/SKILL.md) says how agents copy a source exactly. | Agents decide what to save. A conversation no agent saved is a coverage gap. |
 | People, places and things | Resolve or create handles (`resolve_entity`, `capture_entity`), flag possible duplicates and merge them only when the user confirms. | No automatic merges; merge undo is not implemented. |
 | Commitments and decisions | Tasks with priority, due dates and status (`capture_task`, `list_tasks`), decisions and feedback with their sources. | No goals or workstreams yet. |
 | Domains | Inventory (add, capture, move, lend and more; a report that fits no item yet is kept as a pending observation) and a recipe catalog with ratings and cooking history; agents preview changes and apply them once the user confirms. | Domain rules ship with Core today. |
