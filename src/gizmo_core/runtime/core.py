@@ -1073,11 +1073,12 @@ class Core(UploadTools):
                       captured: str | None = None, sensitivity: Sensitivity = "normal",
                       version_of_source_id: str | None = None, source_ref: str | None = None,
                       trust: TrustLevel | None = None, channel: Channel | None = None) -> dict[str, Any]:
-        """Retain authorized original PNG, JPEG or HEIC/HEIF bytes with an exact receipt.
+        """Retain authorized original PNG, JPEG, GIF or HEIC/HEIF bytes with an exact receipt.
 
         Supply one permitted local path or standard base64. Limit: 20 MiB decoded. Through the local
         relay a path is read on the client side and arrives as base64; remote profiles accept inline
         bytes only. HEIC/HEIF is checked structurally (container and image extents), not decoded.
+        A GIF keeps its animation; original_image.frames gives its number of frames.
         The source URL and revision identify provenance; Core never fetches the URL.
         Retrieve the original by its source ID. Keep interpretations in separately
         sourced observations. A version (version_of_source_id) gives the earlier input's source_url, or none

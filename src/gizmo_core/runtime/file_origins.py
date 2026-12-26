@@ -11,7 +11,7 @@ import tempfile
 
 import file_import
 
-IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".heic", ".heif"}
+IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".gif", ".heic", ".heif"}
 EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
 
 

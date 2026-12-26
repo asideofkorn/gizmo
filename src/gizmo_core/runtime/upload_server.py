@@ -174,7 +174,7 @@ def form_page(link):
             f"one submission</small></p>"
             f"<form method=post enctype=multipart/form-data>"
             f"<label for=files>Choose photos or PDFs</label>"
-            f"<input id=files name=files type=file multiple accept='image/jpeg,image/png,image/heic,image/heif,application/pdf'>"
+            f"<input id=files name=files type=file multiple accept='image/jpeg,image/png,image/gif,image/heic,image/heif,application/pdf'>"
             f"<label for=camera>Or take a photo</label>"
             f"<input id=camera name=files type=file accept=image/* capture=environment>"
             f"<p><small>{escape(KEEP_LOCATION)}</small></p>{why}"

@@ -13,7 +13,7 @@ The page has no sign-in. The link's secret is its only key, so **anyone who hold
 - **Who can make one.** A local write connection, or a remote connection with the `gizmo.write` scope. A read connection can't. Remote calls go through `serve-http`'s token checks, per-token rate limit and audit log like any other tool; the audit line holds the tool name and outcome, never the link.
 - **How long it lives.** 15 minutes by default (`minutes`, at most 60). It can be cancelled while it waits.
 - **How often it works.** One submission that saves at least one file. A submission that saves nothing leaves the link open until it expires, so the person can try again. A used, expired, cancelled or unknown link gets the same plain answer.
-- **What it accepts.** Up to 10 files in one submission, each at most 20 MiB: JPEG, PNG, HEIC/HEIF and PDF, decided by the file's content, not its name or declared type. A submission with more than 10 files is refused whole.
+- **What it accepts.** Up to 10 files in one submission, each at most 20 MiB: JPEG, PNG, GIF (animated too), HEIC/HEIF and PDF, decided by the file's content, not its name or declared type. A submission with more than 10 files is refused whole.
 - **How many.** At most 20 links can be open at once in a workspace. `create_upload_link` then answers `too_many_links` until one is used, cancelled or expires.
 - **The secret.** 192 random bits, separate from the upload ID, kept only as a SHA-256. The upload ID is not a secret and grants nothing.
 - **What a holder cannot do.** Read, search or change anything. The page shows the link's title, the last characters of its upload ID and its expiry, and nothing else from the workspace.

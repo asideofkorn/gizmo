@@ -55,7 +55,7 @@ META_FILE = "gizmo/file"
 META_FILES = "gizmo/files"
 # Hidden folders where chat apps keep files the user attached; allowed despite the hidden-folder rule.
 UPLOAD_FOLDERS = {(".claude", "uploads"), (".codex", "attachments")}
-EXTENSIONS = {"image/png": ".png", "image/jpeg": ".jpg", "image/heic": ".heic", "image/heif": ".heif",
+EXTENSIONS = {"image/png": ".png", "image/jpeg": ".jpg", "image/gif": ".gif", "image/heic": ".heic", "image/heif": ".heif",
               "application/pdf": ".pdf"}
 
 
