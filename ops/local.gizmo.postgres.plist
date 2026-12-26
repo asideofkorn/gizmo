@@ -9,6 +9,10 @@
     <string>/bin/sh</string>
     <string>__RUNTIME__/ops/start-postgres.sh</string>
   </array>
+  <!-- Someone waits for every answer. Without this key macOS runs the job below ordinary programs (seen as
+       priority 20 against 31), so programs that keep every core busy starve it. -->
+  <key>ProcessType</key>
+  <string>Interactive</string>
   <key>RunAtLoad</key>
   <true/>
   <!-- Restart after a crash; a clean pg_ctl stop exits 0 and stays stopped. -->
