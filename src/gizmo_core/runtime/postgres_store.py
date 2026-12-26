@@ -6,6 +6,7 @@ outside database transactions. Publication locks only for CAS and SQL writes.
 """
 from contextlib import contextmanager
 import copy
+import functools
 import hashlib
 import json
 import re
@@ -95,6 +96,22 @@ def _json(value):
 # same edges: the reader's view (_filter) and the stubs of withheld records (_withheld) use it.
 _refs = withdrawn_support.refs
 _dependencies = withdrawn_support.dependencies
+
+
+def _edges(state):
+    """What each record depends on, by (collection, key): one walk per record, for _filter and _withheld to share."""
+    return {(collection,key):_dependencies(row) for collection in COLLECTIONS if not collection.startswith('withdrawn_')
+            and isinstance(state.get(collection),dict) for key,row in state[collection].items()}
+
+
+def _reaching(seed, edges):
+    """The seed IDs and every ID that depends on one of them, however far. edges is a list of (ID, what it depends on)."""
+    reached = set(seed)
+    while True:
+        following = {key for key,found in edges if key not in reached and not found.isdisjoint(reached)}
+        if not following:
+            return reached
+        reached |= following
 
 
 def _redact(value,denied):
@@ -369,19 +386,20 @@ class PostgresStore:
                 raise ValueError('PostgreSQL workspace is not initialized.')
             return row[0]
 
-    def _denied(self, conn):
-        return read_session.memo('authorization', (str(self.root),self.workspace,self.role), lambda: self._denied_uncached(conn))
-
-    def _denied_uncached(self, conn):
+    def _source_access(self, conn):
+        """Every source as (ID, withdrawn, allowed roles, what its metadata cites), read once for both
+        _denied and _restricted when a load passes it to them."""
         rows=conn.execute('SELECT source_id,withdrawn,allowed_roles,metadata FROM gizmo_pg_sources WHERE workspace=%s', (self.workspace,)).fetchall()
-        denied={key for key,withdrawn,roles,metadata in rows if withdrawn or self.role not in roles}
-        references={key:_refs(metadata) for key,_,_,metadata in rows}
-        while True:
-            following=denied | {key for key,refs in references.items() if refs & denied}
-            if following==denied:
-                # Immutable: the request-local cache shares this value across callers.
-                return frozenset(denied)
-            denied=following
+        return [(key,withdrawn,roles,_refs(metadata)) for key,withdrawn,roles,metadata in rows]
+
+    def _denied(self, conn, sources=None):
+        return read_session.memo('authorization', (str(self.root),self.workspace,self.role), lambda: self._denied_uncached(conn,sources))
+
+    def _denied_uncached(self, conn, sources=None):
+        rows=sources() if sources else self._source_access(conn)
+        # Immutable: the request-local cache shares this value across callers.
+        return frozenset(_reaching((key for key,withdrawn,roles,_ in rows if withdrawn or self.role not in roles),
+                                   [(key,refs) for key,_,_,refs in rows]))
 
     def restricted_ids(self):
         """What this role may not read whatever its withdrawal (see _restricted_uncached). Readers outside the
@@ -389,43 +407,30 @@ class PostgresStore:
         with self._connect() as conn:
             return self._restricted(conn)
 
-    def _restricted(self, conn):
-        return read_session.memo('restricted', (str(self.root),self.workspace,self.role), lambda: self._restricted_uncached(conn))
+    def _restricted(self, conn, sources=None):
+        return read_session.memo('restricted', (str(self.root),self.workspace,self.role), lambda: self._restricted_uncached(conn,sources))
 
-    def _restricted_uncached(self, conn):
+    def _restricted_uncached(self, conn, sources=None):
         """Sources this role may not read whatever their withdrawal, and what references them. A source the role
-        could never read stays restricted after it is withdrawn: withdrawal never widens what a role sees."""
-        rows=conn.execute('SELECT source_id,withdrawn,allowed_roles,metadata FROM gizmo_pg_sources WHERE workspace=%s', (self.workspace,)).fetchall()
-        restricted={key for key,withdrawn,roles,metadata in rows if self.role not in (roles or ())}
-        references={key:_refs(metadata) for key,_,_,metadata in rows}
-        while True:
-            following=restricted | {key for key,refs in references.items() if refs & restricted}
-            if following==restricted:
-                return frozenset(restricted)
-            restricted=following
+        could never read stays restricted after it is withdrawn: withdrawal never widens what a role sees. It
+        may share _denied's rows, never its answer."""
+        rows=sources() if sources else self._source_access(conn)
+        return frozenset(_reaching((key for key,_,roles,_ in rows if self.role not in (roles or ())),
+                                   [(key,refs) for key,_,_,refs in rows]))
 
     @staticmethod
-    def _withheld(raw, filtered, restricted):
+    def _withheld(raw, filtered, restricted, edges=None):
         """Derived Core records (withdrawn_support.DERIVED) the reader's view left out: their identity and
         citations, never their content, so readers can list them as affected. withdrawn_support.reader_view lists
         only those whose support a withdrawal reached. A record that also rests on a source this role may not read
-        stays out entirely."""
+        stays out entirely. raw is the state before _filter; edges is _edges(raw) when the caller has it."""
         if all(len(raw.get(c) or {}) == len(filtered.get(c) or {}) for c in withdrawn_support.DERIVED):
             return {}
         # The same dependency walk and fixed point as the reader's view, over every collection, seeded with what
         # this role may not read: anything that reaches a restricted source, by any edge, stays out entirely.
         # Two collections can hold one ID (withdrawn_support._records): it rests on what each of them cites.
-        deps = {}
-        for collection in COLLECTIONS:
-            if not collection.startswith('withdrawn_') and isinstance(raw.get(collection), dict):
-                for key, row in raw[collection].items():
-                    deps.setdefault(key, set()).update(_dependencies(row))
-        blocked = set(restricted)
-        while True:
-            following = blocked | {key for key, found in deps.items() if found & blocked}
-            if following == blocked:
-                break
-            blocked = following
+        blocked = _reaching(restricted, [(key, found) for (_, key), found in
+                                         (_edges(raw) if edges is None else edges).items()])
         held = {}
         for collection in withdrawn_support.DERIVED:
             for key, row in (raw.get(collection) or {}).items():
@@ -459,34 +464,40 @@ class PostgresStore:
         bindings = self._path_bindings(conn) if bindings is None else bindings
         return not any(source_id in denied for source_id in bindings.get(path,()))
 
-    def _filter(self, state, denied):
-        dependencies=_dependencies
-        denied=set(denied)
+    def _filter(self, state, denied, edges=None):
+        """The state without anything that reaches a denied ID. The state passed in keeps every collection and
+        record (_withheld compares against it), and the result shares its rows. Only _visible calls this, with a
+        state nothing else holds."""
         if not denied:
-            # Nothing is withdrawn or role-restricted, so every payload is returned
-            # unchanged. The state was just built from fetched rows and is not
-            # shared, so no defensive copy or dependency walk is needed.
+            # Nothing is withdrawn or role-restricted, so every payload is returned unchanged.
             return state
-        # Walk each payload once; the fixed point and the final filter reuse it.
-        keyed={(collection,key):dependencies(row) for collection in COLLECTIONS if not collection.startswith('withdrawn_')
-               and isinstance(state.get(collection),dict) for key,row in state[collection].items()}
+        # Walk each payload once; the fixed point, the final filter and _withheld reuse it.
+        edges=_edges(state) if edges is None else edges
         # Historical domain/reconciliation data can reference a candidate or job
         # rather than sources directly. Follow those typed identity edges before
         # deciding which retained payloads may be returned.
-        while True:
-            following=denied | {key for (_,key),found in keyed.items() if found&denied}
-            if following==denied:break
-            denied=following
-        result=copy.deepcopy(state)
-        for collection,value in list(result.items()):
+        denied=_reaching(denied,[(key,found) for (_,key),found in edges.items()])
+        result=copy.copy(state)
+        for collection,value in state.items():
             if collection.startswith('withdrawn_'):continue
             if collection in COLLECTIONS and isinstance(value,dict):
-                result[collection]={key:row for key,row in value.items() if key not in denied and not keyed[(collection,key)]&denied}
+                result[collection]={key:row for key,row in value.items() if key not in denied and edges[(collection,key)].isdisjoint(denied)}
             elif isinstance(value,list):
-                result[collection]=[row for row in value if not dependencies(row)&denied]
-            elif dependencies(value)&denied:
+                result[collection]=[row for row in value if _dependencies(row).isdisjoint(denied)]
+            elif not _dependencies(value).isdisjoint(denied):
                 del result[collection]
         return result
+
+    def _visible(self, conn, rows, *, stubs=False):
+        """(the state this role may see, stubs of the derived records left out) from rows just fetched. It takes
+        rows, never a state: the result shares its records with the unfiltered state, so that one is built here
+        and dropped here, and no caller can pass one that is kept or used elsewhere."""
+        raw = self._inflate(rows)
+        sources = functools.cache(lambda: self._source_access(conn))  # for this call only, and only if asked
+        denied = self._denied(conn, sources)
+        edges = _edges(raw) if denied else None
+        state = self._filter(raw, denied, edges)
+        return state, self._withheld(raw, state, self._restricted(conn, sources), edges) if stubs else {}
 
     @staticmethod
     def _flatten(state):
@@ -541,13 +552,12 @@ class PostgresStore:
             revision,seq = row
             rows = conn.execute('SELECT collection,record_id,payload FROM gizmo_pg_records WHERE workspace=%s AND scope=%s',
                                 (self.workspace,self.scope)).fetchall()
-            raw_state = self._inflate(rows)
             # Evolution validators need unavailable binding identities to emit
             # gaps and withhold dependent contracts, rather than silently losing
             # the candidate which supplies the authorization dependency. Public
             # Evolution reads revalidate every binding against current Core.
-            state = raw_state if self.scope == 'evolution' else self._filter(raw_state, self._denied(conn))
-            withheld = {} if self.scope == 'evolution' else self._withheld(raw_state, state, self._restricted(conn))
+            state, withheld = ((self._inflate(rows), {}) if self.scope == 'evolution' else
+                               self._visible(conn, rows, stubs=True))
             receipt_rows = conn.execute('SELECT operation_id,fingerprint,revision,parent,result,withdrawn_by FROM gizmo_pg_receipts '
                                        'WHERE workspace=%s AND scope=%s', (self.workspace,self.scope)).fetchall()
             receipts = {key:{'fingerprint':fp,'revision':rev,'parent':parent,'result':result,
@@ -683,7 +693,7 @@ class PostgresStore:
                                 'collection,record_id,payload FROM gizmo_pg_record_versions WHERE workspace=%s AND scope=%s '
                                 'AND seq<=%s ORDER BY collection,record_id,seq DESC) history WHERE payload IS NOT NULL',
                                 (self.workspace,self.scope,row[0])).fetchall()
-            return PostgresSnapshot(self,revision,self._filter(self._inflate(rows), self._denied(conn)),row[0])
+            return PostgresSnapshot(self,revision,self._visible(conn, rows)[0],row[0])
 
     def changed_paths(self, older, newer):
         """Files published after one revision of this scope and up to another."""

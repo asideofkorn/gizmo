@@ -274,6 +274,33 @@ class PostgresWithdrawalRoleTests(PostgreSQLFixture, test_withdrawn_support.Fixt
         self.withdraw(private)
         self.assertNotIn(second, json.dumps(Core(self.root).get_context(second)))
 
+    def test_a_load_reads_the_sources_once_and_walks_each_record_once(self):
+        import postgres_store
+        private, public = self.save('Fictional private note.'), self.save('Fictional public note.')
+        for source in (private, public):
+            self.record('observation', [source['source_id']])
+        self.restrict(private)
+        self.withdraw(public)
+        reads, walks = [], []
+        execute, walk = postgres_store._Connection.execute, postgres_store._dependencies
+
+        def executed(conn, query, *args, **kwargs):
+            reads.append('FROM gizmo_pg_sources' in query)
+            return execute(conn, query, *args, **kwargs)
+
+        def walked(value):
+            walks.append(1)
+            return walk(value)
+        store = PostgresStore(self.root, 'core', role='reader')
+        with store._connect() as conn:
+            stored = conn.execute("SELECT count(*) FROM gizmo_pg_records WHERE workspace=%s AND scope='core' "
+                                  "AND collection NOT LIKE 'withdrawn%%'", (store.workspace,)).fetchone()[0]
+        with patch.object(postgres_store._Connection, 'execute', executed), patch.object(postgres_store, '_dependencies', walked):
+            _, _, state, _ = store._load_uncached()
+        self.assertEqual(len(state.withheld_records), 1)  # the public note's record; the private one's stays out
+        self.assertEqual(sum(reads), 1)
+        self.assertLessEqual(len(walks), stored)
+
 
     def test_a_record_sharing_an_id_with_something_private_stays_out(self):
         """Every collection's citations count for an ID, whichever collection comes last."""

@@ -37,37 +37,40 @@ RESTORE = ("Its content is withheld because it rests on withdrawn evidence. If w
            "save it again as a new record citing only the remaining sources. This one stays listed as affected.")
 
 
+CITED, CITED_LISTS = ('source_id', 'input_id'), ('sources', 'source_ids', 'approval_sources')
+TYPED, TYPED_LISTS = ('work_id', 'candidate_id', 'claim_id', 'repair_id'), ('claim_ids', 'pair')
+
+
+def _walk(value, ids, lists):
+    """Every string under an ids field, or directly in a lists field's list, at any depth. Visits each value once."""
+    found, pending = set(), [value]
+    while pending:
+        value = pending.pop()
+        if isinstance(value, dict):
+            for key, item in value.items():
+                if isinstance(item, str):
+                    if key in ids:
+                        found.add(item)
+                elif isinstance(item, list):
+                    if key in lists:
+                        found.update(v for v in item if isinstance(v, str))
+                    pending.append(item)
+                elif isinstance(item, dict):
+                    pending.append(item)
+        elif isinstance(value, list):
+            pending.extend(item for item in value if isinstance(item, (dict, list)))
+    return found
+
+
 def refs(value):
     """Every source reference in a payload: source_id, input_id, sources, source_ids, approval_sources."""
-    found = set()
-    if isinstance(value, dict):
-        for key, item in value.items():
-            if key in ('source_id', 'input_id') and isinstance(item, str):
-                found.add(item)
-            elif key in ('sources', 'source_ids', 'approval_sources') and isinstance(item, list):
-                found.update(v for v in item if isinstance(v, str))
-            found.update(refs(item))
-    elif isinstance(value, list):
-        for item in value:
-            found.update(refs(item))
-    return found
+    return _walk(value, CITED, CITED_LISTS)
 
 
 def dependencies(value):
     """Everything a payload depends on: its source references and its typed identity edges (work, candidate,
     claim and repair IDs). The PostgreSQL reader view drops whatever reaches a denied ID through these."""
-    found = refs(value)
-    if isinstance(value, dict):
-        for key, item in value.items():
-            if key in ('work_id', 'candidate_id', 'claim_id', 'repair_id') and isinstance(item, str):
-                found.add(item)
-            if key in ('claim_ids', 'pair') and isinstance(item, list):
-                found.update(v for v in item if isinstance(v, str))
-            found.update(dependencies(item))
-    elif isinstance(value, list):
-        for item in value:
-            found.update(dependencies(item))
-    return found
+    return _walk(value, CITED + TYPED, CITED_LISTS + TYPED_LISTS)
 
 
 def key_of(collection, row):
