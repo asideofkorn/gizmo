@@ -88,8 +88,15 @@ class OriginalImageTests(unittest.TestCase):
         jpg = fixture_image("JPEG", progressive=True)
         index = remote.capture_image(**self.args(
             "fixture-image-inline", mime_type="image/jpeg", data_base64=inline(jpg)))
+        with BytesIO() as encoded:
+            first, second = (Image.new("RGB", (2, 3), color) for color in ("red", "blue"))
+            first.save(encoded, format="GIF", save_all=True, append_images=[second])
+            animated = encoded.getvalue()
+        moving = remote.capture_image(**self.args(
+            "fixture-image-gif", mime_type="image/gif", data_base64=inline(animated)))
+        self.assertEqual(moving["result"]["original_image"]["frames"], 2)
         reader = core_module.Core(self.root)
-        for capture, raw in ((receipt, self.raw), (index, jpg)):
+        for capture, raw in ((receipt, self.raw), (index, jpg), (moving, animated)):
             source = capture["result"]["source_id"]
             self.assertEqual(reader.get_image_original(source)["data_base64"], inline(raw))
             self.assertEqual(reader.get_capture_receipt(capture["operation_id"], "original_media")["status"],

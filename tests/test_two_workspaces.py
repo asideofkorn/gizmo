@@ -254,9 +254,11 @@ class RevisionRefusalTests(unittest.TestCase):
             self.assertIn("not a revision of this workspace", message)
             self.assertIn("Do not retry this write here", message)
 
-    def test_a_stale_own_revision_or_an_unclear_one_keeps_todays_message(self):
+    def test_a_stale_own_revision_or_an_unclear_one_keeps_the_stale_revision_message(self):
         for revision in (self.before, "abc123"):
-            self.assertEqual(self.withdraw(revision), "Workspace revision changed.")
+            message = self.withdraw(revision)
+            self.assertTrue(message.startswith("Workspace revision changed: expected_revision is no longer the current"))
+            self.assertNotIn("not a revision of this workspace", message)
 
 
 @unittest.skipUnless(os.environ.get("GIZMO_TEST_PG_DSN"), "Dedicated PostgreSQL test database required")

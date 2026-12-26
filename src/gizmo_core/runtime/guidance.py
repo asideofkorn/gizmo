@@ -14,6 +14,9 @@ INVENTORY_CHANGES = {"move", "correct", "correction", "dispose", "lend", "return
 FALLBACK = ("If no registered operation fits what the user asked to record, do not refuse or drop it: keep their "
             "words with capture_input and record a pending observation (inventory capture, or capture_observation "
             "linked to the entities), then tell the user what was saved and what is still open.")
+ANSWER = ("When the user's words answer a question or depend on context, save the question or context and the answer "
+          "together in one input, labelled with who said each. If the question is missing, save the answer anyway "
+          "and ask only for the missing piece.")
 
 
 def planning_query(text):
@@ -66,7 +69,8 @@ def task_guidance(task, domain, domains, capabilities, operations):
         status = "matched"
         if selected == ["tasks"]:
             tools += ["list_tasks", "find_tasks"]
-            steps.append("For planning, list open tasks even if the question does not name an errand. "
+            steps.append("For planning, list open tasks (list_tasks with detail='summary') even if the question does not "
+                         "name an errand, and read the ones you use with find_tasks(query=<task_id>). "
                          "Cite the source ID and revision. Keep unknown priority and due dates unknown.")
             if not query and not negated and words & {"complete", "completed", "done", "reopen", "finish"}:
                 tools.append("set_task_status")
@@ -122,6 +126,9 @@ def task_guidance(task, domain, domains, capabilities, operations):
             and "capture_input" in capabilities:
         steps.append(FALLBACK)
     allowed = [tool for tool in tools if tool in capabilities]
+    if "capture_input" in allowed or (not query and not negated and (save or words & WRITE_WORDS)
+                                      and "capture_input" in capabilities):
+        steps.append(ANSWER)
     if "capture_input" not in capabilities:
         steps.append("This connection is read-only.")
     return {"version": 1, "status": status, "domains": selected, "references": references,

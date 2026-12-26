@@ -16,16 +16,21 @@ from typing import Literal
 from PIL import Image
 
 
-ImageMime = Literal["image/png", "image/jpeg", "image/heic", "image/heif"]
+ImageMime = Literal["image/png", "image/jpeg", "image/gif", "image/heic", "image/heif"]
 # Originals live in the private artifact folder, not in database rows, so a whole phone photo fits.
 MAX_BYTES = 20 * 1024 * 1024
 MAX_BASE64 = 4 * ((MAX_BYTES + 2) // 3)
 MAX_PIXELS = 50_000_000  # 48 MP phone photos
 MAX_DIMENSION = 10_000
+# A small GIF can hold many frames that each expand to the whole canvas, so the work to decode it is capped too.
+MAX_FRAMES = 1_000
+MAX_ANIMATION_PIXELS = 500_000_000  # canvas pixels times frames
+_TOO_LARGE = f"Image dimensions exceed {MAX_DIMENSION} pixels per side or {MAX_PIXELS} total pixels."
 _ID = re.compile(r"input-[0-9a-f]{64}\Z")
 _PNG = b"\x89PNG\r\n\x1a\n"
 _JPEG = b"\xff\xd8\xff"
-_FORMATS = {"image/png": ("PNG", _PNG), "image/jpeg": ("JPEG", _JPEG)}
+_GIF = (b"GIF87a", b"GIF89a")
+_FORMATS = {"image/png": ("PNG", _PNG), "image/jpeg": ("JPEG", _JPEG), "image/gif": ("GIF", _GIF)}
 _HEIF_MIMES = {"image/heic", "image/heif"}
 # ftyp brands of still HEIF/HEIC images (ISO/IEC 23008-12); sequences and video brands are refused.
 _HEIC_BRANDS = {b"heic", b"heix", b"heim", b"heis"}
@@ -176,18 +181,89 @@ def _jpeg_ends_at_eoi(raw):
     return False
 
 
+def _gif_frames(raw):
+    """Walk a GIF's blocks without decoding them and return (width, height, frames).
+
+    The blocks must run from the header to one trailer that is the file's last byte, and every frame must
+    lie inside the canvas. This bounds the decoding work before Pillow sees the file."""
+    def need(end):
+        if end > len(raw):
+            raise ValueError("Original image is truncated or has excess container data.")
+        return end
+
+    def colors(flags):
+        return 3 << ((flags & 7) + 1) if flags & 0x80 else 0
+
+    def sub_blocks(position):
+        while True:
+            need(position + 1)
+            length = raw[position]
+            position = need(position + 1 + length)
+            if not length:
+                return position
+
+    need(13)
+    width, height = (int.from_bytes(raw[i:i + 2], "little") for i in (6, 8))
+    if not width or not height:
+        raise ValueError("Original image could not be decoded as a complete GIF.")
+    if max(width, height) > MAX_DIMENSION or width * height > MAX_PIXELS:
+        raise ValueError(_TOO_LARGE)
+    position, frames = need(13 + colors(raw[10])), 0
+    while True:
+        need(position + 1)
+        kind = raw[position]
+        if kind == 0x3b:  # trailer
+            if position + 1 != len(raw):
+                raise ValueError("Original image is truncated or has excess container data.")
+            break
+        if kind == 0x21:  # extension: label, then sub-blocks
+            position = sub_blocks(position + 2)
+        elif kind == 0x2c:  # one frame: descriptor, optional color table, LZW code size, sub-blocks
+            need(position + 10)
+            left, top, wide, high = (int.from_bytes(raw[position + i:position + i + 2], "little")
+                                     for i in (1, 3, 5, 7))
+            if not wide or not high or left + wide > width or top + high > height:
+                raise ValueError("Original image could not be decoded: a GIF frame lies outside its canvas.")
+            frames += 1
+            if frames > MAX_FRAMES or frames * width * height > MAX_ANIMATION_PIXELS:
+                raise ValueError(f"Animated image exceeds {MAX_FRAMES} frames or {MAX_ANIMATION_PIXELS} total "
+                                 "pixels across its frames.")
+            position = sub_blocks(position + 10 + colors(raw[position + 9]) + 1)
+        else:
+            raise ValueError("Original image could not be decoded as a complete GIF.")
+    if not frames:
+        raise ValueError("Original image could not be decoded: the GIF has no frame.")
+    return width, height, frames
+
+
+def _inspect_gif(raw):
+    width, height, frames = _gif_frames(raw)
+    try:
+        with Image.open(BytesIO(raw), formats=["GIF"]) as image:
+            for number in range(frames):
+                image.seek(number)
+                image.load()
+    except (OSError, SyntaxError, EOFError, ValueError, IndexError, Image.DecompressionBombError):
+        raise ValueError("Original image could not be decoded as a complete GIF.") from None
+    return width, height, frames
+
+
 def inspect(raw, mime_type):
     _check_size(raw)
     if mime_type in _HEIF_MIMES:
         width, height = _heif_size(raw, mime_type)
         if max(width, height) > MAX_DIMENSION or width * height > MAX_PIXELS:
-            raise ValueError(f"Image dimensions exceed {MAX_DIMENSION} pixels per side or {MAX_PIXELS} total pixels.")
+            raise ValueError(_TOO_LARGE)
         return {"mime_type": mime_type, "sha256": hashlib.sha256(raw).hexdigest(),
                 "size_bytes": len(raw), "width": width, "height": height}
     declared = _FORMATS.get(mime_type)
     if declared is None or not raw.startswith(declared[1]):
-        raise ValueError("Original image signature must match the declared PNG or JPEG MIME type.")
+        raise ValueError("Original image signature must match the declared PNG, JPEG or GIF MIME type.")
     image_format = declared[0]
+    if image_format == "GIF":
+        width, height, frames = _inspect_gif(raw)
+        return {"mime_type": mime_type, "sha256": hashlib.sha256(raw).hexdigest(),
+                "size_bytes": len(raw), "width": width, "height": height, "frames": frames}
     if ((image_format == "PNG" and not _png_ends_at_iend(raw))
             or (image_format == "JPEG" and not _jpeg_ends_at_eoi(raw))):
         raise ValueError("Original image is truncated or has excess container data.")
@@ -195,7 +271,7 @@ def inspect(raw, mime_type):
         with Image.open(BytesIO(raw), formats=[image_format]) as image:
             width, height = image.size
             if max(width, height) > MAX_DIMENSION or width * height > MAX_PIXELS:
-                raise ValueError(f"Image dimensions exceed {MAX_DIMENSION} pixels per side or {MAX_PIXELS} total pixels.")
+                raise ValueError(_TOO_LARGE)
             if getattr(image, "n_frames", 1) != 1:
                 raise ValueError("Original image capture accepts a single PNG or JPEG frame.")
             image.verify()

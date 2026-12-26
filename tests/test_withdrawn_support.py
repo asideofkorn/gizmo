@@ -4,8 +4,10 @@ import json
 import pathlib
 import re
 import unittest
+from unittest.mock import patch
 import uuid
 
+import core as core_module
 import test_source_trust
 from test_claim_updates import VALUE
 
@@ -202,6 +204,66 @@ class ReachTable(Fixture, unittest.TestCase):
                                                          text='New fictional text.'))
         for row in self.found(partly):
             self.assertNotIn(SECRET, json.dumps(row))
+
+
+class SharedIdTests(Fixture, unittest.TestCase):
+    """An operation ID becomes its record's ID. Workspaces saved before that ID was checked can hold two records under
+    one ID: what cites the ID rests on both. New saves refuse an ID that is taken."""
+
+    def save_under(self, shared, sources, core=None):
+        """An observation saved, as before the check, under an ID another record already has."""
+        with patch.object(core_module, '_refuse_taken', lambda *_: None, create=True):
+            return (core or self.core).capture_observation(shared, 'library', 'Atlas shared', SECRET, sources,
+                                                           self.head())['result']['source_id']
+
+    def test_what_cites_a_shared_id_rests_on_every_record_under_it(self):
+        self.loan()
+        gone, kept = self.save('Fictional note A.', trust='untrusted'), self.save('Fictional note B.', trust='untrusted')
+        shared = self.core.capture_task(self.op(), kept['source_id'], kept['revision'], 'Fictional errand',
+                                        self.head())['result']['task_id']
+        self.assertEqual(self.save_under(shared, [gone['source_id']]), shared)
+        citing = self.record('observation', [shared])
+        claims = [self.agent.capture_claim(self.op(), 'library', f'Atlas {n}', 'loan', VALUE, [
+            {'source_id': cited, 'revision': self.head(), 'locator': 'line 1'}], self.rev())['result']['claim_id']
+            for n, cited in enumerate((shared, citing))]
+        self.withdraw(gone)
+        reads = [self.core.get_context(query) for query in (shared, citing, gone['source_id'], 'Atlas shared')]
+        view = self.view()
+        self.assertNotIn(SECRET, json.dumps([*reads, view, self.core.list_tasks()]))
+        for row in (*reads[0]['matches'], *reads[1]['matches']):
+            if row.get('kind') == 'observation':
+                self.assertTrue(row['affected_by_withdrawal'])
+        for record in (shared, citing):
+            self.assertTrue(any(row.get('affected_by_withdrawal') for row in self.found(record)), record)
+        self.assertFalse({row['claim_id'] for row in view['matches']} & set(claims))
+        self.assertLessEqual(set(claims), {gap['claim_id'] for gap in view['gaps'] if gap.get('affected_by_withdrawal')})
+
+    def test_a_save_refuses_an_id_another_record_has_and_a_retry_still_answers(self):
+        note = self.save('Fictional note.', trust='untrusted')
+        ids = {'input': note['source_id'],
+               'entity': self.core.capture_entity(self.op(), 'Fictional Place', [note['source_id']],
+                                                  self.head())['result']['entity_id'],
+               'task': self.core.capture_task(self.op(), note['source_id'], note['revision'], 'Fictional errand',
+                                              self.head())['result']['task_id']}
+        gone = self.save('Fictional note, withdrawn.', trust='untrusted')
+        self.withdraw(gone)
+        ids['withdrawn input'] = gone['source_id']
+        record = self.record('observation', [note['source_id']])
+        for name, taken in ids.items():
+            for save in (lambda: self.core.capture_observation(taken, 'library', 'Atlas', KEPT, [note['source_id']], self.head()),
+                         lambda: self.core.correct_record(taken, record, 'Fictional reason', self.head(), text=KEPT)):
+                with self.subTest(name):
+                    before = self.head()
+                    with self.assertRaisesRegex(ValueError, 'already the ID of a saved record'):
+                        save()
+                    self.assertEqual(self.head(), before)
+        op = self.op()
+        saved = [self.core.capture_observation(op, 'library', 'Atlas', KEPT, [note['source_id']], self.head())
+                 for _ in range(2)]
+        self.assertEqual(saved[0], saved[1])
+        op, head = self.op(), self.head()
+        corrected = [self.core.correct_record(op, record, 'Fictional reason', head, text=KEPT) for _ in range(2)]
+        self.assertEqual(corrected[0], corrected[1])
 
 
 class ReadPathMatrix(Fixture):

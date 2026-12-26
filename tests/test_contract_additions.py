@@ -1054,6 +1054,11 @@ class ContractAdditionTests(unittest.TestCase):
         # The rival takes part in the group but is the one held back: the matched claim stays matched.
         held = next(c for c in self.agent.query_domain('library')['provisional'] if c['claim_id'] == rival)
         self.assertEqual((held['reason'], held['cardinality_conflict'], self.matched()), ('provisional_field', True, True))
+        # Short rows say so too: which fields are unreviewed, and that the claim is held back in a conflict.
+        short = next(c for c in self.agent.query_domain('library', detail='summary', value_fields=['stage'])['provisional']
+                     if c['claim_id'] == rival)
+        self.assertEqual((short['reason'], short['provisional_fields'], short['cardinality_conflict'], short['value']),
+                         ('provisional_field', ['desk_note'], True, held['value']))
         # Once desk_note is reviewed the two would tie and both leave matches, so the confirm is refused whole.
         with self.assertRaisesRegex(ValueError, f'out of matches: {self.claim}.*Nothing was saved'):
             self.review([{'addition_id': addition, 'decision': 'confirm'}])

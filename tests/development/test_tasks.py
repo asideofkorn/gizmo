@@ -83,6 +83,34 @@ class TaskTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "observation format"):
             self.core.get_context("Pinecone", domain="tasks")
 
+    def test_summary_lists_every_task_and_says_what_it_leaves_out(self):
+        rev = self.rev
+        for n in range(30):
+            saved = self.core.capture_input(f"said-{n}", "Mention", "observation", f"Shop errand {n}, due 2026-04-01", "full",
+                                            "Tester", "2026-03-04", ["test"], rev)
+            extra = {"context": "Fictional detail " * 30, "due_date": "2026-04-01", "due_evidence": "due 2026-04-01"} if n % 2 else {}
+            rev = self.core.capture_task(f"task-{n}", saved["result"]["source_id"], saved["revision"], f"Shop errand {n}",
+                                         saved["revision"], **extra)["revision"]
+        full, short = self.core.list_tasks(), self.core.list_tasks(detail="summary")
+        self.assertEqual(self.core.list_tasks(detail="full"), full)
+        self.assertNotIn("detail", full)
+        self.assertEqual((short["total"], short["revision"], short["status"]), (31, full["revision"], full["status"]))
+        # Same tasks, same order, and nothing recorded about dates or priority goes missing.
+        for key in ("task_id", "title", "status", "due_date", "priority"):
+            self.assertEqual([row.get(key) for row in short["matches"]], [row[key] for row in full["matches"]])
+        self.assertEqual([row.get("has_context", False) for row in short["matches"]],
+                         [bool(row["context"]) for row in full["matches"]])
+        self.assertEqual(set(short["row_fields_left_out"]), {key for row in full["matches"] for key in row}
+                         - {"task_id", "title", "status", "due_date", "priority"})
+        self.assertLess(len(json.dumps(short)) * 5, len(json.dumps(full)))
+        # The way back the note names gives the full row.
+        for row in (short["matches"][0], short["matches"][-1]):
+            self.assertEqual(self.core.find_tasks(row["task_id"])["matches"],
+                             [full_row for full_row in full["matches"] if full_row["task_id"] == row["task_id"]])
+        self.assertEqual(self.core.find_tasks("errand", detail="summary")["total"], 30)
+        with self.assertRaises(ValueError):
+            self.core.list_tasks(detail="short")
+
     def test_capture_retry_source_validation_and_ambiguity(self):
         capture = self.core.capture_input("said", "Mention", "observation", "Return the shop bolts",
                                           "full", "Tester", "2026-03-04", ["test"], self.rev)

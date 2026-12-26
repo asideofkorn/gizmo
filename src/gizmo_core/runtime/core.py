@@ -33,7 +33,7 @@ import search_terms
 import task_domain
 import uploads
 import workspace_label
-from store import Store, Conflict
+from store import REVISION_CHANGED, Store, Conflict
 from upload_tools import UploadTools
 
 
@@ -192,6 +192,15 @@ def _upload_salt(upload):
     return {"upload_salt": upload["salt"]} if upload and upload.get("salt") else {}
 
 
+def _refuse_taken(state, op):
+    """An operation ID becomes its new record's ID, so it may not be one that something else already has. Runs only
+    for a new operation: a retry is answered from its receipt first."""
+    if any(op in (state.get(name) or {}) for name in ("inputs", "events", "personal_tasks", "entities", "proposals", "uploads",
+                                                      "source_registry", "withdrawn_inputs", "withdrawn_records")) \
+            or op in withdrawn_support.stubs(state):
+        raise ValueError("This operation_id is already the ID of a saved record. Use a new, opaque operation ID.")
+
+
 def _refuse_affected(state, record_id, done):
     """A write must neither return the content reads withhold nor carry it forward under the remaining sources, as
     if those were what it rested on (withdrawn_support)."""
@@ -276,8 +285,7 @@ class Core(UploadTools):
         from evolution import EvolutionStore
         if getattr(self.store, "is_postgres", False):
             return True
-        return self.store._git("rev-parse", "--verify", "--quiet", EvolutionStore.ref,
-                               check=False).returncode == 0
+        return self.store._resolve(EvolutionStore.ref, confirm=False) is not None
 
     def get_capture_skill(self, expected_sha256: str | None = None) -> dict[str, Any]:
         """Return Core's capture skill (SKILL.md text and SHA-256). Guidance only: it grants no permission.
@@ -691,16 +699,18 @@ class Core(UploadTools):
         except ValueError:
             return False
 
-    def list_tasks(self, status: Literal["open", "completed"] = "open") -> dict[str, Any]:
-        """List tasks in the selected workspace, open by default."""
+    def list_tasks(self, status: Literal["open", "completed"] = "open",
+                   detail: Literal["full", "summary"] = "full") -> dict[str, Any]:
+        """List tasks in the selected workspace, open by default. detail="summary" lists them all in short rows."""
         revision, state = self._read()
-        return task_domain.select(state, revision, status=status)
+        return task_domain.select(state, revision, status=status, detail=detail)
 
-    def find_tasks(self, query: str, status: Literal["open", "completed"] | None = None) -> dict[str, Any]:
+    def find_tasks(self, query: str, status: Literal["open", "completed"] | None = None,
+                   detail: Literal["full", "summary"] = "full") -> dict[str, Any]:
         """Find task candidates by terms, exact task ID, or source ID."""
         _required(query, "query")
         revision, state = self._read()
-        return task_domain.select(state, revision, query, status)
+        return task_domain.select(state, revision, query, status, detail)
 
     def capture_task(self, operation_id: str, source_id: str, source_revision: str, title: str,
                      expected_revision: str, context: str | None = None,
@@ -766,6 +776,16 @@ class Core(UploadTools):
                     "expected_revision is not a revision of this workspace: its history has no such revision. It "
                     "may come from another Gizmo workspace. Do not retry this write here with it; if this is the "
                     "workspace you meant, call discover for its current revision.") from None
+            # The store's bare refusal of a stale revision (whole-workspace, or per record when the revision is
+            # gone from its history or older than a purge) names no next step, so an app kept sending the revision
+            # it read before its own last save. Refusals that already say what moved keep their own message. The
+            # store counted the conflict before this point; keep the prefix that logs key on.
+            if getattr(exc, "write_conflict", None) and str(exc) == REVISION_CHANGED + ".":
+                raise Conflict(
+                    REVISION_CHANGED + ": expected_revision is no longer the current revision, and this write needs "
+                    "the current one. Nothing was changed. Every save returns the workspace's new revision: pass the "
+                    "revision your latest save returned, or call discover for the current one, check that what you "
+                    "meant to change still holds, then retry with the same operation_id.") from None
             raise
         if self.label is not None and isinstance(answer, dict):
             answer = {**answer, "workspace": self.label}  # in the answer only, never in the stored receipt
@@ -888,19 +908,25 @@ class Core(UploadTools):
                                                                            channel=channel)},
                               expected_revision, apply, additive=True)
         if receipt["result"]["status"] == "captured":
-            # A new capture is described from the state its write produced, without loading the workspace again;
-            # only a retry answered from its stored receipt reads the level in effect now (a raise may have followed).
-            state = written[-1] if written else self._read()[1]
-            receipt["result"] = input_capture.describe(receipt["result"], content, state=state)
+            receipt["result"] = input_capture.describe(receipt["result"], content,
+                                                       state=self._state_after(receipt, written))
         return receipt
 
-    def _level_now(self, receipt):
+    def _state_after(self, receipt, written):
+        """The state to describe a capture from. A new capture uses the one its own write published (written, set by
+        apply), without loading the workspace again. A retry answered from its stored receipt reads the current one:
+        a raise may have followed, also when apply ran and then lost the race to the same operation."""
+        if written and written[-1].published == receipt["revision"]:
+            return written[-1]
+        return self._read()[1]
+
+    def _level_now(self, receipt, written):
         """A capture's answer shows the input's level in effect now, not the one its stored receipt kept: a retry
         after a raise reports the raise."""
         result = receipt.get("result") or {}
         if "trust" not in result:
             return receipt
-        state = self._read()[1]
+        state = self._state_after(receipt, written)
         row = state.get("inputs", {}).get(result.get("source_id"))
         if row is None:
             return receipt
@@ -1047,11 +1073,12 @@ class Core(UploadTools):
                       captured: str | None = None, sensitivity: Sensitivity = "normal",
                       version_of_source_id: str | None = None, source_ref: str | None = None,
                       trust: TrustLevel | None = None, channel: Channel | None = None) -> dict[str, Any]:
-        """Retain authorized original PNG, JPEG or HEIC/HEIF bytes with an exact receipt.
+        """Retain authorized original PNG, JPEG, GIF or HEIC/HEIF bytes with an exact receipt.
 
         Supply one permitted local path or standard base64. Limit: 20 MiB decoded. Through the local
         relay a path is read on the client side and arrives as base64; remote profiles accept inline
         bytes only. HEIC/HEIF is checked structurally (container and image extents), not decoded.
+        A GIF keeps its animation; original_image.frames gives its number of frames.
         The source URL and revision identify provenance; Core never fetches the URL.
         Retrieve the original by its source ID. Keep interpretations in separately
         sourced observations. A version (version_of_source_id) gives the earlier input's source_url, or none
@@ -1143,8 +1170,10 @@ class Core(UploadTools):
                   "path": f"inputs/{_capture_day(capture_date) or 'undated'}-{source_id}.md",
                   "content_sha256": hashlib.sha256(b"").hexdigest()}
         vault = image_capture.Originals(self.store)
+        written = []
 
         def apply(state, _revision):
+            written[:] = [state]
             if version_of_source_id is not None:
                 previous = state.get("inputs", {}).get(version_of_source_id)
                 if previous is None:
@@ -1176,7 +1205,7 @@ class Core(UploadTools):
             if receipt["result"]["status"] == "captured":
                 vault.read(source_id, original)
                 receipt["result"]["original_integrity"] = "verified"
-        return self._level_now(receipt)
+        return self._level_now(receipt, written)
 
     def get_image_original(self, source_id: str) -> dict[str, Any]:
         """Read verified original bytes for an active image or document (PDF) source in this workspace."""
@@ -1340,8 +1369,10 @@ class Core(UploadTools):
         cards = file_import.vcards(content) if fmt == "vcard" else []
 
         vault = image_capture.Originals(self.store) if original else None
+        written = []
 
         def apply(state, revision):
+            written[:] = [state]
             same = _same_as(state, source_id, fingerprint, source_ref)
             if upload:
                 upload["before"](state, source_id)
@@ -1382,14 +1413,14 @@ class Core(UploadTools):
             return result
         if vault is None:
             return self._level_now(self._write(operation_id, {"tool": "capture_file", **_request(
-                fields, trust=trust, author_kind=author_kind, channel=channel)}, expected_revision, apply, additive=True))
+                fields, trust=trust, author_kind=author_kind, channel=channel)}, expected_revision, apply, additive=True), written)
         with vault.write_lock():
             receipt = self._write(operation_id, {"tool": "capture_file", **_request(fields, trust=trust, author_kind=author_kind, channel=channel), **_upload_salt(upload)}, expected_revision, apply,
                                   additive=True)
             if receipt["result"].get("status") == "captured":
                 vault.read(source_id, original)
                 receipt["result"]["original_integrity"] = "verified"
-        return self._level_now(receipt)
+        return self._level_now(receipt, written)
 
     @request_metrics.measured("input_retrieval", "input_scans")
     def _raw_inputs(self, state, query, with_truncation=False, input_type=None, limit=SEARCH_LIMIT):
@@ -1734,6 +1765,7 @@ class Core(UploadTools):
             row["domain_status"] = "provisional"
 
         def apply(state, rev):
+            _refuse_taken(state, op)
             self._check_sources(state, rev, sources, domain)
             entity_domain.validate_links(state, details.get("entities"), details.get("relations"))
             if domain == "recipes":
@@ -1991,8 +2023,8 @@ class Core(UploadTools):
         """Correct the latest version of a saved record. The correction supersedes it; readers see
         the latest version, and the earlier one stays readable by its exact ID.
         A decision recorded with the user's explicit approval changes only with their word: save it with
-        capture_input(trust='trusted') and pass approval='explicit', approved_by and approval_sources, as for record_decision.
-        The same call records their answer to a proposed decision, with status=confirmed."""
+        capture_input(trust='trusted') and pass approval='explicit', approved_by and approval_sources, as for record_decision,
+        with the revision that save returned as expected_revision. The same call records their answer to a proposed decision, with status=confirmed."""
         _required(record_id, "record ID")
         _required(reason, "reason")
         supplied = dict(subject=subject, text=text, sources=sources, status=status, rationale=rationale,
@@ -2007,6 +2039,7 @@ class Core(UploadTools):
 
         def apply(state, rev):
             events = state.get("events", {})
+            _refuse_taken(state, operation_id)
             if record_id in state.get("withdrawn_records", {}):
                 raise ValueError("This record was withdrawn.")
             old = events.get(record_id)
@@ -2120,6 +2153,7 @@ class Core(UploadTools):
                              "withdraw_input.")
         module = inventory_domain if domains[action] == "inventory" else recipe_domain
         def apply(state, rev):
+            _refuse_taken(state, operation_id)
             preview = module.preview(state, rev, action, arguments)
             proposal = {"proposal_id": operation_id, "domain": domains[action], "action": action,
                         "arguments": arguments, "preview": preview, "base_revision": rev, "approval": "proposed"}
