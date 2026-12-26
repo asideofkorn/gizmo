@@ -33,7 +33,7 @@ import search_terms
 import task_domain
 import uploads
 import workspace_label
-from store import Store, Conflict
+from store import REVISION_CHANGED, Store, Conflict
 from upload_tools import UploadTools
 
 
@@ -776,6 +776,16 @@ class Core(UploadTools):
                     "expected_revision is not a revision of this workspace: its history has no such revision. It "
                     "may come from another Gizmo workspace. Do not retry this write here with it; if this is the "
                     "workspace you meant, call discover for its current revision.") from None
+            # The store's bare refusal of a stale revision (whole-workspace, or per record when the revision is
+            # gone from its history or older than a purge) names no next step, so an app kept sending the revision
+            # it read before its own last save. Refusals that already say what moved keep their own message. The
+            # store counted the conflict before this point; keep the prefix that logs key on.
+            if getattr(exc, "write_conflict", None) and str(exc) == REVISION_CHANGED + ".":
+                raise Conflict(
+                    REVISION_CHANGED + ": expected_revision is no longer the current revision, and this write needs "
+                    "the current one. Nothing was changed. Every save returns the workspace's new revision: pass the "
+                    "revision your latest save returned, or call discover for the current one, check that what you "
+                    "meant to change still holds, then retry with the same operation_id.") from None
             raise
         if self.label is not None and isinstance(answer, dict):
             answer = {**answer, "workspace": self.label}  # in the answer only, never in the stored receipt
@@ -2012,8 +2022,8 @@ class Core(UploadTools):
         """Correct the latest version of a saved record. The correction supersedes it; readers see
         the latest version, and the earlier one stays readable by its exact ID.
         A decision recorded with the user's explicit approval changes only with their word: save it with
-        capture_input(trust='trusted') and pass approval='explicit', approved_by and approval_sources, as for record_decision.
-        The same call records their answer to a proposed decision, with status=confirmed."""
+        capture_input(trust='trusted') and pass approval='explicit', approved_by and approval_sources, as for record_decision,
+        with the revision that save returned as expected_revision. The same call records their answer to a proposed decision, with status=confirmed."""
         _required(record_id, "record ID")
         _required(reason, "reason")
         supplied = dict(subject=subject, text=text, sources=sources, status=status, rationale=rationale,
