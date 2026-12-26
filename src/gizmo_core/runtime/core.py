@@ -700,16 +700,18 @@ class Core(UploadTools):
         except ValueError:
             return False
 
-    def list_tasks(self, status: Literal["open", "completed"] = "open") -> dict[str, Any]:
-        """List tasks in the selected workspace, open by default."""
+    def list_tasks(self, status: Literal["open", "completed"] = "open",
+                   detail: Literal["full", "summary"] = "full") -> dict[str, Any]:
+        """List tasks in the selected workspace, open by default. detail="summary" lists them all in short rows."""
         revision, state = self._read()
-        return task_domain.select(state, revision, status=status)
+        return task_domain.select(state, revision, status=status, detail=detail)
 
-    def find_tasks(self, query: str, status: Literal["open", "completed"] | None = None) -> dict[str, Any]:
+    def find_tasks(self, query: str, status: Literal["open", "completed"] | None = None,
+                   detail: Literal["full", "summary"] = "full") -> dict[str, Any]:
         """Find task candidates by terms, exact task ID, or source ID."""
         _required(query, "query")
         revision, state = self._read()
-        return task_domain.select(state, revision, query, status)
+        return task_domain.select(state, revision, query, status, detail)
 
     def capture_task(self, operation_id: str, source_id: str, source_revision: str, title: str,
                      expected_revision: str, context: str | None = None,

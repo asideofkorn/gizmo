@@ -269,6 +269,42 @@ def reference_candidate_evidence(candidate, evidence):
     return result
 
 
+SUMMARY_KEYS = ('claim_id', 'subject', 'predicate', 'original_predicate', 'version', 'value', 'effective_from', 'effective_to',
+                'approval', 'approval_trust', 'cited_trust', 'reason', 'closed_on', 'closed_by', 'retired', 'missing_terms')
+SUMMARY_NOTE = (
+    'Short rows for scanning a domain. Counts, paging, conflicts and the reason a claim is provisional are as in full. '
+    'row_fields_left_out names every field the full rows have and these do not, such as sources, evidence and '
+    'field_updates (which source and approval each field rests on). A claim under a standing rule keeps standing_rule_status. '
+    'proposed is always in full. Read a claim in full with '
+    'query_domain(domain, query=<claim_id>), with include_history=True for a closed or retired one, before citing it, '
+    'changing it or relying on it.')
+
+
+def summary_rows(result, value_fields=None):
+    """The claims of an already authorized query_domain answer in short rows. Only removes; says what it removed."""
+    left_out, values_left_out = set(), set()
+    def short(row):
+        item = {key: row[key] for key in SUMMARY_KEYS if row.get(key) not in (None, [])}
+        left_out.update(key for key in row if key not in SUMMARY_KEYS)
+        if 'standing_rule' in row: item['standing_rule_status'] = row['standing_rule']['status']
+        # A provisional claim keeps its whole value: the field in dispute may be one the caller did not name.
+        if value_fields is not None and 'reason' not in row and isinstance(row['value'], dict):
+            values_left_out.update(set(row['value']) - set(value_fields))
+            item['value'] = {key: value for key, value in row['value'].items() if key in value_fields}
+        else:
+            item['value'] = row['value']
+        return item
+    for key in ('matches', 'provisional', 'history'):
+        if key in result: result[key] = [short(row) for row in result[key]]
+    dropped = ('sources', 'support')
+    left_out.update(key for gap in result['gaps'] for key in dropped if key in gap)
+    result['gaps'] = [{key: value for key, value in gap.items() if key not in dropped} for gap in result['gaps']]
+    result.update(detail='summary', detail_note=SUMMARY_NOTE, row_fields_left_out=sorted(left_out))
+    if value_fields is not None:
+        result.update(value_fields=list(value_fields), value_fields_left_out=sorted(values_left_out))
+    return result
+
+
 def compact_query_evidence(response):
     """Factor only already-authorized query evidence; preserve every field."""
     result=copy.deepcopy(response);metadata_table={}
@@ -1358,8 +1394,13 @@ class Evolution:
                      at: str | None = None, query: str | None = None,
                      evidence_format: Literal['full','compact_v1'] = 'full',
                      include_contract: bool = False, limit: int = 20, offset: int = 0,
-                     include_history: bool = False) -> dict[str, Any]:
-        """Query current source-checked claims. Optional compact_v1 shares exact evidence
+                     include_history: bool = False, detail: Literal['full','summary'] = 'full',
+                     value_fields: list[str] | None = None) -> dict[str, Any]:
+        """Query current source-checked claims. To scan or page through a domain, pass detail='summary':
+        short rows with each claim's value, approval and cited_trust but no sources or evidence, and
+        value_fields=['stage', ...] to keep only those fields of an object value (provisional claims
+        keep all of theirs). Then read the claims that
+        matter in full with query=<claim_id>. Optional compact_v1 shares exact evidence
         metadata via the response table/join note; citation bindings stay inline.
         Full (default) retains inline evidence. Contract inspection is opt-in via
         include_contract=True or discover_evolution(include_details=True).
@@ -1376,6 +1417,12 @@ class Evolution:
             raise ValueError('evidence_format must be full or compact_v1.')
         if type(limit) is not int or not 1 <= limit <= 100 or type(offset) is not int or offset < 0:
             raise ValueError('Use limit 1–100 and a nonnegative offset.')
+        if detail not in ('full', 'summary'): raise ValueError('detail must be full or summary.')
+        if detail == 'summary' and evidence_format != 'full':
+            raise ValueError("detail='summary' returns no evidence; leave evidence_format out.")
+        if value_fields is not None and (detail != 'summary' or not isinstance(value_fields, list) or not value_fields
+                                         or not all(isinstance(field, str) and field for field in value_fields)):
+            raise ValueError("value_fields is a list of field names, used with detail='summary'.")
         if type(include_history) is not bool: raise ValueError('include_history is true or false.')
         domain_name(domain); day(at)
         revision,state = self.store.read()
@@ -1458,6 +1505,7 @@ class Evolution:
                       truncated=more or offset > 0, next_offset=offset + limit if more else None,
                       scope_note='Current source-checked domain; lexical candidates are not proof of an answer. Gaps are separate from matches.',
                       contract_included=include_contract)
+        if detail == 'summary': return summary_rows(result, value_fields)
         return compact_query_evidence(result) if evidence_format=='compact_v1' else result
 
     def get_extraction_coverage(self, work_id: str) -> dict[str, Any]:

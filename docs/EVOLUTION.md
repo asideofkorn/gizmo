@@ -410,6 +410,16 @@ are separate. All relevant source/conflict checks run before ranking. Request
 `query_domain(..., include_contract=True)` for full contract inspection, or
 `discover_evolution(..., include_details=True)` for detailed discovery.
 
+To scan, ask for short rows. `query_domain(domain, detail="summary")` returns each
+claim's value, dates, approval, `cited_trust` and provisional reason, without sources,
+evidence or field updates; `value_fields=["stage"]` keeps only those fields of an
+object value and `value_fields_left_out` names the rest
+(a provisional claim keeps its whole value). Counts, paging and conflict
+checks are the same, and waiting proposals stay in full. `list_tasks(detail="summary")`
+lists every task with its ID, title, status and any due date and priority. Both name every
+field not shown in `row_fields_left_out`. Read a row in full, with `query=<claim_id>` or
+`find_tasks(query=<task_id>)`, before citing or changing it. Full is the default.
+
 Saved inputs include expansion metadata. Use
 `get_input_passage(source_id, revision, start_line, end_line)` for an exact,
 revision-checked passage (up to 200 lines and 20,000 characters per call; lines are

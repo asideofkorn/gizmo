@@ -223,6 +223,10 @@ class StandingRuleTests(Fixture, unittest.TestCase):
         current = self.read(claim)
         self.assertEqual((current['approval'], current['value']['stage'], current['standing_rule']['status']),
                          ('standing', 'ready', 'removed'))
+        short, = self.agent.query_domain('library', detail='summary')['matches']
+        self.assertEqual((short['approval'], short['standing_rule_status']), ('standing', 'removed'))
+        self.assertEqual(short['approval_trust'], current['approval_trust'])
+        self.assertIn('standing_rule', self.agent.query_domain('library', detail='summary')['row_fields_left_out'])
         self.rejected(ValueError, 'no longer in force', lambda: self.move(claim, rule, 'lent', self.notice('Lent.')))
         self.rejected(ValueError, 'no longer in force', lambda: self.end(rule))
         self.assertNotIn('standing_rules', self.core.discover(domain='library'))
