@@ -17,6 +17,9 @@ import tempfile
 import time
 from uuid import uuid4
 
+import read_session
+from store import Conflict
+
 
 WORK_TYPES = {"claim-extract", "claim-reconcile", "domain-draft", "domain-evaluate", "identity-reconcile", "claim-repair", "repair-review"}
 MAX_CONTEXT_BYTES = 1_000_000
@@ -351,6 +354,16 @@ def _positive(value, name, maximum):
         raise ValueError(f"{name} must be positive and at most {maximum}.")
 
 
+def _read(call, *args):
+    """A queue read under one request scope, as the MCP server runs it: the workspace is loaded once, not once
+    for every source of every claim. Reads only; the model step and every write stay outside the scope."""
+    try:
+        with read_session.scope():
+            return call(*args)
+    except Conflict:
+        return call(*args)  # A Git ref moved during the scoped read, which refuses to mix revisions; read plainly.
+
+
 def run(evolution, handler=None, *, client=None, max_jobs=10, timeout=120, total_seconds=300,
         clock=time.monotonic, wall_clock=time.time):
     """Advance eligible jobs, stopping on idle or bounded work/time consumption.
@@ -374,7 +387,7 @@ def run(evolution, handler=None, *, client=None, max_jobs=10, timeout=120, total
         if remaining <= 0:
             report["stop_reason"] = "time_budget"
             break
-        work = evolution.list_evolution_work()
+        work = _read(evolution.list_evolution_work)
         # Accepted effects have already passed the reasoning lease fence. Drain
         # them before new work, including recovery when no reasoning job remains.
         awaiting = work.get("awaiting_apply", [])
@@ -410,7 +423,7 @@ def run(evolution, handler=None, *, client=None, max_jobs=10, timeout=120, total
         attempt = claimed["attempt"]
         result_row = {"work_id": work_id, "attempt": attempt}
         try:
-            context = evolution.get_evolution_work(work_id, attempt)
+            context = _read(evolution.get_evolution_work, work_id, attempt)
             spec = context.get("spec", {})
             kind = context.get("type")
             scoped = kind == "claim-extract" and spec.get("context_format") == "extraction_evidence_v1"
