@@ -18,6 +18,9 @@ from postgres_store import PostgresStore
 import read_session
 from store import Conflict
 
+# Core rewrites the store's bare stale-revision refusal into one that says how to retry.
+STALE_RETRY = r'^Workspace revision changed: expected_revision is no longer the current revision.*same operation_id\.$'
+
 
 @unittest.skipUnless(os.environ.get('GIZMO_TEST_PG_DSN'),'Dedicated PostgreSQL test database required')
 class PostgresStoreTests(unittest.TestCase):
@@ -534,9 +537,9 @@ class PerRecordConcurrencyTests(unittest.TestCase):
         self.core.withdraw_record('op-withdraw-task', first, 'fixture withdrawal', self.rev())
         # Withdrawal removes the stored task, so a stale write no longer finds the record its check
         # needs (see _task_reads) and is refused as a whole-scope conflict before it runs.
-        with self.assertRaisesRegex(Conflict, r'^Workspace revision changed\.$'):
+        with self.assertRaisesRegex(Conflict, STALE_RETRY):
             self.core.update_task('op-edit-gone', first, 'fixture rename', stale, title='Gone')
-        with self.assertRaisesRegex(Conflict, r'^Workspace revision changed\.$'):
+        with self.assertRaisesRegex(Conflict, STALE_RETRY):
             self.core.set_task_status('op-done-gone', first, 'completed', stale)
         self.core.set_task_status('op-done-other', second, 'completed', stale)  # Another task: accepted.
         self.assertNotIn(first, self.core.store.read()[1].get('personal_tasks', {}))
@@ -552,7 +555,7 @@ class PerRecordConcurrencyTests(unittest.TestCase):
             state.setdefault('withdrawn_records', {})[task] = {'source_id': task, 'status': 'withdrawn'}
             return {}
         self.core.store.transact('op-tombstone', {}, self.rev(), tombstone)
-        with self.assertRaisesRegex(Conflict, r'^Workspace revision changed\.$'):
+        with self.assertRaisesRegex(Conflict, STALE_RETRY):
             self.core.set_task_status('op-done-tombstoned', task, 'completed', stale)
 
     def test_a_stale_status_change_is_refused_when_its_task_changed(self):
@@ -569,7 +572,7 @@ class PerRecordConcurrencyTests(unittest.TestCase):
         task, = self.tasks(1)
         stale = self.rev()
         self.core.capture_task('op-unrelated', *self.source, 'Dust shelf 0', self.rev(), locator='line 1 again')
-        with self.assertRaisesRegex(Conflict, r'^Workspace revision changed\.$'):
+        with self.assertRaisesRegex(Conflict, STALE_RETRY):
             self.core.update_task('op-priority', task, 'fixture priority', stale, priority='high',
                                   priority_evidence='Fictional chore 0')
         self.assert_gapless()
@@ -699,10 +702,10 @@ class PerRecordConcurrencyTests(unittest.TestCase):
         self.core.correct_entity('op-relabel', survivor, 'fixture correction', self.rev(), label='Fixture Shelf Shop')
         # The merge changes only the merged-away handle and a new decision, not the surviving handle:
         # per record it would pass, so confirm_identity keeps the whole-scope check.
-        with self.assertRaisesRegex(Conflict, r'^Workspace revision changed\.$'):
+        with self.assertRaisesRegex(Conflict, STALE_RETRY):
             self.core.confirm_identity('op-merge', answer, stale, basis='fixture answer', **yes)
         # Strict even when nothing it changes moved: an edit of an untouched handle from a stale revision.
-        with self.assertRaisesRegex(Conflict, r'^Workspace revision changed\.$'):
+        with self.assertRaisesRegex(Conflict, STALE_RETRY):
             self.core.correct_entity('op-stale-edit', merged, 'fixture correction', stale, label='Fixture Owner')
         merged_now = self.core.confirm_identity('op-merge-current', answer, self.rev(), basis='fixture answer', **yes)
         self.assertEqual(merged_now['result']['answers'][0]['status'], 'merged')
@@ -828,6 +831,30 @@ class TransactRuleTests(unittest.TestCase):
                              ('approval_sources', []), ('standing_rule', {})):
             with self.subTest(field=field), self.assertRaisesRegex(Conflict, r'^Workspace revision changed\.$'):
                 self.task_write('update_task', 'pg:stale', **{field: value})
+
+    def test_core_turns_a_bare_stale_refusal_into_one_that_says_how_to_retry(self):
+        from core import Core
+        core = Core.__new__(Core)
+        core.writable, core.label = True, None
+        for state, payload in (({}, {'tool': 'correct_entity'}), ({}, {'tool': 'update_task', 'task_id': 'task-1'})):
+            core.store = bare_store(state=state)
+            with self.subTest(payload=payload), self.assertRaisesRegex(Conflict, STALE_RETRY):
+                core._write('op-fixture', payload, 'pg:stale', lambda state, rev: self.fail('A stale write ran'))
+        # A per-record refusal that says what moved keeps its own message.
+        from store import write_conflict
+        core.store = bare_store()
+        moved = 'Workspace revision changed: a record this write changes or reads was changed after expected_revision.'
+        def refuse(*args):
+            raise write_conflict(moved, per_record=True)
+        core.store._transact_once = refuse
+        with self.assertRaisesRegex(Conflict, '^' + moved.replace('.', r'\.') + '$'):
+            core._write('op-fixture', {'tool': 'update_task'}, 'pg:stale', None)
+        # A bare per-record refusal (a revision older than a purge) says how to retry too.
+        def purged(*args):
+            raise write_conflict('Workspace revision changed.', per_record=True)
+        core.store._transact_once = purged
+        with self.assertRaisesRegex(Conflict, STALE_RETRY):
+            core._write('op-fixture', {'tool': 'update_task'}, 'pg:stale', None)
 
     def test_a_payload_without_an_operation_name_is_strict(self):
         with self.assertRaisesRegex(Conflict, 'Workspace revision changed'):

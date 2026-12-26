@@ -33,7 +33,7 @@ import search_terms
 import task_domain
 import uploads
 import workspace_label
-from store import Store, Conflict
+from store import REVISION_CHANGED, Store, Conflict
 from upload_tools import UploadTools
 
 
@@ -776,15 +776,16 @@ class Core(UploadTools):
                     "expected_revision is not a revision of this workspace: its history has no such revision. It "
                     "may come from another Gizmo workspace. Do not retry this write here with it; if this is the "
                     "workspace you meant, call discover for its current revision.") from None
-            # The store's bare refusal of a stale revision on a whole-workspace check names no next step, so an app
-            # kept sending the revision it read before its own last save. Keep the prefix that logs and metrics key on.
-            if getattr(exc, "write_conflict", None) == "revision" and str(exc) == "Workspace revision changed.":
+            # The store's bare refusal of a stale revision (whole-workspace, or per record when the revision is
+            # gone from its history or older than a purge) names no next step, so an app kept sending the revision
+            # it read before its own last save. Refusals that already say what moved keep their own message. The
+            # store counted the conflict before this point; keep the prefix that logs key on.
+            if getattr(exc, "write_conflict", None) and str(exc) == REVISION_CHANGED + ".":
                 raise Conflict(
-                    "Workspace revision changed: expected_revision is no longer the current revision, and this change "
-                    "to an existing record needs the current one. Nothing was changed. Every save returns the "
-                    "workspace's new revision: pass the revision your latest save returned, or call discover for the "
-                    "current one, check the record still says what you meant to change, then retry with the same "
-                    "operation_id.") from None
+                    REVISION_CHANGED + ": expected_revision is no longer the current revision, and this write needs "
+                    "the current one. Nothing was changed. Every save returns the workspace's new revision: pass the "
+                    "revision your latest save returned, or call discover for the current one, check that what you "
+                    "meant to change still holds, then retry with the same operation_id.") from None
             raise
         if self.label is not None and isinstance(answer, dict):
             answer = {**answer, "workspace": self.label}  # in the answer only, never in the stored receipt
