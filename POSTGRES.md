@@ -162,6 +162,48 @@ Apply the schema and build the index (operator profile):
 gizmo-core-postgres --root "$HOME/.local/share/gizmo-personal" reindex-search
 ```
 
+## What a server keeps between reads
+
+Loading a workspace is most of what a read costs, and most reads follow one that
+saw the same data. So a server process keeps what its last reads loaded and uses
+it for the next read when nothing changed (`snapshot_cache.py`).
+
+- **What is kept.** For one version of one workspace: the loaded state of each scope
+  and role this process read, with its receipts, plus the role's withheld source IDs
+  and file-path bindings. File contents, checked evidence and answers are not kept.
+  Roles never share an entry. A write always loads its own copy and never uses this.
+- **When it is used.** Every read first asks the database, inside its own read-only
+  transaction, for the workspace's sequence number, the revisions of all three scopes,
+  the database's identity and the row versions of the tables the kept data comes from.
+  What was kept is used only if all of them are the same, so a save, a withdrawal, a
+  role change or a purge by any process shows on the next read. If anything differs,
+  everything kept is dropped first. If the database can't be reached, the read fails as before.
+- **How long.** Everything is dropped 120 seconds after the last read that used it, by
+  a timer that also runs in an idle process. The parent of `serve-socket` keeps nothing.
+- **Erasure.** `purge-withdrawn` empties its own process at once. Another process that
+  read the text before the purge drops it at its next read. If it is idle, it asks the
+  database every 5 seconds whether anything was published and drops everything if so, if the
+  question fails, or if it has no answer after 5 more seconds. So idle processes let go
+  within about 5 seconds of a purge, 10 if the database doesn't answer. Time the computer
+  is asleep doesn't count, and a read already running keeps its rows until it ends. Dropped
+  memory is released, not overwritten, so this is not a claim that the bytes are gone from
+  RAM, swap or a hibernation file; restart the servers after a purge if that matters.
+- **Memory.** `GIZMO_SNAPSHOT_CACHE_MB` (default 128) is the most a process keeps,
+  by an estimate of four times the data's size. A state that would pass the limit is
+  loaded for every read, as before.
+- **Turning it off.** Start the servers with `GIZMO_SNAPSHOT_CACHE_MB=0`. Reads then run
+  the same statements as before this existed, and nothing is kept.
+- **Metrics.** Request metrics count `snapshot_cache_hits` and `snapshot_cache_misses`
+  (loaded states used again, and loaded), `snapshot_cache_skips` (loaded but not kept) and
+  `snapshot_cache_scans` (row versions read, only after another commit in the server).
+
+**Direct SQL.** Gizmo's own code always moves the sequence number and a revision when it
+changes data. Hand-written SQL that doesn't is still noticed at the next read, because a
+changed, added or deleted row changes the row versions. It is not noticed by the idle check,
+which looks only at the sequence number and revisions: an idle process can hold the old rows
+for up to 120 seconds, without showing them. To avoid that, run
+`UPDATE gizmo_pg_workspaces SET seq=seq+1 WHERE workspace='...'` in the same transaction.
+
 ## Shared local server
 
 Instead of letting each app start its own `gizmo-core ... serve` process, you can run one shared server and have the apps connect through a small relay, so a deploy reaches every app without restarting any of them:

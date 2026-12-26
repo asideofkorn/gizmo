@@ -262,6 +262,16 @@ def reader_view(state):
     return _cached(state, '_reader_view', _snapshot_key(state), lambda: _view(state))
 
 
+def share(kept, own, shell):
+    """Give own, another snapshot of the very same collections as kept, the reader view and support worked out once
+    for kept. shell(snapshot) makes the caller's own snapshot around the same collections."""
+    view = reader_view(kept)
+    mine = shell(view)
+    mine.is_reader_view = True
+    mine._withdrawn_support = (_snapshot_key(mine), solved(view))
+    own._reader_view = (_snapshot_key(own), mine)
+
+
 def _view(state):
     withdrawn = withdrawn_ids(state)
     if not withdrawn and not stubs(state):

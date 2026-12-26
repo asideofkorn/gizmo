@@ -9,6 +9,7 @@ import copy
 import functools
 import hashlib
 import json
+import marshal
 import re
 import os
 import random
@@ -20,6 +21,7 @@ import provenance
 import read_session
 import request_metrics
 import search_terms
+import snapshot_cache
 import withdrawn_support
 from store import Conflict, Snapshot, _encode, _path, counted, since_filter, write_conflict
 
@@ -127,6 +129,24 @@ def _redact(value,denied):
         safe['status']='withdrawn' if value.get('status')=='withdrawn' else 'unavailable'
         return safe
     return {key:_redact(item,denied) for key,item in value.items()}
+
+
+def _state_bytes(loaded):
+    """About what a loaded state takes in memory: cheap next to loading it (some 3% of the time)."""
+    _,_,state,receipts = loaded
+    rows = [row for value in state.values() for row in (value.values() if isinstance(value,dict) else [value])]
+    try:
+        return snapshot_cache.OBJECT_FACTOR * sum(len(marshal.dumps(row,2)) for row in (*rows,*receipts.values()))
+    except ValueError:  # Nested too deeply to measure: too large to keep, never a failed read.
+        return float('inf')
+
+
+def _set_bytes(ids):
+    return sum(len(key) + 120 for key in ids)
+
+
+def _bindings_bytes(bindings):
+    return sum(len(path) + 200 + _set_bytes(ids) for path,ids in bindings.items())
 
 
 class _Connection:
@@ -357,6 +377,8 @@ class PostgresStore:
 
     def _open_snapshot(self):
         """A read-only repeatable-read transaction: all its queries see the database as of its first query."""
+        # Before anything is read: a purge by this process after this point stops the request from keeping what it reads.
+        generation = snapshot_cache.CACHE.generation()
         import psycopg
         from psycopg import IsolationLevel
         try:
@@ -367,6 +389,7 @@ class PostgresStore:
             connection.isolation_level = IsolationLevel.REPEATABLE_READ
             connection.read_only = True
             conn = _Connection(connection)
+            conn.cache_generation = generation
             request_metrics.count('read_snapshots')
             conn.execute("SELECT set_config('gizmo.workspace', %s, true)", (self.workspace,))
             conn.execute("SELECT set_config('statement_timeout', '15000', true)")
@@ -393,7 +416,8 @@ class PostgresStore:
         return [(key,withdrawn,roles,_refs(metadata)) for key,withdrawn,roles,metadata in rows]
 
     def _denied(self, conn, sources=None):
-        return read_session.memo('authorization', (str(self.root),self.workspace,self.role), lambda: self._denied_uncached(conn,sources))
+        return read_session.memo('authorization', (str(self.root),self.workspace,self.role),
+                                 lambda: self._reused('authorization', lambda: self._denied_uncached(conn,sources), _set_bytes))
 
     def _denied_uncached(self, conn, sources=None):
         rows=sources() if sources else self._source_access(conn)
@@ -408,7 +432,8 @@ class PostgresStore:
             return self._restricted(conn)
 
     def _restricted(self, conn, sources=None):
-        return read_session.memo('restricted', (str(self.root),self.workspace,self.role), lambda: self._restricted_uncached(conn,sources))
+        return read_session.memo('restricted', (str(self.root),self.workspace,self.role),
+                                 lambda: self._reused('restricted', lambda: self._restricted_uncached(conn,sources), _set_bytes))
 
     def _restricted_uncached(self, conn, sources=None):
         """Sources this role may not read whatever their withdrawal, and what references them. A source the role
@@ -439,7 +464,8 @@ class PostgresStore:
         return held
 
     def _path_bindings(self, conn):
-        return read_session.memo('path_bindings', (str(self.root),self.workspace), lambda: self._path_bindings_uncached(conn))
+        return read_session.memo('path_bindings', (str(self.root),self.workspace),
+                                 lambda: self._reused('path_bindings', lambda: self._path_bindings_uncached(conn), _bindings_bytes))
 
     def _path_bindings_uncached(self, conn):
         """Every source identity ever bound to each retained path.
@@ -533,7 +559,103 @@ class PostgresStore:
         session = read_session.CURRENT.get()
         if session is not None:
             session.guard(self)
-        return read_session.memo('state', (str(self.root), self.workspace, self.scope, self.role), self._load_uncached)
+        return read_session.memo('state', (str(self.root), self.workspace, self.scope, self.role), self._load_reused)
+
+    def _load_reused(self):
+        if not self._reuses():
+            return self._load_uncached()
+        loaded = self._reused('state', self._load_uncached, _state_bytes, scope=self.scope)
+        # Requests share the rows. Everything else on a snapshot (its store, edits, fetched files) is this request's own.
+        # Only a finished load is kept: _filter shares rows with the state it is given, so it never gets a kept one,
+        # and historical states, filtered with current denials, are not kept at all.
+        revision,_,kept,receipts = loaded
+        def shell(snapshot):
+            own = PostgresSnapshot(self, revision, snapshot, snapshot.seq)
+            own.withheld_records = snapshot.withheld_records
+            return own
+        state = shell(kept)
+        if self.scope == 'core':
+            withdrawn_support.share(kept, state, shell)
+        return revision,revision,state,receipts
+
+    @staticmethod
+    def _reuses():
+        session = read_session.CURRENT.get()
+        return session is not None and session.reuse and snapshot_cache.CACHE.enabled()
+
+    def _reused(self, kind, load, size, scope=None):
+        """load()'s value, or the equal one this process kept from an earlier read of the same database snapshot
+        (snapshot_cache). Only inside a read request; a write always loads its own. Callers must not change it."""
+        if not self._reuses():
+            return load()
+        identity,generation = read_session.memo('snapshot_identity', (self.dsn,self.workspace), self._snapshot_identity)
+        if identity is None:
+            return load()
+        slot = (kind,scope,self.role)
+        found = snapshot_cache.CACHE.get(identity, slot)
+        if kind == 'state':
+            request_metrics.count('snapshot_cache_hits' if found else 'snapshot_cache_misses')
+        if found:
+            return found[0]
+        value = load()
+        if not snapshot_cache.CACHE.put(identity, slot, value, size(value), generation, self._still_published(identity)):
+            request_metrics.count('snapshot_cache_skips')
+        return value
+
+    def _snapshot_identity(self):
+        """(what identifies the database snapshot this request reads, the cache's generation when it opened), read in
+        the request's own transaction. None instead of an identity when the workspace isn't one this runtime can load.
+
+        Every publication and purge moves seq and its own scope's revision, a new random one. All three scopes count:
+        a Core withdrawal changes what the Work scope may show, and a purge rewrites every scope while only Core's
+        revision moves. The database's OID tells a recreated database from the one it replaced.
+
+        Hand-written SQL may move no revision, so the row versions of every table the kept values come from count too:
+        a rewritten row gets a newer xmin and a deleted one lowers the count. Reading them takes a scan, which is skipped
+        when an earlier one ran at the same moment: PostgreSQL's own snapshot (which transactions had completed) is
+        equal, and any committed write anywhere in the server would have changed it."""
+        with self._connect() as conn:
+            generation = conn.cache_generation
+            database,versions,seq,revisions,started,visible = conn.execute(
+                'SELECT (SELECT oid::text FROM pg_database WHERE datname=current_database()),'
+                '(SELECT array_agg(version) FROM gizmo_pg_schema),'
+                '(SELECT seq FROM gizmo_pg_workspaces WHERE workspace=%(workspace)s),'
+                "(SELECT array_agg(scope||'='||revision ORDER BY scope) FROM gizmo_pg_scopes WHERE workspace=%(workspace)s),"
+                'pg_postmaster_start_time()::text,pg_current_snapshot()::text', {'workspace':self.workspace}).fetchone()
+            if versions != [1] or seq is None or len(revisions or ()) != len(SCOPES):
+                return None,generation  # The load itself says what is wrong.
+            published = (self.dsn,self.workspace,database,seq,tuple(revisions))
+            moment = (published,started,visible)
+            rows = snapshot_cache.CACHE.scanned(moment)
+            if rows is None:
+                rows = self._row_versions(conn)
+                snapshot_cache.CACHE.scan(moment, rows)
+        return (*published,rows),generation
+
+    def _row_versions(self, conn):
+        """A count and a sum of xmin for each table the loaded state, access sets and path bindings are read from.
+        Of the record versions, only those _path_bindings reads."""
+        request_metrics.count('snapshot_cache_scans')
+        counted = 'SELECT count(*)||\':\'||coalesce(sum(xmin::text::bigint),0) FROM gizmo_pg_'
+        return conn.execute(
+            f'SELECT ({counted}sources WHERE workspace=%(workspace)s),({counted}records WHERE workspace=%(workspace)s),'
+            f'({counted}receipts WHERE workspace=%(workspace)s),'
+            f"({counted}record_versions WHERE workspace=%(workspace)s AND scope='core' "
+            "AND collection IN ('inputs','source_registry','withdrawn_inputs','withdrawn_records'))",
+            {'workspace':self.workspace}).fetchone()
+
+    def _still_published(self, identity):
+        """Asks, on a short connection of its own, whether nothing was published or purged since identity was read."""
+        dsn,workspace,_,seq,revisions,_ = identity
+        def still():
+            import psycopg
+            with psycopg.connect(dsn, connect_timeout=5, autocommit=True) as conn:
+                conn.execute("SELECT set_config('gizmo.workspace',%s,false),set_config('statement_timeout','2000',false)",
+                             (workspace,))
+                return conn.execute("SELECT w.seq,(SELECT array_agg(scope||'='||revision ORDER BY scope) FROM gizmo_pg_scopes "
+                                    'WHERE workspace=w.workspace) FROM gizmo_pg_workspaces w WHERE w.workspace=%s',
+                                    (workspace,)).fetchone() == (seq,list(revisions))
+        return still
 
     @request_metrics.measured('snapshot', 'state_loads')
     def _load_uncached(self):
@@ -1274,6 +1396,8 @@ class PostgresStore:
             conn.execute('UPDATE gizmo_pg_workspaces SET seq=%s WHERE workspace=%s',(seq,self.workspace))
             conn.execute("INSERT INTO gizmo_pg_events(workspace,seq,scope,revision,operation_id,kind,metadata) VALUES (%s,%s,'core',%s,%s,'purge',%s)",
                          (self.workspace,seq,revision,'purge-'+uuid.uuid4().hex,_json({'format':1,'purged_sources':len(denied)})))
+        # Not even until the next read: what this process kept may hold the text just erased.
+        snapshot_cache.CACHE.clear()
         from image_capture import Originals
         vault=Originals(self)
         with vault.write_lock():

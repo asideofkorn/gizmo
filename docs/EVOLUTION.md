@@ -420,8 +420,9 @@ media operation. A saved recipe without an exact canonical record is labeled
 `saved_input_fallback` / `not_established`; unrelated canonical candidates do not
 establish that recipe. Historical content does not establish current availability.
 
-Each read keeps the loaded state and its checks only within that request (file contents and
-verified evidence up to a fixed limit, the state always) and rejects concurrent Git-ref
+Each read keeps its checks only within that request (file contents and verified evidence up to a
+fixed limit). The loaded state is kept for the whole request, and on PostgreSQL for later reads while nothing
+changed ([POSTGRES.md](../POSTGRES.md#what-a-server-keeps-between-reads)). It rejects concurrent Git-ref
 changes before returning. MCP operational metrics are content-minimized and local,
 with bounded asynchronous storage and an opt-out. See the
 [synthetic replay methodology](../evals/mcp-retrieval/README.md) for timing boundaries,

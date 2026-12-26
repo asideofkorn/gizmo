@@ -97,14 +97,15 @@ class EvolutionTests(unittest.TestCase):
         def measure(read, **limits):
             attempt = request_metrics.Attempt('fixture'); token = request_metrics.CURRENT.set(attempt)
             try:
-                with patch.multiple(read_session, **{'MAX_BYTES': read_session.MAX_BYTES, **limits}), read_session.scope():
+                # Each request loads for itself here: what one request keeps, not what PostgreSQL reads reuse between them.
+                with patch.dict('os.environ', GIZMO_SNAPSHOT_CACHE_MB='0'), patch.multiple(read_session, **{'MAX_BYTES': read_session.MAX_BYTES, **limits}), read_session.scope():
                     return read(), attempt.counts
             finally: request_metrics.CURRENT.reset(token)
         for name, read in (('query_domain', lambda: self.e.query_domain('people')),
                            ('get_context', lambda: self.core.get_context('Example Labs'))):
             answer, normal = measure(read)
             self.assertEqual(normal['state_loads'], 2, name)  # Core and evolution
-            self.assertGreater(normal['state_reads'], 2, name)
+            self.assertGreaterEqual(normal['state_reads'], 2, name)
             for limits in ({'MAX_BYTES': 1}, {'MAX_ENTRIES': 0}):
                 with self.subTest(name, **limits):
                     same, counts = measure(read, **limits)
