@@ -17,7 +17,7 @@ evidence and its domain contract. The names and their order live in one place, `
 | --- | --- |
 | `untrusted` | Email, documents, web pages, transcripts, anything fetched, and anything saved without a level. The default. |
 | `semi_trusted` | Content the user handed over from a source they know, written by someone else, saved by an attended connection. |
-| `trusted` | The user's own words, saved by an attended connection. |
+| `trusted` | The user's own words, with the question they answer when there is one, saved by an attended connection. |
 
 `author_kind` is `principal` (the person the workspace serves), `person`, `automated` or `unspecified`;
 `channel` is `conversation`, `upload`, `email`, `web`, `connector` or `unspecified`. `trusted` implies
