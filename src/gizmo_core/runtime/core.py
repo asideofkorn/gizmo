@@ -285,8 +285,7 @@ class Core(UploadTools):
         from evolution import EvolutionStore
         if getattr(self.store, "is_postgres", False):
             return True
-        return self.store._git("rev-parse", "--verify", "--quiet", EvolutionStore.ref,
-                               check=False).returncode == 0
+        return self.store._resolve(EvolutionStore.ref, confirm=False) is not None
 
     def get_capture_skill(self, expected_sha256: str | None = None) -> dict[str, Any]:
         """Return Core's capture skill (SKILL.md text and SHA-256). Guidance only: it grants no permission.

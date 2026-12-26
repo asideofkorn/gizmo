@@ -434,8 +434,12 @@ establish that recipe. Historical content does not establish current availabilit
 
 Each read keeps its checks only within that request (file contents and verified evidence up to a
 fixed limit). The loaded state is kept for the whole request, and on PostgreSQL for later reads while nothing
-changed ([POSTGRES.md](../POSTGRES.md#what-a-server-keeps-between-reads)). It rejects concurrent Git-ref
-changes before returning. MCP operational metrics are content-minimized and local,
+changed ([POSTGRES.md](../POSTGRES.md#what-a-server-keeps-between-reads)). On a Git workspace, a read rejects a
+change to `HEAD` or to the Core, evolution or work ref made while it ran. Changes to
+other refs don't concern it. Each call also shares one Git helper process
+(`git cat-file --batch`) for its reads; the helper ends with the call, so none stays
+idle or holds content a purge has erased for longer than the call that opened it. If the helper fails, the call carries on
+with separate Git commands. MCP operational metrics are content-minimized and local,
 with bounded asynchronous storage and an opt-out. See the
 [synthetic replay methodology](../evals/mcp-retrieval/README.md) for timing boundaries,
 retention, sample counts, manual regression checks and remaining limitations.

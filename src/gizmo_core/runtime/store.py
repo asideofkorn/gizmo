@@ -5,9 +5,10 @@ import json
 import os
 import re
 from pathlib import Path
-import re
+import select
 import subprocess
 import tempfile
+import threading
 import provenance
 import request_metrics
 import read_session
@@ -90,41 +91,96 @@ def _document(raw, path, revision):
     return doc
 
 
+# The refs a read resolves: HEAD and the Core, evolution and work publications (EvolutionStore, WorkStore).
+_READ_REFS = ("HEAD", _REF, "refs/heads/gizmo-evolution-state", "refs/heads/gizmo-work-state")
 _COMMIT_ID = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 
 
-class _BlobReader:
-    """One `git cat-file --batch` serving a read session's file reads in turn; the session closes it."""
+class _ObjectReader:
+    """One `git cat-file --batch` answering a tool call's ref, tree and file reads in turn.
+
+    It lives for one call (read_session.helpers closes it), so it never holds a pack, or anything a purge
+    erased, past the call that started it. It resolves each name when asked: refs are always read live."""
+
+    AHEAD = 50  # Of the object IDs _batch asks for: under 4 KiB, so the write never waits for Git to read.
+    PATIENCE = 30  # Seconds without a byte of an answer before the helper counts as hung.
 
     def __init__(self, process):
-        self.process, self.broken = process, False
+        """process is None when it could not be started: every read then says b"error"."""
+        self.process, self.broken, self.lock, self.unread = process, process is None, threading.Lock(), bytearray()
 
     def read(self, name):
-        """(type, body) for name, (None, None) when it is missing, or (b"error", None) once the process fails."""
-        try:
-            self.process.stdin.write(name.encode() + b"\n")
-            self.process.stdin.flush()
-            header = self.process.stdout.readline().rstrip(b"\n").split(b" ")
-            if len(header) != 3 or not _COMMIT_ID.fullmatch(header[0].decode("ascii", "replace")):
-                if header[-1] in (b"missing", b"ambiguous"):
-                    return None, None  # "<name> missing": no content follows
-                raise OSError("Unexpected cat-file output.")
-            body = self.process.stdout.read(int(header[2]) + 1)
-            if len(body) != int(header[2]) + 1:
-                raise OSError("cat-file ended early.")
-            return header[1], body[:-1]
-        except (OSError, ValueError):
-            self.broken = True  # The stream may be out of step, so later reads use their own Git call.
-            return b"error", None
+        """(type, body, object ID) for name; type is None when it is missing, or b"error" when this can't say."""
+        return self.read_all([name])[0]
+
+    def read_all(self, names):
+        """read() for each name in turn. Git gets up to AHEAD names at once, so it works while this reads."""
+        if any("\n" in name for name in names):
+            return [(b"error", None, None)] * len(names)  # It would end a request line early.
+        with self.lock:
+            try:
+                if self.broken:
+                    raise OSError("The helper has failed.")
+                answers = []
+                for at in range(0, len(names), self.AHEAD):
+                    asked = names[at:at + self.AHEAD]
+                    self.process.stdin.write("".join(name + "\n" for name in asked).encode())
+                    self.process.stdin.flush()
+                    answers.extend(self._answer() for _ in asked)
+                return answers
+            except BaseException as error:
+                self.broken = True  # The stream may be out of step, so later reads use their own Git call.
+                if not isinstance(error, (OSError, ValueError)):
+                    raise
+                return [(b"error", None, None)] * len(names)
+
+    def _answer(self):
+        while (end := self.unread.find(b"\n")) < 0:
+            self._receive()
+        header = bytes(self._take(end + 1)[:-1]).split(b" ")
+        if len(header) != 3 or not _COMMIT_ID.fullmatch(header[0].decode("ascii", "replace")):
+            if header[-1] in (b"missing", b"ambiguous"):
+                return None, None, None  # "<name> missing": no content follows
+            raise OSError("Unexpected cat-file output.")
+        size = int(header[2]) + 1
+        while len(self.unread) < size:
+            self._receive()
+        body = bytes(self._take(size))
+        if not body.endswith(b"\n"):
+            raise OSError("Unexpected cat-file output.")
+        return header[1], body[:-1], header[0].decode()
+
+    def _receive(self):
+        output = self.process.stdout.fileno()
+        waiting = select.poll()
+        waiting.register(output, select.POLLIN)
+        if not waiting.poll(self.PATIENCE * 1000):
+            raise OSError("cat-file stopped answering.")
+        got = os.read(output, 1 << 20)
+        if not got:
+            raise OSError("cat-file ended early.")
+        self.unread += got
+
+    def _take(self, size):
+        taken = self.unread[:size]
+        del self.unread[:size]
+        return taken
 
     def close(self):
-        try:
-            self.process.stdin.close()
-            self.process.wait(timeout=5)
-        except (OSError, subprocess.TimeoutExpired):
-            self.process.kill()
-        finally:
-            self.process.stdout.close()
+        if self.process is None:
+            return
+        with self.lock:
+            try:
+                if self.broken:
+                    self.process.kill()  # It may be hung, so don't wait for it to notice the end of its input.
+                self.broken = True
+                self.process.stdin.close()
+                self.process.wait(timeout=5)
+            except (OSError, subprocess.TimeoutExpired):
+                self.process.kill()
+            finally:
+                self.process.stdout.close()
+                self.process.wait()
 
 
 def _encode(value):
@@ -173,8 +229,7 @@ class Snapshot(dict):
             _path(prefix.rstrip("/"))
         # The commit's tree never changes, so list it once per snapshot rather than once per lookup.
         if self._listing is None:
-            names = self._store._git("ls-tree", "-r", "--name-only", "-z", self._revision).stdout
-            self._listing = frozenset(name.decode() for name in names.split(b"\0") if name)
+            self._listing = self._store._files(self._revision)
         visible = set(self._listing)
         visible.update(self._changes)
         visible.difference_update(name for name, raw in self._changes.items() if raw is None)
@@ -188,7 +243,11 @@ class Snapshot(dict):
             return self._changes[path] is not None
         if self._listing is not None:
             return path in self._listing
-        return self._store._git("cat-file", "-e", f"{self._revision}:{path}", check=False).returncode == 0
+        name = f"{self._revision}:{path}"
+        kind = self._store._object(name)[0]
+        if kind != b"error":
+            return kind is not None
+        return self._store._git("cat-file", "-e", name, check=False).returncode == 0
 
     def read_bytes(self, path):
         _path(path)
@@ -229,12 +288,16 @@ class Store:
     ref = _REF
     state_path = _STATE
     follow_head = True
+    _included = None
 
     def __init__(self, root):
         self.root = Path(root).resolve(strict=True)
-        top = self._git("rev-parse", "--show-toplevel", check=False)
-        if top.returncode or Path(os.fsdecode(top.stdout.rstrip(b"\n"))) != self.root:
-            raise ValueError("Expected the root of a dedicated Git workspace.")
+        # A store this call already reads through was opened on this root, so the call need not ask again.
+        call = read_session.HELPERS.get()
+        if call is None or self.root not in call.roots:
+            top = self._git("rev-parse", "--show-toplevel", check=False)
+            if top.returncode or Path(os.fsdecode(top.stdout.rstrip(b"\n"))) != self.root:
+                raise ValueError("Expected the root of a dedicated Git workspace.")
         self._check_workspace()
 
     @request_metrics.measured("git", "git_calls")
@@ -250,15 +313,12 @@ class Store:
 
     @request_metrics.measured("blob", "blob_reads")
     def _read_blob(self, rev, path):
-        # In a read session every file read goes through one cat-file process instead of one Git call each.
-        reader = self._session_reader()
-        if reader is not None and "\n" not in rev + path:
-            kind, body = reader.read(f"{rev}:{path}")
-            if kind is None:
-                raise FileNotFoundError(path)
-            if kind == b"blob":
-                return body
-        blob = self._git("show", f"{rev}:{path}", check=False)  # a tree, or a reader that failed
+        kind, body, _ = self._object(f"{rev}:{path}")
+        if kind == b"blob":
+            return body
+        # A tree, no helper, or a file the helper calls missing. Git confirms that last one, because a missing
+        # state file reads as an empty workspace and the next write would publish it.
+        blob = self._git("show", f"{rev}:{path}", check=False)
         if blob.returncode:
             raise FileNotFoundError(path)
         return blob.stdout
@@ -271,6 +331,21 @@ class Store:
     @request_metrics.measured("blob", "blob_reads")
     def _batch(self, names):
         """Read many (revision, path) files with a single Git call. Missing paths and non-files are left out."""
+        reader = self._reader()
+        if reader is not None:
+            # Naming each file by its object ID, from one listing of its folder, spares Git a search of that
+            # folder per file.
+            folders, wanted = {}, {}
+            for rev, path in names:
+                folder, _, leaf = path.rpartition("/")
+                if (rev, folder) not in folders:
+                    folders[rev, folder] = self._entries(rev, folder) or {}
+                _, oid = folders[rev, folder].get(leaf.encode(), (None, None))
+                if oid:
+                    wanted[rev, path] = oid
+            answers = reader.read_all(list(wanted.values()))
+            if not reader.broken:
+                return {name: body for name, (kind, body, _) in zip(wanted, answers) if kind == b"blob"}
         out = self._git("cat-file", "--batch", data="".join(f"{rev}:{path}\n" for rev, path in names).encode()).stdout
         found, at = {}, 0
         for name in names:
@@ -285,29 +360,113 @@ class Store:
         return found
 
     def _check_workspace(self):
-        entry = self._git("ls-tree", "HEAD", "--", ".gizmo-workspace", check=False)
-        if not entry.stdout.startswith(b"100644 blob "):
-            raise ValueError("Commit a regular .gizmo-workspace marker in this dedicated workspace.")
-        trees = self._git("worktree", "list", "--porcelain", "-z").stdout.split(b"\0")
-        if f"branch {self.ref}".encode() in trees:
-            raise ValueError("Keep the Core publication ref separate from checked-out branches.")
+        # The helper and the HEAD files only ever say that all is well; anything else is Git's to decide.
+        if (self._entries("HEAD") or {}).get(b".gizmo-workspace", ("",))[0] != "100644":
+            entry = self._git("ls-tree", "HEAD", "--", ".gizmo-workspace", check=False)
+            if not entry.stdout.startswith(b"100644 blob "):
+                raise ValueError("Commit a regular .gizmo-workspace marker in this dedicated workspace.")
+        if not self._plainly_not_checked_out():
+            trees = self._git("worktree", "list", "--porcelain", "-z").stdout.split(b"\0")
+            if f"branch {self.ref}".encode() in trees:
+                raise ValueError("Keep the Core publication ref separate from checked-out branches.")
 
-    def _initial_revision(self):
-        return self._git("rev-parse", "HEAD").stdout.decode().strip()
+    def _plainly_not_checked_out(self):
+        """Whether every worktree's HEAD file plainly names something other than this store's ref. False on any
+        doubt: a linked worktree (.git is a file), another ref format, a symbolic branch or an unreadable file."""
+        git = self.root / ".git"
+        try:
+            if git.is_symlink() or not git.is_dir():
+                return False
+            linked = os.listdir(git / "worktrees") if os.path.lexists(git / "worktrees") else []
+            for head in [git / "HEAD", *(git / "worktrees" / name / "HEAD" for name in linked)]:
+                if head.is_symlink():
+                    return False
+                named = head.read_bytes().decode("ascii").removesuffix("\n")
+                if _COMMIT_ID.fullmatch(named):
+                    continue
+                branch = named.removeprefix("ref: ")
+                if branch == self.ref or not re.fullmatch(r"ref: refs/heads(/[A-Za-z0-9_-][A-Za-z0-9_.-]*)+", named):
+                    return False
+                loose = git / branch
+                if loose.is_symlink() or (loose.exists() and not _COMMIT_ID.fullmatch(loose.read_text("ascii").strip())):
+                    return False
+            return True
+        except (OSError, ValueError):
+            return False
 
-    def _session_reader(self):
-        """The read session's cat-file process for this workspace, started on first use; None outside a session."""
-        session = read_session.CURRENT.get()
-        if session is None:
+    def _reader(self):
+        """This tool call's cat-file process for this workspace, started on first use. None outside a call's
+        helpers, or once the process has failed: the caller then starts its own Git call."""
+        call = read_session.HELPERS.get()
+        if call is None:
             return None
-        reader = session.snapshot(("git-cat-file", str(self.root)), lambda: (self._start_reader(), None))[0]
-        return None if reader.broken else reader
+        reader = call.open(self.root, self._start_reader)
+        return None if reader is None or reader.broken else reader
 
     @request_metrics.measured("git", "git_calls")
     def _start_reader(self):
-        return _BlobReader(subprocess.Popen(["git", "-C", str(self.root), "cat-file", "--batch"],
-                                            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                            stderr=subprocess.DEVNULL, env=git_env()))
+        try:
+            return _ObjectReader(subprocess.Popen(["git", "-C", str(self.root), "cat-file", "--batch"],
+                                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                                  stderr=subprocess.DEVNULL, env=git_env()))
+        except OSError:
+            return _ObjectReader(None)  # The caller's own Git call then works, or reports why it can't.
+
+    def _object(self, name):
+        """_ObjectReader.read through this call's helper; type b"error" when there is none."""
+        reader = self._reader()
+        return reader.read(name) if reader is not None else (b"error", None, None)
+
+    def _entries(self, rev, folder=""):
+        """One folder's {name: (mode, object ID)} at a revision through the helper, or None when it can't say."""
+        return self._tree(f"{rev}:{folder}" if folder else f"{rev}^{{tree}}")
+
+    def _tree(self, name):
+        kind, body, oid = self._object(name)
+        if kind != b"tree":
+            return None
+        entries, at, width = {}, 0, len(oid) // 2
+        while at < len(body):
+            space = body.index(b" ", at)
+            end = body.index(b"\0", space) + 1
+            entries[body[space + 1:end - 1]] = (body[at:space].decode(), body[end:end + width].hex())
+            at = end + width
+        return entries
+
+    @request_metrics.measured("tree", "tree_listings")
+    def _files(self, rev):
+        """Every file path at a revision."""
+        found, folders = set(), [(b"", f"{rev}^{{tree}}")]
+        while folders:
+            prefix, name = folders.pop()
+            entries = self._tree(name)
+            if entries is None:
+                names = self._git("ls-tree", "-r", "--name-only", "-z", rev).stdout
+                return frozenset(name.decode() for name in names.split(b"\0") if name)
+            for leaf, (mode, oid) in entries.items():
+                if mode == "40000":
+                    folders.append((prefix + leaf + b"/", oid))
+                else:
+                    found.add((prefix + leaf).decode())
+        return frozenset(found)
+
+    def _resolve(self, ref, confirm=True):
+        """The commit a ref names right now, or None. Never remembered: each call asks Git again.
+        With confirm, a ref the helper calls missing is looked up once more by Git itself."""
+        kind, _, oid = self._object(ref)
+        if kind == b"commit":
+            return oid
+        if kind is None and not confirm:
+            return None
+        found = self._git("rev-parse", "--verify", "--quiet", ref, check=False)
+        return found.stdout.decode().strip() if found.returncode == 0 else None
+
+    def guard_token(self):
+        """Every ref a read of this workspace consults. The read fence compares it before and after."""
+        return tuple(self._resolve(ref, confirm=False) for ref in _READ_REFS)
+
+    def _initial_revision(self):
+        return self._resolve("HEAD") or self._git("rev-parse", "HEAD").stdout.decode().strip()
 
     def _ancestor(self, older, newer):
         return read_session.memo('ancestry', (str(self.root), older, newer), lambda: self._check_ancestor(older, newer))
@@ -315,13 +474,26 @@ class Store:
     def _check_ancestor(self, older, newer):
         # In a read session, answer from one listing of newer's history instead of one Git call per question.
         if read_session.CURRENT.get() is not None and _COMMIT_ID.fullmatch(older) and _COMMIT_ID.fullmatch(newer):
-            return older in read_session.memo('lineage', (str(self.root), newer), lambda: self._lineage(newer))
+            return older in self._history(newer)
         return self._git("merge-base", "--is-ancestor", older, newer, check=False).returncode == 0
 
-    def _lineage(self, revision):
-        """Every commit revision descends from, itself included, as merge-base --is-ancestor counts them."""
-        listed = self._git("rev-list", revision, "--", check=False)
-        return frozenset(listed.stdout.decode().split()) if listed.returncode == 0 else frozenset()
+    def _history(self, revision):
+        """{commit: its parents} for every commit revision descends from, itself included, as merge-base
+        --is-ancestor counts them."""
+        def walk():
+            listed = self._git("rev-list", "--parents", revision, "--", check=False)
+            lines = listed.stdout.decode().splitlines() if listed.returncode == 0 else []
+            return {commit: parents for commit, *parents in map(str.split, lines)}
+        return read_session.memo('history', (str(self.root), revision), walk)
+
+    def _includes(self, head, tip):
+        """Whether tip descends from head, the check every load makes. The last pair found to is kept on the
+        store: two commit IDs, whose ancestry never changes. Both are read live before they are compared."""
+        if self._included != (head, tip):
+            if not self._ancestor(head, tip):
+                return False
+            self._included = (head, tip)
+        return True
 
     def restricted_ids(self):
         """What this connection may not read whatever its withdrawal. A Git workspace has no per-role sources."""
@@ -359,17 +531,19 @@ class Store:
         session = read_session.CURRENT.get()
         if session is not None:
             session.guard(self)
+        call = read_session.HELPERS.get()
+        if call is not None:
+            call.roots.add(self.root)
         return read_session.memo('state', (str(self.root), self.ref, self.state_path, self.follow_head), self._load_uncached)
 
     @request_metrics.measured("snapshot", "state_loads")
     def _load_uncached(self):
         self._check_workspace()
-        tip = self._git("rev-parse", "--verify", self.ref, check=False)
-        previous = tip.stdout.decode().strip() if tip.returncode == 0 else None
+        previous = self._resolve(self.ref)
         revision = previous or self._initial_revision()
         if self.follow_head and previous:
             head = self._initial_revision()
-            if not self._ancestor(head, previous):
+            if not self._includes(head, previous):
                 if not self._ancestor(previous, head):
                     raise Conflict(f"Workspace HEAD and {self.ref} diverged. Review and merge "
                                    "the Core branch into the seed branch before continuing.")
@@ -419,18 +593,52 @@ class Store:
     def receipt(self, operation_id):
         tip, _, _, receipts = self._load()
         if operation_id in receipts:
-            return self._receipt(operation_id, receipts[operation_id], tip, receipts)
+            record = receipts[operation_id]
+            return (self._publications({operation_id: record}, tip).get(operation_id)
+                    or self._receipt(operation_id, record, tip, receipts))
         return None
+
+    def _publications(self, records, tip):
+        """Receipts whose publication the commit graph alone identifies, found without reading a state document.
+
+        A publication is a single-parent child of the receipt's parent that changes the state file. When tip's
+        history holds exactly one single-parent child of that parent, and its state file has another object ID
+        than the parent's, it is the publication. Every other receipt (several children, an unchanged state
+        file, withdrawn, imported) is left out for the check against each candidate's own state document."""
+        reader = self._reader()
+        plain = {key: record for key, record in records.items()
+                 if not record.get("withdrawn_by") and not record.get("legacy_core")}
+        if reader is None or not plain:
+            return {}
+        children = {record["parent"]: [] for record in plain.values()}
+        for commit, parents in self._history(tip).items():
+            if len(parents) == 1 and parents[0] in children:
+                children[parents[0]].append(commit)
+        folder, _, leaf = self.state_path.rpartition("/")
+
+        def state_id(commit):
+            return (self._entries(commit, folder) or {}).get(leaf.encode())
+
+        published = {}
+        for parent, commits in children.items():
+            if len(commits) == 1:
+                after = state_id(commits[0])
+                if after is not None and after != state_id(parent):
+                    published[parent] = commits[0]
+        if reader.broken:
+            return {}  # An unanswered lookup looks like a missing file, so none of these counts.
+        return {key: {"operation_id": key, "revision": published[record["parent"]], "result": record["result"]}
+                for key, record in plain.items() if record["parent"] in published}
 
     def receipts(self, operation_ids):
         """Find many receipts' publications with one history walk and one state read, as receipt() would.
         Unknown IDs are left out."""
         tip, _, _, receipts = self._load()
         wanted = {key: receipts[key] for key in operation_ids if key in receipts}
+        found = self._publications(wanted, tip)
         # Withdrawn and imported legacy receipts keep their own lookup.
         plain = {key: record for key, record in wanted.items()
-                 if not record.get("withdrawn_by") and not record.get("legacy_core")}
-        found = {}
+                 if key not in found and not record.get("withdrawn_by") and not record.get("legacy_core")}
         parents = sorted({record["parent"] for record in plain.values()})
         if len(parents) > 1:
             base = self._git("merge-base", "--octopus", *parents, check=False)
@@ -481,7 +689,8 @@ class Store:
         writer = provenance.writer()
         token = provenance.WRITE.set(writer)
         try:
-            return self._transact(operation_id, payload, expected_revision, apply, writer)
+            with read_session.helpers():
+                return self._transact(operation_id, payload, expected_revision, apply, writer)
         finally:
             provenance.WRITE.reset(token)
 
@@ -515,7 +724,7 @@ class Store:
         commands = []
         if self.follow_head:
             head = self._initial_revision()
-            if not self._ancestor(head, base):
+            if not self._includes(head, base):
                 raise write_conflict("Workspace HEAD advanced during the operation; reload and revalidate.")
             commands.append(f"verify HEAD {head}")
         expected = previous_oid or "0" * len(base)
@@ -529,6 +738,8 @@ class Store:
                 return self._receipt(operation_id, record, tip, latest)
             raise write_conflict("Concurrent workspace publication; reload and revalidate.")
         state.published = revision
+        if self.follow_head:
+            self._included = (head, revision)  # revision's parent is base, which includes head.
         return {"operation_id": operation_id, "revision": revision, "result": result}
 
     def purge_withdrawn(self):
@@ -542,6 +753,11 @@ class Store:
         Reflogs are expired and unreachable objects pruned, and the report confirms
         the withdrawn content is gone. Refuses while another ref can still reach it.
         """
+        # A helper keeps the packs it opened readable after gc deletes them, so a purge uses none.
+        with read_session.helpers(enabled=False):
+            return self._purge_withdrawn()
+
+    def _purge_withdrawn(self):
         tip, previous, state, receipts = self._load()
         withdrawn = dict(state.get("withdrawn_inputs", {}))
         records = dict(state.get("withdrawn_records", {}))

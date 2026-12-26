@@ -342,7 +342,7 @@ def _instrument(function, name, log=None, server=None, root=None, client_label="
             token = provenance.CLIENT.set(_connection(server, client_label, agent))
             files_token = provenance.FILES.set(_call_files(server) if server is not None else None)
             try:
-                with request_metrics.span("handler"), read_session.scope(name in {"get_backend_identity"} | set(READS) | set(evolution.READ_TOOLS) | set(EVOLUTION_WORK_READS) | set(WORK_READS)):
+                with request_metrics.span("handler"), read_session.helpers(), read_session.scope(name in {"get_backend_identity"} | set(READS) | set(evolution.READ_TOOLS) | set(EVOLUTION_WORK_READS) | set(WORK_READS)):
                     result = function(*args, **kwargs)
             finally:
                 provenance.FILES.reset(files_token)
