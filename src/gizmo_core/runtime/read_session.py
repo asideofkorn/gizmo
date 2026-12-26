@@ -38,6 +38,7 @@ class Session:
     def __init__(self, reuse=False):
         self.reuse = reuse  # Only a read request may use what the process kept (snapshot_cache), never a write's checks.
         self.cache = {}
+        self.held = {}
         self.guards = {}
         self.bytes = 0
         self.snapshots = {}
@@ -140,6 +141,28 @@ def memo(category, key, load, *, clone=False):
     else:
         request_metrics.count('cache_budget_skips')
     return value
+
+
+def hold(category, key, load, *, session=None):
+    """memo() without the size budget, for a value the request would otherwise rebuild for every claim.
+
+    A large account exceeds the budget exactly when rebuilding costs most, so the budget must not decide here.
+    The caller keeps the values few or small, and shares them read-only. A write names its own session, which
+    is active only around its reads of pinned evidence."""
+    session = session or CURRENT.get()
+    if session is None:
+        return load()
+    if (category, key) in session.held:
+        request_metrics.count(category + '_cache_hits')
+    else:
+        request_metrics.count(category + '_cache_misses')
+        session.held[category, key] = load()
+    return session.held[category, key]
+
+
+def holds(category, key):
+    session = CURRENT.get()
+    return session is not None and (category, key) in session.held
 
 
 def verified(category):

@@ -45,6 +45,7 @@ KINDS = ('domain-draft', 'domain-evaluate', 'claim-extract', 'claim-reconcile', 
 TYPES = ('string', 'number', 'boolean', 'object', 'entity')
 SCALAR_TYPES = ('string', 'number', 'boolean', 'entity')
 MAX_FIELD_ITEMS = 64
+EVIDENCE_BATCH = 64  # claims whose cited inputs are fetched together
 MAX_CONTEXT_CHARS = 120000
 NAME = re.compile(r'[a-z][a-z0-9_-]{0,63}\Z')
 RESERVED = {'general', 'inputs', 'inventory', 'recipes', 'recipe', 'tasks', 'entities', 'all'}
@@ -423,7 +424,7 @@ class Evolution:
         # withdrawal cannot slip between validation and promotion.
         with self._lock:
             session = read_session.Session()
-            self._core_pin = {"read": self.core_store.read(), "history": {}, "inputs": {}, "session": session}
+            self._core_pin = {"read": self.core_store.read(), "inputs": {}, "session": session}
             if getattr(self.store, "is_postgres", False):
                 self.store.source_guards = {"core": self._core_pin["read"][0]}
             else:
@@ -477,23 +478,25 @@ class Evolution:
     def _core_read(self):
         """The Core snapshot pinned for the current write (and guarded at commit), else a fresh read."""
         pin = self._core_pin
-        return pin["read"] if pin is not None else self.core_store.read()
+        return pin["read"] if pin is not None else read_session.hold('core_read', self._core_key(), self.core_store.read)
+
+    def _core_key(self):
+        store = self.core_store
+        return str(store.root), getattr(store, 'workspace', None), getattr(store, 'role', None)
 
     def _core_ancestor(self, older, newer):
         with self._pinned_reads():
             return self.core_store._ancestor(older, newer)
 
-    def _core_history(self, revision):
-        """Core state at an immutable revision, cached for the current write."""
-        load = lambda: (self.core_store.historical_state(revision) if getattr(self.core_store, 'is_postgres', False) else
-                        json.loads(self.core_store._blob(revision, Store.state_path))['data'])
-        pin = self._core_pin
-        if pin is None:
-            return load()
-        if revision not in pin["history"]:
-            with self._pinned_reads():
-                pin["history"][revision] = load()
-        return pin["history"][revision]
+    def _core_event(self, state, source_id, revision):
+        """A Core event as this role could read it at an immutable revision, or None."""
+        with self._pinned_reads():
+            if getattr(self.core_store, 'is_postgres', False):
+                return read_session.hold('core_event', (*self._core_key(), source_id, revision),
+                    lambda: state.records_at('events', {(source_id, revision)}).get((source_id, revision)))
+            # A Git revision is one file: read it once per request or write, and keep only its events.
+            return read_session.hold('core_events', (*self._core_key(), revision), lambda: json.loads(
+                self.core_store._blob(revision, Store.state_path))['data'].get('events', {})).get(source_id)
 
     @staticmethod
     def _active(state, domain):
@@ -505,64 +508,77 @@ class Evolution:
     def _latest(row):
         return {k: copy.deepcopy(v) for k, v in row.items() if k != 'versions'} | copy.deepcopy(row['versions'][-1])
 
-    @read_session.verified("source")
-    @request_metrics.measured('source_verification', 'source_checks')
     def _sources(self, sources, include_content=False, trim=False):
         if not isinstance(sources, list) or not 1 <= len(sources) <= 16:
             raise ValueError('Provide 1–16 source bindings.')
-        revision, state = self._core_read()
         result = []
         for source in sources:
             if (not isinstance(source, dict) or set(source) != {'source_id', 'revision', 'locator'}):
                 raise ValueError('Each source binding requires source_id, revision and locator.')
             for k, v in source.items(): text(v, k, 600)
-            source_id = source['source_id']
-            item = copy.deepcopy(source) | {'availability': 'unavailable', 'author': None}
-            if source_id in state.get('withdrawn_inputs', {}) or source_id in state.get('withdrawn_records', {}):
-                item['availability'] = 'withdrawn'
-            elif source_id in state.get('inputs', {}):
-                record = state['inputs'][source_id]
-                checked = self._input_check(state, record, source['revision'])
-                if checked == 'changed':
-                    item['availability'] = 'changed'
-                elif checked is not None:
-                    body = checked
-                    item.update(availability='available', content_digest=digest(body), author=record.get('author'))
-                    item.update({k: copy.deepcopy(record[k]) for k in ('title', 'coverage', 'capture_kind') if k in record})
-                    item['capture_kind'] = input_capture.kind(record, body)
-                    item['content'] = body
-            elif withdrawn_support.record_status(state, source_id) != withdrawn_support.SUPPORTED:
-                # A record a withdrawal reached, judged as get_context judges it (both stores): a claim citing it
-                # rests on withdrawn evidence too, so it is affected and never reads in full.
-                item['availability'] = ('withdrawn' if withdrawn_support.record_status(state, source_id)
-                                        == withdrawn_support.WITHDRAWN else 'partly_withdrawn')
-            elif source_id in state.get('events', {}):
-                record = state['events'][source_id]
-                if record.get('superseded_by'):
-                    item['availability'] = 'changed'
-                elif self._core_ancestor(source['revision'], revision):
-                    try:
-                        pinned_state = self._core_history(source['revision'])
-                        pinned = pinned_state['events'][source_id]
-                        if pinned == record:
-                            body = record.get('text', '')
-                            item.update(availability='available', content_digest=digest(body))
-                            item['content'] = body
-                    except (KeyError, FileNotFoundError): pass
-            if item['availability'] == 'available':
-                lines = item['content'].splitlines()
-                start, end = locator_span(source['locator'])
-                if end > len(lines):
-                    raise ValueError('Source locator is outside the original body or exceeds 200 lines.')
-                if include_content:
-                    selected = '\n'.join(lines[start-1:end])
-                    if len(selected) > 20000 and not trim:
-                        raise ValueError('Source locator exceeds the 20,000-character worker evidence budget; narrow the source binding.')
-                    item['content'] = selected
-                else: item.pop('content', None)
-            # External references stay unresolved until a source adapter can establish access.
-            result.append(item)
+            if include_content:
+                result.append(self._source_content(source, trim))
+                continue
+            found = read_session.hold('source', self._source_key(source), lambda: self._source(source),
+                                      session=self._core_pin and self._core_pin["session"])
+            result.append(copy.deepcopy(source) | copy.deepcopy(found))
         return result
+
+    def _source_key(self, source):
+        return (*self._core_key(), source['source_id'], source['revision'], source['locator'])
+
+    @read_session.verified("source_content")
+    def _source_content(self, source, trim):
+        return self._source(source, include_content=True, trim=trim)
+
+    @request_metrics.measured('source_verification', 'source_checks')
+    def _source(self, source, include_content=False, trim=False):
+        """Check one binding against the current Core state. Claims share bindings, so _sources asks once each."""
+        revision, state = self._core_read()
+        source_id = source['source_id']
+        item = copy.deepcopy(source) | {'availability': 'unavailable', 'author': None}
+        if source_id in state.get('withdrawn_inputs', {}) or source_id in state.get('withdrawn_records', {}):
+            item['availability'] = 'withdrawn'
+        elif source_id in state.get('inputs', {}):
+            record = state['inputs'][source_id]
+            checked = self._input_check(state, record, source['revision'])
+            if checked == 'changed':
+                item['availability'] = 'changed'
+            elif checked is not None:
+                body = checked
+                item.update(availability='available', content_digest=digest(body), author=record.get('author'))
+                item.update({k: copy.deepcopy(record[k]) for k in ('title', 'coverage', 'capture_kind') if k in record})
+                item['capture_kind'] = input_capture.kind(record, body)
+                item['content'] = body
+        elif withdrawn_support.record_status(state, source_id) != withdrawn_support.SUPPORTED:
+            # A record a withdrawal reached, judged as get_context judges it (both stores): a claim citing it
+            # rests on withdrawn evidence too, so it is affected and never reads in full.
+            item['availability'] = ('withdrawn' if withdrawn_support.record_status(state, source_id)
+                                    == withdrawn_support.WITHDRAWN else 'partly_withdrawn')
+        elif source_id in state.get('events', {}):
+            record = state['events'][source_id]
+            if record.get('superseded_by'):
+                item['availability'] = 'changed'
+            elif self._core_ancestor(source['revision'], revision):
+                try:
+                    if self._core_event(state, source_id, source['revision']) == record:
+                        body = record.get('text', '')
+                        item.update(availability='available', content_digest=digest(body))
+                        item['content'] = body
+                except (KeyError, FileNotFoundError): pass
+        if item['availability'] == 'available':
+            lines = item['content'].splitlines()
+            start, end = locator_span(source['locator'])
+            if end > len(lines):
+                raise ValueError('Source locator is outside the original body or exceeds 200 lines.')
+            if include_content:
+                selected = '\n'.join(lines[start-1:end])
+                if len(selected) > 20000 and not trim:
+                    raise ValueError('Source locator exceeds the 20,000-character worker evidence budget; narrow the source binding.')
+                item['content'] = selected
+            else: item.pop('content', None)
+        # External references stay unresolved until a source adapter can establish access.
+        return item
 
     def _claims(self, state, domain):
         return [self._latest(row) for _, row in sorted(state.get('claims', {}).items()) if row['domain'] == domain]
@@ -576,6 +592,35 @@ class Evolution:
         for source in evolution_approval.supporting(claim):
             if source not in bindings: bindings.append(source)
         return [found for start in range(0, len(bindings), 16) for found in self._sources(bindings[start:start + 16])]
+
+    def _with_evidence(self, claims):
+        """Each claim with its evidence, in order. What a run of claims cites is fetched together."""
+        for start in range(0, len(claims), EVIDENCE_BATCH):
+            batch = claims[start:start + EVIDENCE_BATCH]
+            self._prefetch(batch)
+            for claim in batch:
+                yield claim, self._evidence(claim)
+
+    def _prefetch(self, claims):
+        with self._pinned_reads():
+            if read_session.CURRENT.get() is None or not getattr(self.core_store, 'is_postgres', False):
+                return  # Nothing is shared between checks here, or one cat-file process already serves them all.
+            _, core = self._core_read()
+            files, events = set(), set()
+            for source in (source for claim in claims for source in evolution_approval.supporting(claim)):
+                if read_session.holds('source', self._source_key(source)):
+                    continue
+                source_id, revision = source['source_id'], source['revision']
+                if 'path' in core.get('inputs', {}).get(source_id, {}):
+                    files.add((core['inputs'][source_id]['path'], revision))
+                elif source_id in core.get('events', {}):
+                    events.add((source_id, revision))
+            if files:
+                core.prefetch_sources(files)
+            if events:
+                found = core.records_at('events', events)
+                for pair in events:
+                    read_session.hold('core_event', (*self._core_key(), *pair), lambda: found.get(pair))
 
     @read_session.verified("entity")
     @request_metrics.measured('entity_verification', 'entity_checks')
@@ -600,8 +645,7 @@ class Evolution:
         contract = contract if contract is not None else (active or {}).get('contract')
         matches, provisional, gaps = [], [], []
         rule_status, restricted = {}, None
-        for claim in self._claims(state, domain):
-            evidence = self._evidence(claim)
+        for claim, evidence in self._with_evidence(self._claims(state, domain)):
             if any(s['availability'] != 'available' for s in evidence):
                 gap = {'claim_id': claim['claim_id'], 'status': 'source_unavailable',
                        'sources': [{k: v for k, v in x.items() if k != 'author'} for x in evidence]}
@@ -684,9 +728,8 @@ class Evolution:
     def _retired(self, state, domain):
         """Retired claims as history. They are kept apart from the claims, so nothing else here counts them."""
         contract, rule_status, items = (self._active(state, domain) or {}).get('contract'), {}, []
-        for _, row in sorted(state.get('retired_claims', {}).items()):
-            if row['domain'] != domain: continue
-            claim = self._latest(row); evidence = self._evidence(claim)
+        retired = [self._latest(row) for _, row in sorted(state.get('retired_claims', {}).items()) if row['domain'] == domain]
+        for claim, evidence in self._with_evidence(retired):
             if all(source['availability'] == 'available' for source in evidence):
                 items.append(self._read_claim(state, claim, contract, evidence, rule_status)[0])
         return items
@@ -694,7 +737,7 @@ class Evolution:
     def _fingerprint(self, state, domain):
         claims = self._claims(state, domain)
         return digest({'claims': claims, 'active': self._active(state, domain),
-                       'sources': [self._evidence(c) for c in claims],
+                       'sources': [evidence for _, evidence in self._with_evidence(claims)],
                        'entities':[self._entity_status(c) for c in claims]})
 
     def _draft_version(self, state, domain):
@@ -1333,7 +1376,7 @@ class Evolution:
         scope_label = subject if subject is not None else (None if (query or '').startswith('ent-') else query)
         subject_scope = None
         if scope_label:
-            _, core_state = self.core_store.read()
+            _, core_state = self._core_read()
             subject_refs = {key:row['versions'][-1].get('subject', row['subject'])
                             for key,row in {**state.get('claims',{}), **(state.get('retired_claims',{}) if include_history else {})}.items()
                             if row['domain']==domain}
