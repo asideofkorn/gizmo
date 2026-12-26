@@ -22,6 +22,7 @@ import read_session
 import request_metrics
 import search_terms
 import snapshot_cache
+import snapshot_changes
 import withdrawn_support
 from store import Conflict, Snapshot, _encode, _path, counted, since_filter, write_conflict
 
@@ -29,6 +30,8 @@ SCOPES = ('core', 'evolution', 'work')
 # How often a write is re-validated against fresh state after a concurrent
 # publication in its scope won the race to commit (see PostgresStore.transact).
 WRITE_ATTEMPTS = 24
+# Up to these, _denied_among asks for the few source rows it needs; past them it reads the table once instead.
+LOOKUP_IDS, LOOKUP_ROUNDS = 500, 8
 def _task_reads(payload, old):
     """The records a task edit or status change reads, or None when it reads more than this
     check can cover. Its outcome is the task row (the stored task), its visibility (a
@@ -94,6 +97,16 @@ def _json(value):
     return Jsonb(json.loads(_encode(value)))
 
 
+def _independent(rows):
+    """A copy that shares nothing with rows, so a write's changes can be told from what it loaded. marshal copies the
+    plain JSON values a load returns several times faster than deepcopy, exactly (types, floats, key order). It refuses
+    a subclass, any other object and very deep nesting, which deepcopy then copies. Never stored or sent."""
+    try:
+        return marshal.loads(marshal.dumps(rows))
+    except ValueError:
+        return copy.deepcopy(rows)
+
+
 # One definition of what a payload cites, shared with withdrawn_support so both stores judge a record by the
 # same edges: the reader's view (_filter) and the stubs of withheld records (_withheld) use it.
 _refs = withdrawn_support.refs
@@ -131,14 +144,18 @@ def _redact(value,denied):
     return {key:_redact(item,denied) for key,item in value.items()}
 
 
+def _rows_bytes(rows):
+    try:
+        return snapshot_cache.OBJECT_FACTOR * sum(len(marshal.dumps(row,2)) for row in rows)
+    except ValueError:  # Nested too deeply to measure: too large to keep, never a failed read.
+        return float('inf')
+
+
 def _state_bytes(loaded):
     """About what a loaded state takes in memory: cheap next to loading it (some 3% of the time)."""
     _,_,state,receipts = loaded
     rows = [row for value in state.values() for row in (value.values() if isinstance(value,dict) else [value])]
-    try:
-        return snapshot_cache.OBJECT_FACTOR * sum(len(marshal.dumps(row,2)) for row in (*rows,*receipts.values()))
-    except ValueError:  # Nested too deeply to measure: too large to keep, never a failed read.
-        return float('inf')
+    return _rows_bytes([*rows,*receipts.values()]) + _set_bytes(state.hidden)
 
 
 def _set_bytes(ids):
@@ -164,6 +181,7 @@ class PostgresSnapshot(Snapshot):
     def __init__(self, store, revision, state, seq):
         super().__init__(store, revision, state)
         self.seq = seq
+        self.hidden = frozenset()  # Every ID the load left out for this role (_filter), for snapshot_changes.
         self._file_cache = None
         self._file_cache_token = None
         # Files fetched by prefix or explicit path before any full load. Same
@@ -213,8 +231,8 @@ class PostgresSnapshot(Snapshot):
             rows = conn.execute('SELECT path,revision,content,sha256 FROM (SELECT DISTINCT ON(path) path,revision,content,sha256 '
                                 'FROM gizmo_pg_files WHERE workspace=%s AND seq<=%s' + condition + ' ORDER BY path,seq DESC) files '
                                 'WHERE content IS NOT NULL', (self._store.workspace,self.seq,*params)).fetchall()
-            denied=self._store._denied(conn)
-            bindings=self._store._path_bindings(conn)
+            bindings=self._store._path_bindings(conn,{row[0] for row in rows})
+            denied=self._store._denied_among(conn,{key for ids in bindings.values() for key in ids})
             for path,revision,raw,digest in rows:
                 # Current and earlier source bindings both gate retained bytes.
                 if not self._store._path_allowed(conn,path,denied,bindings):
@@ -375,6 +393,10 @@ class PostgresStore:
             conn.execute("SELECT set_config('lock_timeout', '5000', true)")
             yield conn
 
+    def _one_view(self):
+        """A connection whose queries all see one state: the request's snapshot, or a transaction of its own."""
+        return self._connect(isolation=None if read_session.CURRENT.get() is not None else 'repeatable read')
+
     def _open_snapshot(self):
         """A read-only repeatable-read transaction: all its queries see the database as of its first query."""
         # Before anything is read: a purge by this process after this point stops the request from keeping what it reads.
@@ -425,6 +447,34 @@ class PostgresStore:
         return frozenset(_reaching((key for key,withdrawn,roles,_ in rows if withdrawn or self.role not in roles),
                                    [(key,refs) for key,_,_,refs in rows]))
 
+    def _denied_among(self, conn, ids):
+        """A set that agrees with _denied on every one of ids; its other members mean nothing. A write asks about the
+        few sources it touches, so this follows only their citations. Always read afresh, never remembered; a read
+        request, whose snapshot cannot change, uses its own _denied. The queries must see one state, so call it under
+        _one_view, the workspace row lock, or a file cache fenced by the permission epoch."""
+        ids = set(ids)
+        if not ids:
+            return frozenset()
+        if read_session.CURRENT.get() is not None:
+            return self._denied(conn)
+        base, edges, seen, wanted = set(), [], set(ids), ids
+        for _ in range(LOOKUP_ROUNDS):
+            if len(seen) > LOOKUP_IDS:
+                break
+            cited = set()
+            for key,withdrawn,roles,metadata in conn.execute(
+                    'SELECT source_id,withdrawn,allowed_roles,metadata FROM gizmo_pg_sources '
+                    'WHERE workspace=%s AND source_id=ANY(%s)', (self.workspace,sorted(wanted))).fetchall():
+                if withdrawn or self.role not in roles:
+                    base.add(key)
+                edges.append((key,_refs(metadata)))
+                cited |= edges[-1][1]
+            wanted = cited - seen
+            if not wanted:
+                return frozenset(_reaching(base,edges))
+            seen |= wanted
+        return self._denied(conn)
+
     def restricted_ids(self):
         """What this role may not read whatever its withdrawal (see _restricted_uncached). Readers outside the
         store use it before they reveal anything about a record, including its ID."""
@@ -463,11 +513,14 @@ class PostgresStore:
                     withdrawn_support.hold(held, collection, key, row)
         return held
 
-    def _path_bindings(self, conn):
+    def _path_bindings(self, conn, paths=None):
+        """_path_bindings_uncached for every path or, outside a read request, for just the few given."""
+        if paths is not None and read_session.CURRENT.get() is None and len(paths) <= LOOKUP_IDS:
+            return self._path_bindings_uncached(conn,sorted(paths)) if paths else {}
         return read_session.memo('path_bindings', (str(self.root),self.workspace),
                                  lambda: self._reused('path_bindings', lambda: self._path_bindings_uncached(conn), _bindings_bytes))
 
-    def _path_bindings_uncached(self, conn):
+    def _path_bindings_uncached(self, conn, paths=None):
         """Every source identity ever bound to each retained path.
 
         A source can move; bytes written at its earlier path remain in file
@@ -475,19 +528,21 @@ class PostgresStore:
         historical bindings come from authoritative Core record versions. Any
         denied binding denies the path at every revision (fail closed).
         """
+        only = ('','') if paths is None else (' AND path=ANY(%s)'," AND payload->>'path'=ANY(%s)")
+        given = () if paths is None else (paths,)
         rows = conn.execute(
-            "SELECT path,source_id FROM gizmo_pg_sources WHERE workspace=%s AND path IS NOT NULL "
+            "SELECT path,source_id FROM gizmo_pg_sources WHERE workspace=%s AND path IS NOT NULL" + only[0] + " "
             "UNION SELECT payload->>'path',record_id FROM gizmo_pg_record_versions WHERE workspace=%s AND scope='core' "
             "AND collection IN ('inputs','source_registry','withdrawn_inputs','withdrawn_records') "
-            "AND jsonb_typeof(payload->'path')='string'", (self.workspace,self.workspace)).fetchall()
+            "AND jsonb_typeof(payload->'path')='string'" + only[1], (self.workspace,*given,self.workspace,*given)).fetchall()
         bindings = {}
         for path,source_id in rows:
             bindings.setdefault(path,[]).append(source_id)
         return {path:sorted(ids) for path,ids in bindings.items()}
 
     def _path_allowed(self, conn, path, denied=None, bindings=None):
-        denied = self._denied(conn) if denied is None else denied
-        bindings = self._path_bindings(conn) if bindings is None else bindings
+        bindings = self._path_bindings(conn,{path}) if bindings is None else bindings
+        denied = self._denied_among(conn,bindings.get(path,())) if denied is None else denied
         return not any(source_id in denied for source_id in bindings.get(path,()))
 
     def _filter(self, state, denied, edges=None):
@@ -514,14 +569,19 @@ class PostgresStore:
                 del result[collection]
         return result
 
-    def _visible(self, conn, rows, *, stubs=False):
+    def _visible(self, conn, rows, *, stubs=False, hidden=None):
         """(the state this role may see, stubs of the derived records left out) from rows just fetched. It takes
         rows, never a state: the result shares its records with the unfiltered state, so that one is built here
-        and dropped here, and no caller can pass one that is kept or used elsewhere."""
+        and dropped here, and no caller can pass one that is kept or used elsewhere. hidden, a set, gets every ID
+        that made _filter leave something out."""
         raw = self._inflate(rows)
         sources = functools.cache(lambda: self._source_access(conn))  # for this call only, and only if asked
         denied = self._denied(conn, sources)
         edges = _edges(raw) if denied else None
+        if denied:
+            denied = frozenset(_reaching(denied,[(key,found) for (_,key),found in edges.items()]))
+            if hidden is not None:
+                hidden |= denied
         state = self._filter(raw, denied, edges)
         return state, self._withheld(raw, state, self._restricted(conn, sources), edges) if stubs else {}
 
@@ -539,7 +599,6 @@ class PostgresStore:
                     rows[(collection,key)] = payload
             else:
                 rows[('__fields__',collection)] = {'value':value}
-        _encode(rows_to_json(rows))
         return rows
 
     @staticmethod
@@ -588,7 +647,7 @@ class PostgresStore:
         (snapshot_cache). Only inside a read request; a write always loads its own. Callers must not change it."""
         if not self._reuses():
             return load()
-        identity,generation = read_session.memo('snapshot_identity', (self.dsn,self.workspace), self._snapshot_identity)
+        identity,generation = read_session.memo('snapshot_identity', (self.dsn,self.workspace), self._request_identity)
         if identity is None:
             return load()
         slot = (kind,scope,self.role)
@@ -601,6 +660,22 @@ class PostgresStore:
         if not snapshot_cache.CACHE.put(identity, slot, value, size(value), generation, self._still_published(identity)):
             request_metrics.count('snapshot_cache_skips')
         return value
+
+    def _request_identity(self):
+        """_snapshot_identity, after bringing what is kept from an earlier snapshot up to it when only plain additions
+        and changes were published since (snapshot_changes). Otherwise the cache drops it on the next get."""
+        identity,generation = self._snapshot_identity()
+        held = (snapshot_cache.CACHE.held(identity,generation)
+                if identity is not None and snapshot_cache.advances() else None)
+        if held is not None:
+            old,kept = held
+            with self._connect() as conn:
+                changes = snapshot_changes.between(conn,self.workspace,old,identity,COLLECTIONS)
+            advanced = changes.apply(kept,_rows_bytes) if changes is not None else None
+            if advanced is not None and snapshot_cache.CACHE.advance(
+                    old,identity,advanced,generation,self._still_published(identity)):
+                request_metrics.count('snapshot_cache_advances')
+        return identity,generation
 
     def _snapshot_identity(self):
         """(what identifies the database snapshot this request reads, the cache's generation when it opened), read in
@@ -645,16 +720,23 @@ class PostgresStore:
             {'workspace':self.workspace}).fetchone()
 
     def _still_published(self, identity):
-        """Asks, on a short connection of its own, whether nothing was published or purged since identity was read."""
+        """Asks, on a short connection of its own, whether nothing was published or purged since identity was read or,
+        when the next read could advance (snapshot_changes), nothing but publications that removed no record."""
         dsn,workspace,_,seq,revisions,_ = identity
         def still():
             import psycopg
             with psycopg.connect(dsn, connect_timeout=5, autocommit=True) as conn:
                 conn.execute("SELECT set_config('gizmo.workspace',%s,false),set_config('statement_timeout','2000',false)",
                              (workspace,))
-                return conn.execute("SELECT w.seq,(SELECT array_agg(scope||'='||revision ORDER BY scope) FROM gizmo_pg_scopes "
-                                    'WHERE workspace=w.workspace) FROM gizmo_pg_workspaces w WHERE w.workspace=%s',
-                                    (workspace,)).fetchone() == (seq,list(revisions))
+                now,current,known,plain = conn.execute(
+                    "SELECT w.seq,(SELECT array_agg(scope||'='||revision ORDER BY scope) FROM gizmo_pg_scopes WHERE workspace=w.workspace),"
+                    '(SELECT count(*) FROM gizmo_pg_revisions WHERE workspace=w.workspace AND revision=ANY(%s)),'
+                    "(SELECT count(*) FROM gizmo_pg_events WHERE workspace=w.workspace AND seq>%s AND kind='publication' "
+                    "AND metadata->>'removed_records'='0') FROM gizmo_pg_workspaces w WHERE w.workspace=%s",
+                    ([revision.split('=',1)[1] for revision in revisions],seq,workspace)).fetchone()
+                if (now,current) == (seq,list(revisions)):
+                    return True
+                return snapshot_cache.advances() and now > seq and known == len(revisions) and plain == now-seq
         return still
 
     @request_metrics.measured('snapshot', 'state_loads')
@@ -678,8 +760,9 @@ class PostgresStore:
             # gaps and withhold dependent contracts, rather than silently losing
             # the candidate which supplies the authorization dependency. Public
             # Evolution reads revalidate every binding against current Core.
+            hidden = set()
             state, withheld = ((self._inflate(rows), {}) if self.scope == 'evolution' else
-                               self._visible(conn, rows, stubs=True))
+                               self._visible(conn, rows, stubs=True, hidden=hidden))
             receipt_rows = conn.execute('SELECT operation_id,fingerprint,revision,parent,result,withdrawn_by FROM gizmo_pg_receipts '
                                        'WHERE workspace=%s AND scope=%s', (self.workspace,self.scope)).fetchall()
             receipts = {key:{'fingerprint':fp,'revision':rev,'parent':parent,'result':result,
@@ -693,6 +776,7 @@ class PostgresStore:
         snapshot = PostgresSnapshot(self,revision,state,seq)
         # Never a state key: it is not a collection and must never be written back.
         snapshot.withheld_records = withheld
+        snapshot.hidden = frozenset(hidden)
         return revision, revision, snapshot, receipts
 
     @staticmethod
@@ -856,7 +940,7 @@ class PostgresStore:
         return row is not None
 
     def _file_uncached(self, path, revision):
-        with self._connect() as conn:
+        with self._one_view() as conn:
             if not self._path_allowed(conn,path):
                 raise PermissionError('Source is withdrawn or unavailable to this connection role.')
             row = conn.execute('SELECT seq FROM gizmo_pg_revisions WHERE workspace=%s AND revision=%s',
@@ -878,20 +962,34 @@ class PostgresStore:
             withdrawal = receipts.get(record['withdrawn_by'])
             if withdrawal:
                 revision = withdrawal['revision']
-        with self._connect() as conn:
-            denied = self._denied(conn)
+        cited = () if record.get('withdrawn_by') else _refs(record['result'])
+        with self._one_view() as conn:
+            hidden = not self._denied_among(conn,cited).isdisjoint(cited)
+            # Redaction also drops IDs that _refs does not count as citations, so it needs the whole set.
+            denied = self._denied(conn) if hidden else ()
             if record.get('withdrawn_by') and not receipts.get(record['withdrawn_by']):
                 latest=conn.execute('SELECT revision FROM gizmo_pg_receipts WHERE workspace=%s AND scope=%s AND operation_id=%s',
                                     (self.workspace,self.scope,record['withdrawn_by'])).fetchone()
                 if latest:revision=latest[0]
         result = copy.deepcopy(record['result'])
-        if _refs(result) & denied and not record.get('withdrawn_by'):
+        if hidden:
             result = _redact(result,denied)
         return {'operation_id':key, 'revision':revision, 'result':result}
 
     def receipt(self, operation_id):
-        _,_,_,receipts = self._load()
-        record = receipts.get(operation_id)
+        if read_session.CURRENT.get() is not None:
+            _,_,_,receipts = self._load()  # this request's own copy, already loaded for most reads
+            record = receipts.get(operation_id)
+        elif not isinstance(operation_id,str) or '\0' in operation_id:
+            return None  # No stored ID is either, and PostgreSQL would refuse the comparison.
+        else:
+            # One row, not the whole workspace: a write asks for its input's receipt while it validates.
+            with self._connect() as conn:
+                row = conn.execute('SELECT fingerprint,revision,parent,result,withdrawn_by FROM gizmo_pg_receipts '
+                                   'WHERE workspace=%s AND scope=%s AND operation_id=%s',
+                                   (self.workspace,self.scope,operation_id)).fetchone()
+            record = dict(zip(('fingerprint','revision','parent','result','withdrawn_by'),row)) if row else None
+            receipts = {}  # _receipt reads the withdrawal's own row when there is one.
         return self._receipt(operation_id,record,receipts) if record else None
 
     def _verify_identity_outbox(self,conn,work_id,expected,operation_id,payload):
@@ -998,7 +1096,7 @@ class PostgresStore:
         per_record = self._per_record(payload)
         if expected_revision is not None and expected_revision != base and not per_record:
             raise write_conflict('Workspace revision changed.')
-        old = copy.deepcopy(self._flatten(state))
+        old = _independent(self._flatten(state))
         reads = set()
         if expected_revision is not None and expected_revision != base:
             reads = PER_RECORD_OPERATIONS[self._operation(payload)](payload, old)
@@ -1010,6 +1108,9 @@ class PostgresStore:
         new = self._flatten(state)
         changes = {key:value for key,value in new.items() if key not in old or old[key] != value}
         removed = old.keys() - new.keys()
+        # Refuse a value JSON cannot hold (NaN, bytes, a set) before any lock is taken. A row equal to the one
+        # loaded is never written, so only the changed rows need the check.
+        _encode(rows_to_json(changes))
         _encode(result)
         revision = _revision()
         record = {'fingerprint':fingerprint,'parent':base,'revision':revision,'result':result}
@@ -1056,7 +1157,8 @@ class PostgresStore:
                     conn.execute('DELETE FROM gizmo_pg_records WHERE workspace=%s AND scope=%s AND collection=%s AND record_id=%s',
                                  (self.workspace,self.scope,collection,key))
                     self._history(conn,collection,key,None,revision,seq)
-                denied,bindings = (self._denied(conn),self._path_bindings(conn)) if state._changes else (None,None)
+                bindings = self._path_bindings(conn,state._changes.keys())
+                denied = self._denied_among(conn,{key for ids in bindings.values() for key in ids})
                 for path,raw in state._changes.items():
                     if not self._path_allowed(conn,path,denied,bindings):
                         raise PermissionError('Cannot overwrite a withdrawn or unauthorized source.')
@@ -1077,6 +1179,8 @@ class PostgresStore:
                 conn.execute('UPDATE gizmo_pg_scopes SET revision=%s WHERE workspace=%s AND scope=%s', (revision,self.workspace,self.scope))
                 conn.execute('UPDATE gizmo_pg_workspaces SET seq=%s WHERE workspace=%s', (seq,self.workspace))
         receipts.update(edits)
+        if not replay:
+            state.published = revision
         return self._receipt(operation_id,record,receipts)
 
     def _operation(self, payload):
@@ -1153,10 +1257,10 @@ class PostgresStore:
     def _sync_sources(self,conn,state,changes,revision,tool=None):
         if self.scope != 'core':
             return
-        denied = self._denied(conn)
-        for (collection,key),value in changes.items():
-            if collection not in ('inputs','source_registry','withdrawn_inputs','withdrawn_records'):
-                continue
+        sources = {(collection,key):value for (collection,key),value in changes.items()
+                   if collection in ('inputs','source_registry','withdrawn_inputs','withdrawn_records')}
+        denied = self._denied_among(conn,{key for _,key in sources}.union(*map(_refs,sources.values())))
+        for (collection,key),value in sources.items():
             if 'withdrawn' in value and type(value['withdrawn']) is not bool:
                 raise ValueError('Source withdrawal flag must be boolean.')
             withdrawn = collection.startswith('withdrawn_') or value.get('withdrawn',False)
