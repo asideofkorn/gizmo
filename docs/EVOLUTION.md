@@ -82,6 +82,9 @@ what it cited, on both stores. Nothing is stored, so a withdrawal shows at once 
 - **Chains.** A cited record counts as withdrawn when it was withdrawn itself or when everything it rests on is,
   and as partly withdrawn (`partly_withdrawn_sources`) when its own support is. So a record citing a record that
   cites a withdrawn input is reached too.
+- **Shared IDs.** An operation ID becomes its record's ID, and a save refuses one that a saved record already has.
+  In a workspace that holds two records under one ID from before that check, every record under the ID counts:
+  what cites it is reached when any of them is.
 - **Records** (observations, decisions, feedback, outcomes, improvement proposals) **and saved tasks.**
   `get_context` lists an affected record or task with `affected_by_withdrawal: true`, its `support`, its ID, kind,
   domain and citations, and `content_withheld: true`: its text may quote what was withdrawn, so it is not served,
@@ -417,7 +420,9 @@ media operation. A saved recipe without an exact canonical record is labeled
 `saved_input_fallback` / `not_established`; unrelated canonical candidates do not
 establish that recipe. Historical content does not establish current availability.
 
-Each read caches checks only within that request and rejects concurrent Git-ref
+Each read keeps its checks only within that request (file contents and verified evidence up to a
+fixed limit). The loaded state is kept for the whole request, and on PostgreSQL for later reads while nothing
+changed ([POSTGRES.md](../POSTGRES.md#what-a-server-keeps-between-reads)). It rejects concurrent Git-ref
 changes before returning. MCP operational metrics are content-minimized and local,
 with bounded asynchronous storage and an opt-out. See the
 [synthetic replay methodology](../evals/mcp-retrieval/README.md) for timing boundaries,

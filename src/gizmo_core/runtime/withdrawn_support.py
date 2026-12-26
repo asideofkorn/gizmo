@@ -37,37 +37,40 @@ RESTORE = ("Its content is withheld because it rests on withdrawn evidence. If w
            "save it again as a new record citing only the remaining sources. This one stays listed as affected.")
 
 
+CITED, CITED_LISTS = ('source_id', 'input_id'), ('sources', 'source_ids', 'approval_sources')
+TYPED, TYPED_LISTS = ('work_id', 'candidate_id', 'claim_id', 'repair_id'), ('claim_ids', 'pair')
+
+
+def _walk(value, ids, lists):
+    """Every string under an ids field, or directly in a lists field's list, at any depth. Visits each value once."""
+    found, pending = set(), [value]
+    while pending:
+        value = pending.pop()
+        if isinstance(value, dict):
+            for key, item in value.items():
+                if isinstance(item, str):
+                    if key in ids:
+                        found.add(item)
+                elif isinstance(item, list):
+                    if key in lists:
+                        found.update(v for v in item if isinstance(v, str))
+                    pending.append(item)
+                elif isinstance(item, dict):
+                    pending.append(item)
+        elif isinstance(value, list):
+            pending.extend(item for item in value if isinstance(item, (dict, list)))
+    return found
+
+
 def refs(value):
     """Every source reference in a payload: source_id, input_id, sources, source_ids, approval_sources."""
-    found = set()
-    if isinstance(value, dict):
-        for key, item in value.items():
-            if key in ('source_id', 'input_id') and isinstance(item, str):
-                found.add(item)
-            elif key in ('sources', 'source_ids', 'approval_sources') and isinstance(item, list):
-                found.update(v for v in item if isinstance(v, str))
-            found.update(refs(item))
-    elif isinstance(value, list):
-        for item in value:
-            found.update(refs(item))
-    return found
+    return _walk(value, CITED, CITED_LISTS)
 
 
 def dependencies(value):
     """Everything a payload depends on: its source references and its typed identity edges (work, candidate,
     claim and repair IDs). The PostgreSQL reader view drops whatever reaches a denied ID through these."""
-    found = refs(value)
-    if isinstance(value, dict):
-        for key, item in value.items():
-            if key in ('work_id', 'candidate_id', 'claim_id', 'repair_id') and isinstance(item, str):
-                found.add(item)
-            if key in ('claim_ids', 'pair') and isinstance(item, list):
-                found.update(v for v in item if isinstance(v, str))
-            found.update(dependencies(item))
-    elif isinstance(value, list):
-        for item in value:
-            found.update(dependencies(item))
-    return found
+    return _walk(value, CITED + TYPED, CITED_LISTS + TYPED_LISTS)
 
 
 def key_of(collection, row):
@@ -88,6 +91,14 @@ def stub(collection, key, row):
     return {**{field: row[field] for field in DERIVED[collection] if field in row}, 'collection': collection}
 
 
+def hold(held, collection, key, row):
+    """Add a record's stub to held, which has one per ID: a second record under an ID adds what it cites."""
+    new = stub(collection, key, row)
+    if key in held:
+        new = {**held[key], 'sources': sorted((refs(held[key]) | refs(row)) - {key})}
+    held[key] = new
+
+
 def stubs(state):
     """Withheld records by ID: what the reader view (here or the PostgreSQL store's) moved out of its collection."""
     return getattr(state, 'withheld_records', None) or {}
@@ -98,12 +109,11 @@ def withdrawn_ids(state):
 
 
 def _records(state):
-    """Every derived record, readable or withheld, as (collection, key, row)."""
-    found = {key: (row.get('collection', 'events'), key, row) for key, row in stubs(state).items()}
-    for collection in DERIVED:
-        for key, row in (state.get(collection) or {}).items():
-            found[key] = (collection, key, row)
-    return found.values()
+    """Every derived record, readable or withheld, as (collection, key, row). An ID can come twice: an operation ID
+    becomes its record's ID, and before core._refuse_taken a save could name one a task already had. Whatever cites
+    such an ID rests on every record under it."""
+    return [*((row.get('collection', 'events'), key, row) for key, row in stubs(state).items()),
+            *((collection, key, row) for collection in DERIVED for key, row in (state.get(collection) or {}).items())]
 
 
 def _signature(state, withdrawn):
@@ -186,17 +196,15 @@ def support(state, collection, key, row, withdrawn=None, solved_=None):
 
 
 def record_status(state, source_id):
-    """The support status of one derived record by its ID (SUPPORTED when it is not one)."""
+    """The support status of a derived record by its ID, the worst when two share it (SUPPORTED when it is not one)."""
     if source_id in withdrawn_ids(state):
         return SUPPORTED  # withdrawn itself: the caller's own withdrawn check covers it
-    for collection in DERIVED:
-        row = (state.get(collection) or {}).get(source_id)
-        if row is not None:
-            return support(state, collection, source_id, row)['status']
-    row = stubs(state).get(source_id)
-    if row is None:
-        return SUPPORTED
-    return support(state, row.get('collection', 'events'), source_id, row)['status']
+    rows = [(collection, (state.get(collection) or {}).get(source_id)) for collection in DERIVED]
+    held = stubs(state).get(source_id)
+    if held is not None:
+        rows.append((held.get('collection', 'events'), held))
+    return max((support(state, collection, source_id, row)['status'] for collection, row in rows if row is not None),
+               key=RANK.get, default=SUPPORTED)
 
 
 def of_record(state, record, withdrawn=None, solved=None):
@@ -254,6 +262,16 @@ def reader_view(state):
     return _cached(state, '_reader_view', _snapshot_key(state), lambda: _view(state))
 
 
+def share(kept, own, shell):
+    """Give own, another snapshot of the very same collections as kept, the reader view and support worked out once
+    for kept. shell(snapshot) makes the caller's own snapshot around the same collections."""
+    view = reader_view(kept)
+    mine = shell(view)
+    mine.is_reader_view = True
+    mine._withdrawn_support = (_snapshot_key(mine), solved(view))
+    own._reader_view = (_snapshot_key(own), mine)
+
+
 def _view(state):
     withdrawn = withdrawn_ids(state)
     if not withdrawn and not stubs(state):
@@ -268,7 +286,10 @@ def _view(state):
             if 'collection' not in row:
                 kept.setdefault(collection, {})[key] = row
         else:
-            held[key] = row if 'collection' in row else stub(collection, key, row)
+            if 'collection' in row:  # already a stub
+                held[key] = row
+            else:
+                hold(held, collection, key, row)
     view = copy.copy(state) if type(state) is not dict else _View(state)
     for collection in DERIVED:
         if collection in state:
