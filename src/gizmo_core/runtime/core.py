@@ -1849,6 +1849,14 @@ class Core(UploadTools):
                                  "on" + (f", such as {', '.join(cited)}." if cited else
                                          "; query_domain lists its evidence. To cite what the user said, save it "
                                          "with capture_input first."))
+            if source.startswith("input-"):
+                raise ValueError(f"No input {source!r} in this workspace. An input ID is 'input-' and 64 hex "
+                                 "characters, as capture_input or query_domain returns it; copy it whole. To cite "
+                                 "what the user said, save it with capture_input first.")
+            web = re.fullmatch(r"(?:[a-z][\w+.-]*:)?(?://)?((?:[a-z0-9-]+\.)+[a-z]{2,}/\S*)", source, re.I)
+            if web:
+                raise ValueError(f"{source!r} looks like a web address without its scheme. Cite it as a full URL, "
+                                 f"such as 'https://{web[1]}', or mark an outside reference as external:<id>.")
             raise ValueError(f"Unresolved source reference {source!r}. Cite a workspace ID (input, record, "
                              "task, inventory or recipe reference), a URL, or mark an outside reference as "
                              "external:<id>. To cite what the user said, save it with capture_input first.")
