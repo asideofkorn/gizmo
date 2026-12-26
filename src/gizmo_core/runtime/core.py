@@ -775,6 +775,15 @@ class Core(UploadTools):
                     "expected_revision is not a revision of this workspace: its history has no such revision. It "
                     "may come from another Gizmo workspace. Do not retry this write here with it; if this is the "
                     "workspace you meant, call discover for its current revision.") from None
+            # The store's bare refusal of a stale revision on a whole-workspace check names no next step, so an app
+            # kept sending the revision it read before its own last save. Keep the prefix that logs and metrics key on.
+            if getattr(exc, "write_conflict", None) == "revision" and str(exc) == "Workspace revision changed.":
+                raise Conflict(
+                    "Workspace revision changed: expected_revision is no longer the current revision, and this change "
+                    "to an existing record needs the current one. Nothing was changed. Every save returns the "
+                    "workspace's new revision: pass the revision your latest save returned, or call discover for the "
+                    "current one, check the record still says what you meant to change, then retry with the same "
+                    "operation_id.") from None
             raise
         if self.label is not None and isinstance(answer, dict):
             answer = {**answer, "workspace": self.label}  # in the answer only, never in the stored receipt
@@ -2011,8 +2020,8 @@ class Core(UploadTools):
         """Correct the latest version of a saved record. The correction supersedes it; readers see
         the latest version, and the earlier one stays readable by its exact ID.
         A decision recorded with the user's explicit approval changes only with their word: save it with
-        capture_input(trust='trusted') and pass approval='explicit', approved_by and approval_sources, as for record_decision.
-        The same call records their answer to a proposed decision, with status=confirmed."""
+        capture_input(trust='trusted') and pass approval='explicit', approved_by and approval_sources, as for record_decision,
+        with the revision that save returned as expected_revision. The same call records their answer to a proposed decision, with status=confirmed."""
         _required(record_id, "record ID")
         _required(reason, "reason")
         supplied = dict(subject=subject, text=text, sources=sources, status=status, rationale=rationale,
