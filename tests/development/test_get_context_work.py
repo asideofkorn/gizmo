@@ -13,9 +13,8 @@ import request_metrics
 from store import Store
 import withdrawn_support
 
-GIT_BUDGET = 22  # Every Git subprocess one get_context starts, including the request's ref fence.
-RECEIPT_CALLS = 2  # Finding a returned input's publication: one history walk and one state read.
-PUBLICATION_CALLS = 3  # Finding all returned inputs' publications: a common ancestor, one walk, one state read.
+GIT_BUDGET = 5  # Every Git process one get_context starts, on a workspace never written to: Git confirms it has no state yet.
+PUBLICATION_CALLS = 1  # Finding all returned inputs' publications: one history walk.
 SUPPORT_SOLVES = 2  # Withdrawal support solved per get_context: the stored snapshot and the reader view.
 MISSING_TASK ="task-" + "0" * 64
 SHED = {"predicates": {"hook": {"value_type": "string", "cardinality": "one", "temporal": False}}}
@@ -83,9 +82,8 @@ class GetContextWorkTests(unittest.TestCase):
         # Every input body is scored, so the cost must not grow with the number of saved inputs.
         for arguments in ({"query": "teapot glaze"}, {"query": "lantern bracket", "limit": 1},
                           {"query": "teapot glaze", "domain": "inputs"}):
-            found, _, counts = self.measure(core, **arguments)
-            returned = sum(row.get("domain") == "inputs" for row in found["matches"])
-            self.assertLessEqual(counts["git_calls"], GIT_BUDGET + RECEIPT_CALLS * returned, arguments)
+            _, _, counts = self.measure(core, **arguments)
+            self.assertLessEqual(counts["git_calls"], GIT_BUDGET + PUBLICATION_CALLS, arguments)
         found, _, _ = self.measure(core, query="lantern bracket 7", domain="inputs")
         self.assertEqual(found["matches"][0]["title"], "Garden note 7")
         self.assertIn("Lantern bracket 7", found["matches"][0]["excerpt"])

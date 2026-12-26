@@ -69,7 +69,8 @@ def task_guidance(task, domain, domains, capabilities, operations):
         status = "matched"
         if selected == ["tasks"]:
             tools += ["list_tasks", "find_tasks"]
-            steps.append("For planning, list open tasks even if the question does not name an errand. "
+            steps.append("For planning, list open tasks (list_tasks with detail='summary') even if the question does not "
+                         "name an errand, and read the ones you use with find_tasks(query=<task_id>). "
                          "Cite the source ID and revision. Keep unknown priority and due dates unknown.")
             if not query and not negated and words & {"complete", "completed", "done", "reopen", "finish"}:
                 tools.append("set_task_status")

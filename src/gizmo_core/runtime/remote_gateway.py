@@ -28,6 +28,7 @@ import collections
 import contextlib
 import contextvars
 from datetime import datetime, timezone
+import functools
 import hashlib
 import ipaddress
 import json
@@ -40,6 +41,7 @@ import sys
 import time
 from urllib.parse import urlsplit
 
+import anyio
 import httpx
 import jwt
 from mcp.server.auth.middleware.bearer_auth import BearerAuthBackend, RequireAuthMiddleware
@@ -58,6 +60,8 @@ import calllog
 import uploads
 import evolution
 import gateway
+import provenance
+from backend import is_postgres
 from core_version import VERSION
 
 
@@ -84,6 +88,11 @@ KNOWN_METHODS = {"initialize", "notifications/initialized", "ping", "tools/list"
                  "resources/list", "resources/templates/list", "prompts/list", "notifications/cancelled"}
 IDENTITY_LOG_LIMIT = 60  # audit lines per RATE_WINDOW for genuine tokens that belong to someone else
 OTHER_PATH_LOG_LIMIT = 60  # audit lines per RATE_WINDOW for requests to paths that aren't served
+# Reads running at once, over all tokens; more wait their turn. Each may hold a loaded workspace and they share one
+# interpreter lock: with four, reads of a huge workspace ran into the 15-second statement timeout.
+READ_THREADS = 2
+# These run inside a read-only session (gateway._instrument), which refuses to publish anything.
+READ_TOOLS = set(gateway.READS) | set(evolution.READ_TOOLS)
 HEARTBEAT_SECONDS = 60  # how often the audit file shows the server is alive
 HTTP_METHODS = {"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"}
 # Why a request was refused. A watcher alerts on wrong_subject and wrong_client (a correctly signed,
@@ -620,7 +629,33 @@ def build_servers(root, *, label=None, server_name=None):
             if name in tools:
                 tools[name].description = _rewrite(tools[name].description, changes)
         _drop_problem_messages(server)
+    _off_the_loop(servers, root)
     return servers
+
+
+def _off_the_loop(servers, root):
+    """Run tools in worker threads, so a call that takes seconds holds up neither the HTTP server (sign-in
+    checks, initialize, ping, new connections) nor every other call.
+
+    Writes keep the order they arrived in, one at a time, as when the loop ran them. Reads run READ_THREADS at
+    a time beside them: a PostgreSQL read sees one database snapshot whatever is published meanwhile. A Git
+    workspace has no such snapshot and fails a read when a save lands during it, so there reads wait in the
+    writes' line. get_upload has its own thread already, since it may wait minutes."""
+    writes = anyio.CapacityLimiter(1)
+    reads = anyio.CapacityLimiter(READ_THREADS) if is_postgres(root) else writes
+    provenance.connection_id()  # made once per process, before any thread asks
+    for server in servers.values():
+        for name, tool in server._tool_manager._tools.items():
+            if not tool.is_async:
+                tool.fn = _threaded(tool.fn, reads if name in READ_TOOLS else writes)
+                tool.is_async = True
+
+
+def _threaded(function, line):
+    @functools.wraps(function)
+    async def call(*args, **kwargs):
+        return await anyio.to_thread.run_sync(functools.partial(function, *args, **kwargs), limiter=line)
+    return call
 
 
 def _drop_problem_messages(server):

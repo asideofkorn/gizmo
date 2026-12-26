@@ -34,13 +34,16 @@ import postgres_store
 import read_session
 import request_metrics
 import evolution_identity
+import read_session
 from test_evolution_batch import SealedBatchTests
 from test_evolution_repair import RepairTests
+import test_claim_evidence_work
 import test_claim_history
 import test_claim_updates
 import test_standing_approval
 import test_source_trust
 import test_withdrawn_support
+import test_remote_concurrency
 from test_claim_updates import VALUE
 from store import Conflict
 
@@ -336,6 +339,152 @@ class PostgresWithdrawalRoleTests(PostgreSQLFixture, test_withdrawn_support.Fixt
                 # The operator, who could read the private note, still sees what the withdrawal reached.
                 for record in (shared, citing):
                     self.assertTrue(any(row.get('affected_by_withdrawal') for row in self.found(record)), record)
+
+
+class PostgresClaimEvidenceWorkTests(PostgreSQLFixture, test_claim_evidence_work.EvidenceWork):
+    restrict = PostgresWithdrawalRoleTests.restrict
+
+    def work(self):
+        """What one query_domain request costs: SQL queries, and Core states loaded from history."""
+        import request_metrics
+        attempt, loads = request_metrics.Attempt('query_domain'), []
+        original = PostgresStore.historical_state
+        def counting(store, revision):
+            loads.append(revision)
+            return original(store, revision)
+        token = request_metrics.CURRENT.set(attempt)
+        try:
+            # The request loads for itself: what a process keeps between reads (PRs 109 and 118) would change the count.
+            with patch.dict(os.environ, GIZMO_SNAPSHOT_CACHE_MB='0'), \
+                    patch.object(PostgresStore, 'historical_state', counting):
+                view = self.request()
+        finally:
+            request_metrics.CURRENT.reset(token)
+        self.assertEqual(view['gaps'], [])
+        return attempt.counts['postgres_queries'], loads
+
+    def test_queries_and_historical_loads_do_not_grow_with_the_claims(self):
+        self.loan()
+        shared, events = self.save('Fictional shared note.'), [self.event() for _ in range(2)]
+        costs = []
+        for names in (range(2), range(2, 10)):
+            for n in names:
+                self.cite(n, [shared, *events, self.save(f'Fictional note {n}.')])
+            queries, loads = self.work()
+            costs.append(queries)
+            self.assertEqual(loads, [])
+        self.assertEqual(costs[0], costs[1])
+
+    def test_a_claim_save_reads_the_cited_files_together(self):
+        import request_metrics
+        self.loan()
+        costs = []
+        for names in (range(2), range(2, 10)):
+            for n in names:
+                self.cite(n, [self.save(f'Fictional note {n}.')])
+            source, attempt = self.save('Fictional last note.'), request_metrics.Attempt('capture_claim')
+            token = request_metrics.CURRENT.set(attempt)
+            try:
+                self.cite(f'last {len(costs)}', [source])
+            finally:
+                request_metrics.CURRENT.reset(token)
+            costs.append(attempt.counts['blob_cache_misses'])
+        self.assertEqual(costs[0], costs[1])
+
+    def test_what_a_role_may_not_read_stays_unavailable(self):
+        self.loan()
+        kept, private = self.save('Fictional public note.'), self.save('Fictional private note.')
+        link = self.record('observation', [private['source_id']])
+        event = self.event([link])  # reaches the private note only through link's version at this revision
+        for name, sources in (('kept', [kept]), ('private', [kept, private]), ('event', [event])):
+            self.cite(name, sources)
+        self.restrict(private)
+        def relink(state, _):
+            state['events'][link]['sources'] = [kept['source_id']]
+            return {}
+        self.core.store.transact(self.op(), {'fixture': 'relink'}, self.head(), relink)
+        reader = Evolution(self.root)
+        view = self.same_as_separate_checks(reader)
+        self.assertIn(event['source_id'], reader.core_store.read()[1]['events'])
+        for source, expected in ((kept, 'available'), (private, 'unavailable'), (event, 'unavailable')):
+            self.assertEqual(self.availability(view, source), {expected})
+        self.assertEqual(self.availability(self.same_as_separate_checks(), private), {'available'})
+
+    def test_a_cited_record_reads_as_its_whole_historical_state_shows_it(self):
+        """Random records citing one another, edited over several revisions, with sources restricted and withdrawn."""
+        import random
+        from postgres_store import ROLES
+        chosen, hidden, shown = random.Random(7), 0, 0
+        for graph in range(3):
+            root = self.root / f'graph-{graph}'
+            store = PostgresStore.initialize(root, os.environ['GIZMO_TEST_PG_DSN'], 'synthetic-' + uuid4().hex,
+                                             dsn_env='GIZMO_TEST_PG_DSN')
+            inputs, events = [f'in-{n}' for n in range(8)], [f'ev-{n}' for n in range(14)]
+            others = {'personal_tasks': ['tk-0', 'tk-1'], 'entities': ['ent-0', 'ent-1']}
+            everything = [*inputs, *events, *sum(others.values(), [])]
+            def edit(state, _):
+                for key in chosen.sample(inputs, 3):
+                    if key not in state.get('withdrawn_inputs', {}):
+                        state.setdefault('inputs', {})[key] = {'source_id': key, 'path': f'inputs/{key}.md', 'n': chosen.random()}
+                for collection, keys in (('events', events), *others.items()):
+                    for key in chosen.sample(keys, len(keys) // 2):
+                        edge = chosen.choice(('sources', 'approval_sources', 'claim_ids', 'pair'))
+                        state.setdefault(collection, {})[key] = {'text': str(chosen.random()), 'nested': {
+                            edge: chosen.sample(everything, chosen.choice((0, 1, 1, 2)))}}
+                if events and chosen.random() < .3:
+                    state['events'].pop(chosen.choice(events), None)
+                return {}
+            revisions = [store.transact(f'edit-{n}', {'n': n}, None, edit)['revision'] for n in range(6)]
+            def close(state, _):
+                for key, roles in zip(chosen.sample(sorted(state['inputs']), 2), (['operator'], ['operator', 'reviewer'])):
+                    state['inputs'][key]['allowed_roles'] = roles
+                key = chosen.choice(sorted(state['inputs']))
+                state.setdefault('withdrawn_inputs', {})[key] = {'source_id': key, 'path': state['inputs'].pop(key)['path']}
+                return {}
+            for closed in (False, True):
+                if closed:
+                    revisions.append(store.transact('close', {}, None, close)['revision'])
+                for role in sorted(ROLES):
+                    view = store.sibling('core', role=role)
+                    wanted = {(key, revision) for key in events for revision in [*revisions, 'pg:' + '0' * 32]}
+                    whole = {revision: view.historical_state(revision).get('events', {}) for revision in revisions}
+                    expected = {(key, revision): whole[revision][key] for revision in revisions for key in whole[revision]}
+                    with read_session.scope():
+                        self.assertEqual(view.read()[1].records_at('events', wanted), expected, (graph, role, closed))
+                    shown += len(expected)
+                    if closed:
+                        hidden += sum(key not in whole[revision] for key, revision in wanted if revision in whole)
+        self.assertGreater(hidden, 100)
+        self.assertGreater(shown, 100)
+
+    def test_a_batch_keeps_every_single_file_outcome(self):
+        self.loan()
+        kept, damaged, private = (self.save(f'Fictional note {n}.') for n in range(3))
+        evolution_revision, store = self.rev(), self.core.store
+        inputs = store.read()[1]['inputs']
+        path = lambda source: inputs[source['source_id']]['path']
+        with store._connect() as conn:
+            conn.execute("UPDATE gizmo_pg_files SET content='edited' WHERE workspace=%s AND path=%s",
+                         (store.workspace, path(damaged)))
+        self.restrict(private)
+        reader = Core(self.root).store
+        wanted = [(path(kept), kept['revision']), (path(damaged), damaged['revision']), (path(private), private['revision']),
+                  ('inputs/none.md', kept['revision']), (path(kept), 'pg:' + '0' * 32), (path(kept), evolution_revision)]
+        def outcome(state, pair):
+            try:
+                return state.source_bytes(*pair)
+            except (ValueError, OSError) as error:
+                return type(error), str(error)
+        with read_session.scope():
+            alone = [outcome(reader.read()[1], pair) for pair in wanted]
+        with read_session.scope():
+            state = reader.read()[1]
+            state.prefetch_sources(wanted)
+            self.assertEqual({found[0] for found in state._source_files}, {path(kept)})
+            self.assertEqual([outcome(state, pair) for pair in wanted], alone)
+        self.assertIsInstance(alone[0], bytes)
+        self.assertEqual([found[0] for found in alone[1:]],
+                         [ValueError, PermissionError, FileNotFoundError, ValueError, ValueError])
 
 
 class RestrictedAfterWithdrawalTests(unittest.TestCase):
@@ -1507,6 +1656,90 @@ class PostgresEndToEndTests(unittest.TestCase):
                     listed = {tool.name for tool in (await session.list_tools()).tools}
                     self.assertNotIn('capture_input', listed)
         asyncio.run(run())
+
+
+class PostgresRemoteConcurrencyTests(PostgreSQLFixture, test_remote_concurrency.ConcurrencyCase):
+    """serve-http on PostgreSQL: requests of different clients and roles overlap, and none sees another's view."""
+
+    async def saved(self, number, words, token='one-write'):
+        return await self.ok('capture_input', {'operation_id': f'fixture-in-{number}', 'title': f'Fixture {number}',
+            'input_type': 'observation', 'content': words, 'coverage': 'full', 'author': 'Fixture',
+            'captured': '2026-12-05', 'tags': ['fixture'],
+            'expected_revision': (await self.ok('discover', {}, token))['revision']}, token)
+
+    async def test_a_read_finishes_while_a_save_runs_and_sees_the_state_before_it(self):
+        held = self.hold('capture_entity')
+        async with self.serve():
+            write = asyncio.create_task(self.entity('fixture-op', label='Lighthouse'))
+            await held.reached()
+            for token in ('one-read', 'two-write'):
+                found = await asyncio.wait_for(self.ok('resolve_entity', {'query': 'Lighthouse'}, token), 30)
+                self.assertNotIn('"entity_id"', json.dumps(found))
+            held.release.set()
+            made = await write
+            self.assertIn(made['result']['entity_id'], json.dumps(await self.ok('resolve_entity', {'query': 'Lighthouse'}, 'two-read')))
+
+    async def test_roles_writers_and_withdrawals_hold_under_concurrent_requests(self):
+        private, going = 'Fictional private harbour note.', 'Fictional withdrawn harbour note.'
+        async with self.serve():
+            public = await self.saved('public', 'Fictional public harbour note.')
+            secret, gone = await self.saved('private', private), await self.saved('going', going)
+            store = Core(self.root, writable=True).store
+
+            def restrict(state, _):
+                state['inputs'][secret['result']['source_id']]['allowed_roles'] = ['operator']
+                return {}
+            store.transact('fixture-restrict', {'fixture': 'restrict'}, store.read()[0], restrict)
+            queries = [dict(query=row['result']['source_id'], domain='inputs') for row in (public, secret)]
+            queries.append(dict(query='harbour', domain='inputs'))
+            withdrawn = asyncio.Event()
+            shown = {True: 0, False: 0}
+
+            async def read(token):
+                for turn in range(8):
+                    after = withdrawn.is_set()  # before the request is sent
+                    text = json.dumps(await self.ok('get_context', queries[turn % 3], token))
+                    if token.endswith('read'):
+                        self.assertNotIn('private harbour', text)
+                        self.assertNotIn('Fixture private', text)
+                    elif turn % 3 == 1:
+                        self.assertIn('private harbour', text)
+                    if turn % 3 == 0:
+                        self.assertIn('public harbour', text)
+                    if after:
+                        self.assertNotIn('withdrawn harbour', text)
+                    shown[after] += 1
+
+            async def write(token):
+                for turn in range(4):
+                    await self.entity(f'{token}-{turn}', token, f'{token} {turn}')
+
+            async def withdraw():
+                await self.ok('withdraw_input', {'operation_id': 'fixture-withdraw', 'source_id': gone['result']['source_id'],
+                    'reason': 'Fictional withdrawal', 'expected_revision': (await self.ok('discover', {}, 'one-write'))['revision']}, 'one-write')
+                withdrawn.set()
+            await withdraw_then(withdraw, *(read(token) for token in test_remote_concurrency.TOKENS for _ in range(2)),
+                                write('one-write'), write('two-write'))
+            self.assertGreater(shown[True], 0)
+            one = await self.ok('get_context', queries[2], 'one-read')
+            for answer in await asyncio.gather(*(self.ok('get_context', queries[2], 'two-read') for _ in range(8))):
+                self.assertEqual(answer, one)
+        for token, client in (('one-write', test_remote_concurrency.CLIENT), ('two-write', test_remote_concurrency.OTHER)):
+            for turn in range(4):
+                self.assertEqual(store.writer_of(f'{token}-{turn}')['agent'], f'oauth-client:{client}')
+
+
+async def withdraw_then(withdraw, *others):
+    """Run others at once, with the withdrawal among them, retried when another save moved the revision first."""
+    async def persist():
+        for _ in range(50):
+            try:
+                return await withdraw()
+            except AssertionError as error:
+                if 'revision' not in str(error).casefold():
+                    raise
+        raise AssertionError('The withdrawal never found a current revision.')
+    await asyncio.gather(persist(), *others)
 
 
 def load_tests(loader, tests, pattern):

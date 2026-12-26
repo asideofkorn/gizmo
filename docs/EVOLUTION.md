@@ -69,6 +69,8 @@ evidence and its domain contract. The names and their order live in one place, `
 Withdrawing an input (`withdraw_input`) or a record (`withdraw_record`) changes no record that cites it.
 Every read instead works out, from the citations as they are now, whether each derived record still rests on
 what it cited, on both stores. Nothing is stored, so a withdrawal shows at once and nothing goes stale.
+Within one read or one save, each cited source is checked once and the result is shared by the claims that cite it;
+the next request checks again.
 
 | `support.status` | Meaning |
 | --- | --- |
@@ -393,7 +395,7 @@ Use the [worker setup guide](../REPAIR.md#local-setup) to connect a proposer, a 
 
 For existing Codex desktop chats, the [optional direct-dispatch pilot](../REPAIR.md#optional-direct-dispatch-for-codex-desktop-chats) shows how to hand work from one chat to the next and verify the Gizmo receipt before advancing.
 
-Choose and record exact models, effort and budgets before a native trial. The legacy `evolve --client` path still uses a default model and is not a qualified execution path for the new strict manifest requirement. Source withdrawal blocks dependent work; deterministic validation is not semantic verification.
+Choose and record exact models, effort and budgets before a native trial. The legacy `evolve --client` path still uses a default model and is not a qualified execution path for the new strict manifest requirement. It reads the queue as the MCP server does: each read sees one consistent view, which closes before the model step and before any write. Source withdrawal blocks dependent work; deterministic validation is not semantic verification.
 
 
 Full contributor reputation, broad connectors, permanent scheduling, new database infrastructure and generated executable capabilities are outside this milestone. A later benchmark should compare direct retrieval, a strong Markdown/wiki baseline, selected memory systems and Gizmo on useful answers, evidence fidelity and total cost. It has not been executed.
@@ -407,6 +409,16 @@ registration, retrieval status, evidence availability and `answer_sufficiency`
 are separate. All relevant source/conflict checks run before ranking. Request
 `query_domain(..., include_contract=True)` for full contract inspection, or
 `discover_evolution(..., include_details=True)` for detailed discovery.
+
+To scan, ask for short rows. `query_domain(domain, detail="summary")` returns each
+claim's value, dates, approval, `cited_trust` and provisional reason, without sources,
+evidence or field updates; `value_fields=["stage"]` keeps only those fields of an
+object value and `value_fields_left_out` names the rest
+(a provisional claim keeps its whole value). Counts, paging and conflict
+checks are the same, and waiting proposals stay in full. `list_tasks(detail="summary")`
+lists every task with its ID, title, status and any due date and priority. Both name every
+field not shown in `row_fields_left_out`. Read a row in full, with `query=<claim_id>` or
+`find_tasks(query=<task_id>)`, before citing or changing it. Full is the default.
 
 Saved inputs include expansion metadata. Use
 `get_input_passage(source_id, revision, start_line, end_line)` for an exact,
@@ -422,8 +434,12 @@ establish that recipe. Historical content does not establish current availabilit
 
 Each read keeps its checks only within that request (file contents and verified evidence up to a
 fixed limit). The loaded state is kept for the whole request, and on PostgreSQL for later reads while nothing
-changed ([POSTGRES.md](../POSTGRES.md#what-a-server-keeps-between-reads)). It rejects concurrent Git-ref
-changes before returning. MCP operational metrics are content-minimized and local,
+changed ([POSTGRES.md](../POSTGRES.md#what-a-server-keeps-between-reads)). On a Git workspace, a read rejects a
+change to `HEAD` or to the Core, evolution or work ref made while it ran. Changes to
+other refs don't concern it. Each call also shares one Git helper process
+(`git cat-file --batch`) for its reads; the helper ends with the call, so none stays
+idle or holds content a purge has erased for longer than the call that opened it. If the helper fails, the call carries on
+with separate Git commands. MCP operational metrics are content-minimized and local,
 with bounded asynchronous storage and an opt-out. See the
 [synthetic replay methodology](../evals/mcp-retrieval/README.md) for timing boundaries,
 retention, sample counts, manual regression checks and remaining limitations.

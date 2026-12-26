@@ -1,4 +1,5 @@
 """Bounded ontology evolution uses fictional sources and isolated Git workspaces."""
+import concurrent.futures
 import copy
 from pathlib import Path
 import subprocess
@@ -9,6 +10,8 @@ from unittest.mock import patch
 
 from core import Core
 from evolution import Evolution, contract_checked, projected
+import evolution_worker
+import read_session
 from store import Conflict
 
 
@@ -481,6 +484,120 @@ class EvolutionTests(unittest.TestCase):
         self.assertEqual(registry['contracts'],{})
         self.assertEqual(registry['candidates'],[])
         self.assertFalse(registry['details_included'])
+
+    def queue_extractions(self, count, claims=0):
+        """Jobs that each extract from their own input, in a domain whose claims cite inputs of their own."""
+        def cite(name):
+            r = self.core.capture_input(operation_id=self.op(), title=f'Fictional note {name}', input_type='observation',
+                content=f'Person {name} works at Example Labs.', author='Fixture source', captured='2026-12-03',
+                coverage='full', tags=['fixture'], expected_revision=self.core.discover()['revision'])
+            return {'source_id': r['result']['source_id'], 'revision': r['revision'], 'locator': 'line 1'}
+        for i in range(claims):
+            self.e.capture_claim(self.op(), 'people', f'Person c{self.n}', 'employer', 'Example Labs', [cite(f'c{self.n}')], self.rev())
+        return [self.e.enqueue_evolution_work(self.op(), 'claim-extract', 'people', [cite(f'j{i}')], self.rev())['result']['work_id']
+                for i in range(count)]
+
+    def extract(self, context, *, timeout):
+        """A model step that returns a valid fictional result."""
+        self.assertIsNone(read_session.CURRENT.get())  # It must never hold a read snapshot open.
+        return {'claims': [{'subject': 'Person ' + context['work_id'], 'predicate': 'employer', 'value': 'Example Labs',
+                            'sources': context['inputs']['sources']}]}
+
+    def run_worker(self, engine, handler, **options):
+        return evolution_worker.run(engine, handler, wall_clock=lambda: self.tick[0], **options)
+
+    def test_worker_run_loads_the_workspace_a_fixed_number_of_times_however_many_claims_a_job_carries(self):
+        self.boot()
+        work = self.queue_extractions(2, claims=2)
+        store = type(self.w.core_store)
+        def loads():
+            calls, original = [], store._load_uncached
+            def counted(this): calls.append(1); return original(this)
+            # Each read loads for itself: what a process keeps between reads (PRs 109 and 118) would change the count.
+            with patch.dict('os.environ', GIZMO_SNAPSHOT_CACHE_MB='0'), patch.object(store, '_load_uncached', counted):
+                report = self.run_worker(self.w, self.extract, max_jobs=1)
+            self.assertEqual(report['submitted'], 1, report)
+            return len(calls)
+        few = loads()
+        self.queue_extractions(0, claims=6)
+        self.assertEqual(loads(), few)
+        self.assertEqual({self.w.store.read()[1]['jobs'][w]['status'] for w in work}, {'complete'})
+
+    def test_worker_run_hands_the_model_step_what_a_plain_read_returns(self):
+        self.boot(); self.queue_extractions(1, claims=3); self.claim('employment', {'organization': 'Sample Studio'})
+        seen = []
+        def check(context, *, timeout):
+            plain = self.w.get_evolution_work(context['work_id'], 1)
+            self.assertIsNotNone(plain.pop('checkpoint'))  # Written after the worker's own read.
+            self.assertIsNone(context['checkpoint'])
+            self.assertEqual({k: v for k, v in context.items() if k != 'checkpoint'}, plain)
+            seen.append(context['type'])
+            raise evolution_worker.AgentError('capacity')
+        report = self.run_worker(self.w, check, max_jobs=2)
+        self.assertEqual((sorted(seen), report['blocked']), (['claim-extract', 'domain-draft'], 2))
+
+    def test_worker_killed_mid_job_keeps_its_lease_until_expiry_then_another_worker_finishes_it(self):
+        self.boot(); work, = self.queue_extractions(1)
+        class Killed(BaseException): pass
+        def die(context, *, timeout): raise Killed
+        with self.assertRaises(Killed): self.run_worker(self.w, die)
+        self.assertIsNone(read_session.CURRENT.get())
+        other = Evolution(self.root, writable=True, worker_id='worker-b', clock=lambda: self.tick[0])
+        self.assertEqual(self.run_worker(other, self.extract)['stop_reason'], 'idle')
+        self.tick[0] += 301
+        self.assertEqual(self.run_worker(other, self.extract)['submitted'], 1)
+        with self.assertRaisesRegex(ValueError, 'lease expired'):
+            self.w.submit_evolution_result(self.op(), work, 1, {'claims': [{'subject': 'Late', 'predicate': 'employer',
+                                                                          'value': 'Example Labs', 'sources': [self.source]}]})
+        job = self.e.store.read()[1]['jobs'][work]
+        self.assertEqual((job['status'], job['attempt'], job['worker']), ('complete', 2, 'worker-b'))
+
+    def test_worker_whose_lease_expires_during_the_model_step_saves_nothing(self):
+        self.boot(); work, = self.queue_extractions(1)
+        def slow(context, *, timeout):
+            self.tick[0] += 301
+            return self.extract(context, timeout=timeout)
+        report = self.run_worker(self.w, slow, max_jobs=1)
+        self.assertEqual((report['submitted'], report['rejected']), (0, 1))
+        state = self.e.store.read()[1]
+        self.assertEqual((state.get('claims', {}), state['jobs'][work]['attempt']), ({}, 1))
+        self.assertEqual(self.run_worker(self.w, self.extract, max_jobs=1)['submitted'], 1)
+
+    def test_worker_run_sees_what_another_worker_changed_between_its_two_reads(self):
+        self.boot(); first, second = self.queue_extractions(2)
+        other = Evolution(self.root, writable=True, worker_id='worker-b', clock=lambda: self.tick[0])
+        taken = self.w.list_evolution_work()['eligible'][0]['work_id']
+        claimed, steps, seen = self.w.claim_evolution_work, [], []
+        def claim_then_change(operation_id, work_id):
+            if not steps:
+                steps.append('taken'); other.claim_evolution_work('other-claim', taken)
+            result = claimed(operation_id, work_id)
+            if 'saved' not in steps:
+                steps.append('saved')
+                other.submit_evolution_result('other-submit', taken, 1, {'claims': [{'subject': 'Person other', 'predicate': 'employer',
+                    'value': 'Example Labs', 'sources': self.e.store.read()[1]['jobs'][taken]['inputs']['sources']}]})
+            return result
+        def handler(context, *, timeout):
+            seen.append((context['work_id'], [claim['subject'] for claim in context['inputs']['claims']]))
+            return self.extract(context, timeout=timeout)
+        with patch.object(self.w, 'claim_evolution_work', claim_then_change):
+            report = self.run_worker(self.w, handler)
+        left = second if taken == first else first
+        self.assertEqual([(row['work_id'], row['status'], row.get('error')) for row in report['jobs']],
+                         [(taken, 'rejected', 'claim_unavailable'), (left, 'submitted', None)])
+        self.assertEqual(seen, [(left, ['Person other'])])  # Each read opens its own view of the queue.
+
+    def test_two_workers_at_once_never_both_finish_a_job(self):
+        self.boot(); work = self.queue_extractions(4)
+        other = Evolution(self.root, writable=True, worker_id='worker-b', clock=lambda: self.tick[0])
+        with concurrent.futures.ThreadPoolExecutor(2) as pool:
+            reports = list(pool.map(lambda engine: self.run_worker(engine, self.extract, max_jobs=8), (self.w, other)))
+        done = [row['work_id'] for report in reports for row in report['jobs'] if row['status'] == 'submitted']
+        self.assertEqual(len(done), len(set(done)))
+        state = self.e.store.read()[1]
+        self.assertEqual({w for w in work if state['jobs'][w]['status'] == 'complete'}, set(done))
+        self.assertEqual(len(state.get('claims', {})), len(done))  # One claim per finished job, none from a lost one.
+        # How many finish depends on timing: a save by one worker gets the other's result refused, sometimes every time.
 
 
 if __name__ == '__main__': unittest.main()
