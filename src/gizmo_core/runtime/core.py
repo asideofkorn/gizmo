@@ -1058,7 +1058,7 @@ class Core(UploadTools):
             "Core reads files only inside the user's own folders. Send the text as content.")
         if resolved.suffix.casefold() not in file_import.EXTENSIONS:
             raise ValueError("Core reads text exports (" + ", ".join(sorted(file_import.EXTENSIONS))
-                             + ") and PDFs. Save an image with capture_image.")
+                             + "), PDFs and MP4 or MOV videos. Save an image with capture_image.")
         if resolved.stat().st_size > file_import.MAX_FILE_BYTES:
             raise ValueError("The file is larger than 20 MB. Split it and capture each part.")
         try:
@@ -1208,12 +1208,12 @@ class Core(UploadTools):
         return self._level_now(receipt, written)
 
     def get_image_original(self, source_id: str) -> dict[str, Any]:
-        """Read verified original bytes for an active image or document (PDF) source in this workspace."""
+        """Read verified original bytes for an active image, PDF or video source in this workspace."""
         _required(source_id, "source ID")
         revision, _, state, receipts = self.store._load()
         row = state.get("inputs", {}).get(source_id)
         if not row or row.get("capture_kind") != "original_media":
-            raise ValueError("Supply the source ID of an active original image or PDF in this workspace.")
+            raise ValueError("Supply the source ID of an active original image, PDF or video in this workspace.")
         input_capture.input_body(state, row)
         original = input_capture.original(row)
         raw = image_capture.Originals(self.store).read(source_id, original)
@@ -1237,6 +1237,11 @@ class Core(UploadTools):
         it can't search the PDF's words itself. Send the text you read from it as content to make it
         searchable and quotable with get_input_passage; say in media_note how you got that text. Retrieve
         the original with get_image_original.
+
+        An MP4 or MOV video is kept the same way (.mp4 or .mov path, or data_base64; up to 20 MiB). Core never
+        watches, plays or transcribes it: original_file holds the duration and picture size the file declares,
+        when they can be read, and the saved input says watched_by_gizmo: false. Send a transcript or a
+        description as content to make it searchable, and say in media_note who or what made it.
 
         Send either content (the file's full text) or, on a local connection, path (an absolute path to a
         text export such as .vcf, .csv, .ics, .json, .txt or .md). Core keeps only the file name, never the
@@ -1286,33 +1291,37 @@ class Core(UploadTools):
             _required(media_note, "media note")
         origin = original = None
         if raw is not None or data_base64 is not None or (isinstance(path, str) and document_capture.is_document(filename=path)):
+            names = ()
             if raw is not None:
                 if path is not None or data_base64 is not None:
-                    raise ValueError("Send a PDF as its path or as data_base64, not both.")
+                    raise ValueError("Send a PDF or video as its path or as data_base64, not both.")
                 image_capture._check_size(raw)
                 origin = (upload or {}).get("origin")
             elif (path is None) == (data_base64 is None):
-                raise ValueError("Send a PDF as its path or as data_base64, not both.")
+                raise ValueError("Send a PDF or video as its path or as data_base64, not both.")
             elif path is not None:
                 _required(path, "path")
+                noun = "PDF" if document_capture.named_type(path) == document_capture.PDF else "video"
                 resolved = self._allowed_local_file(
-                    path, uploads.PDF_PATH_REFUSED,
-                    "Core reads files only inside the user's own folders. Send the PDF as data_base64.")
+                    path, uploads.PDF_PATH_REFUSED if noun == "PDF" else uploads.VIDEO_PATH_REFUSED,
+                    f"Core reads files only inside the user's own folders. Send the {noun} as data_base64.")
                 try:
                     raw = image_capture.read_file(resolved)
                 except (OSError, ValueError):
-                    raise ValueError("The PDF must be a regular file of at most 20 MiB.") from None
+                    raise ValueError(f"The {noun} must be a regular file of 1 byte to 20 MiB.") from None
                 filename = filename or resolved.name
+                names = (resolved.name, filename)
                 origin = file_origins.origin(resolved, {*file_origins.roots(), *self.file_roots})
             else:
+                names = (filename,)
                 try:
                     raw = image_capture.decode_inline(data_base64)
                 except ValueError:
-                    raise ValueError("Send the PDF as standard base64 (no data URI or line breaks), "
+                    raise ValueError("Send the PDF or video as standard base64 (no data URI or line breaks), "
                                      "at most 20 MiB decoded.") from None
-            original = document_capture.inspect(raw)
+            original = document_capture.inspect(raw, *names)
             if content is not None and not isinstance(content, str):
-                raise ValueError("content is the PDF's text as a string.")
+                raise ValueError("content is the PDF's text, or the video's transcript or description, as a string.")
             # Blank text holds nothing to search, so it counts as no text.
             content = content if content and content.strip() else ""
         else:
@@ -1328,22 +1337,25 @@ class Core(UploadTools):
             filename = Path(filename.replace("\\", "/")).name
             _required(filename, "file name")
         _capture_date(captured)
-        tags = list(tags or (["file", "pdf"] if original else ["file"]))
+        video = original is not None and original["mime_type"] != document_capture.PDF
+        tags = list(tags or (["file", "video" if video else "pdf"] if original else ["file"]))
         for tag in tags:
             _required(tag, "tag")
             if _LOCAL_PATH.search(tag):
                 raise ValueError("Tags must not contain a local path. Describe the source instead.")
         if sensitivity not in get_args(Sensitivity):
             raise ValueError("Expected normal or sensitive.")
-        fmt, items = ("pdf", None) if original else file_import.detect(content, filename)
+        fmt, items = (document_capture.FORMATS[original["mime_type"]], None) if original else file_import.detect(content, filename)
         metadata = {"title": title or filename or f"{fmt} file", "role": "raw-input", "type": "file",
                     "coverage": "full", "author": author or "not stated", "captured": captured, "tags": tags,
                     "status": "captured", "format": fmt,
                     **dict(zip(("trust", "provenance"), source_trust.capture(
                         trust, author_kind, channel or "upload", whole_file=True, unattended=self.unattended)))}
         if original:
+            text_saved = "supplied with the file" if content else "not saved"
             metadata.update(capture_kind="original_media", original_file=original,
-                            pdf_text=("supplied with the file" if content else "not saved"))
+                            **({"video_text": text_saved, "watched_by_gizmo": False} if video
+                               else {"pdf_text": text_saved}))
         if filename:
             metadata["filename"] = filename
         body_sha256 = hashlib.sha256(content.encode("utf-8")).hexdigest()
@@ -1383,6 +1395,15 @@ class Core(UploadTools):
             if upload:
                 upload["apply"](state, row)
             result = {**{k: v for k, v in row.items() if k != "path"}, **same}
+            if video:
+                result["next_step"] = (
+                    f"Core kept the video's original bytes as {source_id}; get_image_original returns them. Core "
+                    "has not watched or listened to it. "
+                    + ("The text you sent with it is searchable with get_context." if content else
+                       "Only its title, author and tags are searchable. If you have a transcript or can describe "
+                       "it, save that with capture_input (coverage transcribed for a transcript) citing "
+                       f"{source_id} in media_note."))
+                return result
             if original:
                 result["next_step"] = (
                     f"Core kept the PDF's original bytes as {source_id}; get_image_original returns them. "
@@ -1511,8 +1532,8 @@ class Core(UploadTools):
         truncated.next_start_line to continue from in a successive call. Pass the source's own revision, expansion.revision in its get_context match,
         not the workspace revision a response reports at its top level. Withdrawn sources are never served.
         PostgreSQL permits explicitly historical reads; these are not current claim evidence.
-        An image's bytes come from get_image_original; a PDF's text expands here when it was saved with the
-        PDF. Reference-only coverage remains reference-only.
+        An image's bytes come from get_image_original; a PDF's text, or a video's transcript or
+        description, expands here when it was saved with the file. Reference-only coverage remains reference-only.
         """
         if type(start_line) is not int or type(end_line) is not int:
             raise ValueError("start_line and end_line must be integers.")

@@ -27,7 +27,7 @@ def _reference_line(line):
 
 
 def original(row):
-    """The receipt (MIME type, SHA-256, size) of the original bytes an input keeps: an image or a document."""
+    """The receipt (MIME type, SHA-256, size) of the original bytes an input keeps: an image, a document or a video."""
     return row.get("original_image") or row.get("original_file")
 
 

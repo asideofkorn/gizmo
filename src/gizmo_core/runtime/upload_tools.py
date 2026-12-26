@@ -451,7 +451,7 @@ class UploadTools:
         if len(raw) > ACCEPTS["max_file_bytes"]:
             return {**entry, "result": "failed", "reason": "The file is larger than 20 MiB."}
         if actual is None:
-            return {**entry, "result": "failed", "reason": "Gizmo keeps JPEG, PNG, GIF, HEIC/HEIF images and PDFs only."}
+            return {**entry, "result": "failed", "reason": "Upload links take JPEG, PNG, GIF, HEIC/HEIF images and PDFs only."}
         declared = (declared or "").split(";")[0].strip().lower()
         if declared == "image/jpg":
             declared = "image/jpeg"

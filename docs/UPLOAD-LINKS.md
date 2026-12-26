@@ -13,7 +13,7 @@ The page has no sign-in. The link's secret is its only key, so **anyone who hold
 - **Who can make one.** A local write connection, or a remote connection with the `gizmo.write` scope. A read connection can't. Remote calls go through `serve-http`'s token checks, per-token rate limit and audit log like any other tool; the audit line holds the tool name and outcome, never the link.
 - **How long it lives.** 15 minutes by default (`minutes`, at most 60). It can be cancelled while it waits.
 - **How often it works.** One submission that saves at least one file. A submission that saves nothing leaves the link open until it expires, so the person can try again. A used, expired, cancelled or unknown link gets the same plain answer.
-- **What it accepts.** Up to 10 files in one submission, each at most 20 MiB: JPEG, PNG, GIF (animated too), HEIC/HEIF and PDF, decided by the file's content, not its name or declared type. A submission with more than 10 files is refused whole.
+- **What it accepts.** Up to 10 files in one submission, each at most 20 MiB: JPEG, PNG, GIF (animated too), HEIC/HEIF and PDF, decided by the file's content, not its name or declared type. Video is refused, though `capture_file` keeps MP4 and MOV files on a local connection. A submission with more than 10 files is refused whole.
 - **How many.** At most 20 links can be open at once in a workspace. `create_upload_link` then answers `too_many_links` until one is used, cancelled or expires.
 - **The secret.** 192 random bits, separate from the upload ID, kept only as a SHA-256. The upload ID is not a secret and grants nothing.
 - **What a holder cannot do.** Read, search or change anything. The page shows the link's title, the last characters of its upload ID and its expiry, and nothing else from the workspace.
@@ -80,6 +80,7 @@ A connection that can't take a file says how to send it, with the same wording e
 | What was tried | What the refusal says |
 |---|---|
 | `capture_image` or `capture_file` (a PDF) with a local `path` the connection can't read | send `data_base64` when it fits in one request, otherwise make a link with `create_upload_link`; the local relay is named only as the other option where the workspace is on the same machine as the file |
+| `capture_file` (an MP4 or MOV video) with a local `path` the connection can't read | send `data_base64` when it fits in one request; no link is offered, since links take no video |
 | A request to `serve-http` over 256 KiB | HTTP 413 with a message: don't shrink or split a photo or PDF; if the connection can save, make a link |
 | A PDF sent to `capture_image` | the tool keeps photos only; make a link, or use `capture_file` where the connection offers it |
 | A text file's `path`, or `find_input_captures(paths=...)`, on a connection that can't read paths | send the text or the SHA-256; no link is offered, since a link carries only photos and PDFs |
