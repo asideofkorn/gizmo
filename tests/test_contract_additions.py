@@ -1067,6 +1067,62 @@ class ContractAdditionTests(unittest.TestCase):
         self.review([{'addition_id': addition, 'decision': 'confirm'}])
         self.assertEqual((self.contract()['version'], self.matched()), (2, True))
 
+    def shelved(self, value):
+        """A matched dated claim, a provisional desk_note, and a later-dated claim holding value: (addition, later)."""
+        shelf = {'predicates': {'place': {'value_type': 'object', 'cardinality': 'one', 'temporal': True,
+                                          'fields': {'shelf': 'string', 'row': 'string'}, 'required': ['shelf']}}}
+        self.e.bootstrap_domain(self.op(), 'archive', shelf, 'Reviewed fictional contract', self.rev())
+        self.first = self.agent.capture_claim(self.op(), 'archive', 'Tidal Atlas', 'place', {'shelf': 'A1'},
+            [self.note('Desk: shelf A1.')], self.rev(), effective_from='2026-01-05')['result']['claim_id']
+        addition = self.shelve({'desk_note': NOTE}, [self.why])['added'][0]['addition_id']
+        later = self.agent.capture_claim(self.op(), 'archive', 'Tidal Atlas', 'place', value,
+            [self.note('Desk: later shelf.')], self.rev(), effective_from='2026-02-01')['result']['claim_id']
+        return addition, later
+
+    def shelve(self, fields, sources):
+        return self.agent.add_to_contract(self.op(), 'archive', 'place', 'Shelves need a desk note', sources,
+                                          ['row', 'shelf'], self.rev(), fields=fields)['result']
+
+    def shelf_now(self):
+        found = self.agent.query_domain('archive')
+        return [c['claim_id'] for c in found['matches']], {c['claim_id']: c['reason'] for c in found['provisional']}
+
+    def test_no_state_of_an_addition_moves_a_claim_in_or_out_of_its_group(self):
+        # Whether the later claim closes the matched one depends on whether it fits, never on the addition's state.
+        for label, value, closes in (('fits', {'shelf': 'B2', 'desk_note': 'hold'}, True),
+                                     ('wrong type for the field', {'shelf': 'B2', 'desk_note': 5}, False),
+                                     ('wrong type elsewhere', {'shelf': 'B2', 'row': 5, 'desk_note': 'hold'}, False),
+                                     ('another undeclared field', {'shelf': 'B2', 'desk_note': 'hold', 'lamp': 'x'}, False),
+                                     ('a required field missing', {'desk_note': 'hold'}, False)):
+            for steps in (('roll_back',), ('withdraw', 'roll_back'), ('withdraw', 'add_again', 'roll_back')):
+                with self.subTest(label, steps=steps):
+                    self.setUp()
+                    addition, later = self.shelved(value)
+                    before, reasons = self.shelf_now()
+                    self.assertEqual(before, [] if closes else [self.first])
+                    self.assertEqual(reasons[later], 'provisional_field' if closes else 'object_fields')
+                    for step in steps:
+                        if step == 'withdraw':
+                            self.core.withdraw_input(self.op(), self.why['source_id'], 'Fictional withdrawal',
+                                                     self.core.discover()['revision'])
+                        elif step == 'add_again':
+                            again = [self.note('Desk: shelves still need a note.')]
+                            # Another type would change which claims fit, so it is refused.
+                            with self.assertRaisesRegex(ValueError, 'Add it again with that type'):
+                                self.shelve({'desk_note': 'number'}, again)
+                            addition = self.shelve({'desk_note': NOTE}, again)['added'][0]['addition_id']
+                        else:
+                            self.review([{'addition_id': addition, 'decision': 'roll_back'}])
+                        self.assertEqual(self.shelf_now()[0], before, step)
+                    self.assertEqual(self.shelf_now()[1][later], 'rolled_back_field')
+
+    def test_a_name_like_a_rolled_back_one_needs_not_same_as(self):
+        addition = self.add({'desk_note': NOTE})['added'][0]['addition_id']
+        self.review([{'addition_id': addition, 'decision': 'roll_back'}])
+        with self.assertRaisesRegex(ValueError, "'desk_notes' looks like desk_note.*the owner rolled back.*not_same_as"):
+            self.add({'desk_notes': NOTE})
+        self.assertEqual(len(self.add({'desk_notes': NOTE}, not_same_as=['desk_note'])['added']), 1)
+
     def test_a_provisional_field_never_displaces_a_claim_the_owner_approved(self):
         self.add({'desk_note': NOTE}, engine=Evolution(self.root, writable=True, unattended=True))
         approved = self.agent.capture_claim(self.op(), 'library', 'Quiet Harbor', 'loan',

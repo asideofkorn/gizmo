@@ -174,6 +174,15 @@ def unsettled(state, domain):
     return found
 
 
+def unsettled_types(state, domain):
+    """The type each unsettled name was added with: {(predicate, field): type}. It is the same while a provisional
+    field is in force, out of force and rolled back (the tombstone keeps it), so whether a claim's value fits, and so
+    whether the claim takes part in its cardinality group, doesn't change with the addition's state."""
+    found = {key: row['type'] for key, row in retired(state, domain).items()}
+    found.update({(row['predicate'], row['field']): row['type'] for row in rows(state, domain, PROVISIONAL)})
+    return found
+
+
 def owner_only(state, domain, version):
     """A version (reviewed, or a draft as {'version': None, 'contract': ...}) with only the owner's rollbacks laid
     over it: what drafting, evaluation and promotion read claims against. Provisional additions are left out, so
@@ -322,20 +331,24 @@ def unreviewed(names, version, claim, item):
     return bool(marked(version, item))
 
 
-def only_unsettled(names, contract, claim, item):
+def only_unsettled(types, contract, claim, item):
     """Whether a claim fits the contract it is read against apart from fields that are all names the owner hasn't
-    settled (names: unsettled()), by the predicate it was saved with or the one it reads under."""
+    settled, each holding a value of the type it was added with (types: unsettled_types()), by the predicate the claim
+    was saved with or the one it reads under. A claim that fits nothing, such as one with a value of the wrong type
+    or another undeclared field, is outside every cardinality group whatever happens to the addition."""
     value = item.get('value')
     spec = ((contract or {}).get('predicates') or {}).get(item['predicate']) or {}
     if not isinstance(value, dict) or spec.get('value_type') != 'object':
         return False
+    from evolution import field_value_fits, projected
     extra = set(value) - set(spec.get('fields', {}))
-    if not extra or not all((item['predicate'], field) in names or (claim['predicate'], field) in names
-                            for field in extra):
-        return False
-    from evolution import projected  # the rest of the claim must fit, as a claim in force would
-    return projected({**item, 'value': {k: v for k, v in value.items() if k not in extra}},
-                     {'predicates': {item['predicate']: spec}})[1] is None
+    for field in extra:
+        kind = types.get((item['predicate'], field)) or types.get((claim['predicate'], field))
+        if kind is None or not field_value_fits(value[field], kind):
+            return False
+    # The rest of the claim must fit, as a claim in force would.
+    return bool(extra) and projected({**item, 'value': {k: v for k, v in value.items() if k not in extra}},
+                                     {'predicates': {item['predicate']: spec}})[1] is None
 
 
 def public(row):
@@ -430,7 +443,8 @@ def add(engine, state, domain, predicate, fields, reason, sources, existing, not
                          + (', '.join(f + ('*' if f in provisional else '') for f in current) or 'none')
                          + '. Check whether one already holds what you need, then pass them all as existing.')
     gone = retired(state, domain)
-    for field in fields:
+    known = unsettled_types(state, domain)
+    for field, kind in fields.items():
         if field in current:
             raise ValueError(f'{predicate!r} already declares {field!r}'
                              + (' (provisional).' if field in provisional else '.')
@@ -438,6 +452,17 @@ def add(engine, state, domain, predicate, fields, reason, sources, existing, not
         if (predicate, field) in gone:
             raise ValueError(f'{field!r} on {predicate!r} was rolled back by the owner, which retires the name here. '
                              'Ask the owner before adding something like it under another name.')
+        if (predicate, field) in known and known[(predicate, field)] != kind:
+            # Out of force here. Claims may hold it, and another type would change which of them fit.
+            raise ValueError(f'{field!r} on {predicate!r} was added before as {known[(predicate, field)]!r} and is out '
+                             'of force because what it cites was withdrawn. Add it again with that type, or use another '
+                             'name for another meaning.')
+        like = sorted(other for where, other in gone if where == predicate and _near(field, other)
+                      and other not in (not_same_as or []))
+        if like:
+            raise ValueError(f'{field!r} looks like {", ".join(like)} on {predicate!r}, which the owner rolled back. '
+                             'If it means the same, ask the owner instead of adding it under another name; if it means '
+                             'something different, pass the rolled-back name in not_same_as.')
         near = sorted(other for other in [*current, *(f for f in fields if f != field)]
                       if _near(field, other) and other not in (not_same_as or []))
         if near:
@@ -550,10 +575,11 @@ def review(engine, state, decisions, reason, approved_by, approval_sources):
         row.update(status=status, review_reason=reason, reviewed_at=now(), approval=approval_levels.EXPLICIT,
                    **({'version': versions[row['domain']]} if status == CONFIRMED else {}))
         if status == ROLLED_BACK:
-            # The tombstone names the field and nothing it cited, so no withdrawal or purge removes or hides it.
+            # The tombstone names the field and its type and nothing it cited, so no withdrawal or purge removes or hides it.
             state.setdefault('retired_contract_fields', {})[_tombstone_key(row['domain'], row['predicate'], row['field'])] = {
                 'domain': row['domain'], 'predicate': row['predicate'], 'field': row['field'],
-                'addition_id': row['addition_id'], 'retired_at': now(), 'approval_record': record, 'writer': writer}
+                'type': copy.deepcopy(row['type']), 'addition_id': row['addition_id'], 'retired_at': now(),
+                'approval_record': record, 'writer': writer}
         results.append({'addition_id': row['addition_id'], 'domain': row['domain'], 'predicate': row['predicate'],
                         'field': row['field'], 'status': status,
                         **({'version': versions[row['domain']]} if status == CONFIRMED else

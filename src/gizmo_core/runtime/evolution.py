@@ -803,6 +803,7 @@ class Evolution:
             if contract is None:
                 contract, overlay = (active or {}).get('contract'), active
             unconfirmed = evolution_additions.unsettled(state, domain)
+            types = evolution_additions.unsettled_types(state, domain)
         matches, provisional, gaps, labelled = [], [], [], []
         rule_status, restricted = {}, None
         for claim, evidence in self._with_evidence(self._claims(state, domain)):
@@ -819,20 +820,23 @@ class Evolution:
                 gaps.append(gap)
                 continue
             item, issue = self._read_claim(state, claim, contract, evidence, rule_status)
+            # Whether the claim takes part in its cardinality group: only if it fits, apart from unsettled fields that
+            # hold what they were added to hold. No withdrawal or rollback changes the answer.
+            fits = issue is None or (issue == 'object_fields' and not owner_only
+                                     and evolution_additions.only_unsettled(types, contract, claim, item))
             if overlay is not None and (state.get('contract_additions') or state.get('retired_contract_fields')):
                 item.update(evolution_additions.marked(overlay, item))
                 issue = evolution_additions.rolled_back(overlay, item, issue) or issue
                 if not issue and evolution_additions.unreviewed(unconfirmed, overlay, claim, item):
                     # In the owner-only view the only unsettled names are rolled back (reached through a rename).
                     issue = 'rolled_back_field' if owner_only else evolution_additions.PROVISIONAL_FIELD
-                elif issue == 'object_fields' and not owner_only and evolution_additions.only_unsettled(
-                        unconfirmed, contract, claim, item):
+                elif issue == 'object_fields' and fits:
                     # A provisional field out of force (what it cites was withdrawn) keeps its label, so a
                     # withdrawal doesn't move the claim in or out of its cardinality group.
                     issue = evolution_additions.PROVISIONAL_FIELD
             if any(row['canonical'] is None for row in self._entity_status(claim).values()):
                 issue = 'unknown_entity'
-            if issue in evolution_additions.NOT_GAPS and not owner_only:
+            if issue in evolution_additions.NOT_GAPS and fits and not owner_only:
                 labelled.append(item | {'reason': issue})
             elif issue:
                 provisional.append(item | {'reason': issue})

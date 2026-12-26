@@ -187,7 +187,8 @@ route: capture claims in the new shape, `nominate_domain` drafts a candidate, an
    - A retry with the same operation ID returns the first result and adds nothing.
 3. **Use it.** `capture_claim` and `update_claim` accept it at once, with the usual sources. `query_domain`
    lists claims that hold it under `provisional` with reason `provisional_field` and `provisional_fields`
-   naming the fields, whatever their approval, never under `matches`. Such a claim still takes part in its
+   naming the fields, whatever their approval, never under `matches`. If the rest of it fits the contract and the
+   field holds a value of the type it was added with, such a claim still takes part in its
    cardinality group: on a temporal predicate it closes the claim before it and is closed by a later one. Where it
    disagrees with another claim for the same dates it is the one held back, whatever either approval (it is then
    marked `cardinality_conflict: true`), so it never takes a claim out of `matches`. Claims that hold none are unmarked. The owner's explicit approval is refused for a claim that would
@@ -209,7 +210,8 @@ route: capture claims in the new shape, `nominate_domain` drafts a candidate, an
      exactly when that version would be, and the PostgreSQL purge scrubs it with that candidate.
    - **Roll back** takes the field out of the contract and retires its name in that predicate for good. The
      decision is a tombstone in `retired_contract_fields`, keyed by domain, predicate and field. It holds no
-     source, so withdrawing or purging what the addition cited never removes or hides it. It holds under every
+     source, only the field's name and type, so withdrawing or purging what the addition cited never removes or
+     hides it. Adding a similar name later needs the rolled-back one in `not_same_as`. It holds under every
      name a rename ever connected the predicate to, in either direction (from every version's migrations and from
      `contract_renames`, which promotion writes and which cites no source, so a purge can't erase it), and it
      beats a version that declares the name: claims holding it read as `rolled_back_field` and no standing rule
@@ -262,7 +264,8 @@ route: capture claims in the new shape, `nominate_domain` drafts a candidate, an
   the provisional overlay). It is enforced in five places:
   - **Where claims are read** (`query_domain` and the dates check, through one view). A claim that
     holds a provisional field reads as `provisional_field`, also once the field is out of force, and one holding a
-    rolled-back field as `rolled_back_field`. Both are outside `matches` but inside their cardinality group:
+    rolled-back field as `rolled_back_field`. Both are outside `matches` but, when the claim otherwise fits the
+    contract and the field holds a value of the type it was added with, inside their cardinality group:
     they close earlier dated claims, and in a conflict they are the side held back, so they never take a claim
     out of `matches`. The dates check still protects an owner-approved dated claim listed that way.
   - **Where the owner's approval is written.** `approval='explicit'` is refused for a claim version that would hold
@@ -304,7 +307,9 @@ route: capture claims in the new shape, `nominate_domain` drafts a candidate, an
   provisional field in force while the contract is readable.
 
   **What an addition can change for readers.** A claim holding the field takes part in its cardinality group from
-  the moment the field is added; rolling the field back and withdrawing what it cites keep it there. In a conflict
+  the moment the field is added; rolling the field back and withdrawing what it cites keep it there. A claim that
+  doesn't fit (a value of the wrong type for the field, or another undeclared field) stays outside every group,
+  before and after both. So a field that is out of force can only be added again with the type it had. In a conflict
   it is always the side held back, so no addition, rollback or withdrawal takes a claim out of `matches` by
   conflict. The one change it can make is temporal: a claim that already held the name and is dated later closes
   the claim before it, as it will once the field is reviewed (any agent could already do that by capturing a
