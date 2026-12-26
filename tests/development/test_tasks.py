@@ -111,6 +111,19 @@ class TaskTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.core.list_tasks(detail="short")
 
+    def test_workspace_revision_as_source_revision_names_the_input_revision(self):
+        capture = self.core.capture_input("said", "Mention", "observation", "Return the shop bolts",
+                                          "full", "Tester", "2026-03-04", ["test"], self.rev)
+        source, own = capture["result"]["source_id"], capture["revision"]
+        later = self.core.capture_input("other", "Mention", "observation", "Shop is closed Mondays",
+                                        "full", "Tester", "2026-03-04", ["test"], own)["revision"]
+        with self.assertRaises(ValueError) as caught:
+            self.core.capture_task("task", source, later, "Shop bolts", later)
+        message = str(caught.exception)
+        self.assertIn(own, message)
+        self.assertIn("not the workspace revision", message)
+        self.assertEqual(self.core.capture_task("task", source, own, "Shop bolts", later)["result"]["source_revision"], own)
+
     def test_capture_retry_source_validation_and_ambiguity(self):
         capture = self.core.capture_input("said", "Mention", "observation", "Return the shop bolts",
                                           "full", "Tester", "2026-03-04", ["test"], self.rev)
