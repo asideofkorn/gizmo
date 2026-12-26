@@ -283,6 +283,37 @@ class WriterTable:
         self.e.bootstrap_domain(op, f"places{self.n}", OLD, "reviewed fictional contract", self.erev())
         return self.e.store, "evolution/" + digest([None, op]), None
 
+    def addition(self):
+        """A fictional domain with an object predicate, and the source an addition to it cites (SETUP)."""
+        source, revision = self.source()
+        domain = f"shelves{self.n}"
+        shelf = {"value_type": "object", "cardinality": "one", "temporal": False, "fields": {"room": "string"},
+                 "required": ["room"]}
+        with As(SETUP):
+            self.e.bootstrap_domain(self.op(), domain, {"predicates": {"shelf": shelf}}, "reviewed fictional contract",
+                                    self.erev())
+        return domain, [{"source_id": source, "revision": revision, "locator": "line 1"}]
+
+    def add_to_contract(self):
+        domain, cited = self.addition()
+        op = self.op()
+        result = self.e.add_to_contract(op, domain, "shelf", "Shelves keep a label", cited, ["room"], self.erev(),
+                                        fields={"label": "string"})["result"]
+        row = self.e.store.read()[1]["contract_additions"][result["added"][0]["addition_id"]]
+        return self.e.store, "evolution/" + digest([None, op]), row["writer"]
+
+    def review_contract_additions(self):
+        domain, cited = self.addition()
+        with As(SETUP):
+            added = self.e.add_to_contract(self.op(), domain, "shelf", "Shelves keep a label", cited, ["room"],
+                                           self.erev(), fields={"label": "string"})["result"]["added"][0]["addition_id"]
+            word = owner_word(self.core, "Fixture agent: Keep the shelf label? Fictional owner: Yes.")
+        op = self.op()
+        self.e.review_contract_additions(op, [{"addition_id": added, "decision": "confirm"}], "The owner said yes",
+                                         word["approved_by"], word["approval_sources"], self.erev())
+        row = self.e.store.read()[1]["contract_approvals"][f"{domain}@2"]
+        return self.e.store, "evolution/" + digest([None, op]), row["writer"]
+
     # Table row -> the registered tool it exercises.
     OPERATIONS = {"capture_input": "capture_input", "capture_observation": "capture_observation",
                   "record_decision": "record_decision", "record_feedback": "record_feedback",
@@ -291,7 +322,8 @@ class WriterTable:
                   "capture_task": "capture_task", "update_task": "update_task", "set_task_status": "set_task_status",
                   "withdraw_record": "withdraw_record", "withdraw_input": "withdraw_input",
                   "capture_claim": "capture_claim", "update_claim": "update_claim", "propose_claim": "capture_claim",
-                  "bootstrap_domain": "bootstrap_domain"}
+                  "bootstrap_domain": "bootstrap_domain", "add_to_contract": "add_to_contract",
+                  "review_contract_additions": "review_contract_additions"}
 
     def test_every_write_operation_records_its_writer_from_each_identity_source(self):
         for operation in self.OPERATIONS:
@@ -574,7 +606,8 @@ class WriterCallSiteTests(unittest.TestCase):
         ("claim_history.py", "_split", "current"), ("claim_history.py", "undo", "current"),
         # Upload links: the nested apply callbacks of update_upload's write and of each uploaded file's save.
         ("upload_tools.py", "update_upload", "current"), ("upload_tools.py", "_save_one", "current"),
-        ("upload_tools.py", "apply", "current")}
+        ("upload_tools.py", "apply", "current"),
+        ("evolution_additions.py", "add", "current"), ("evolution_additions.py", "review", "current")}
 
     def test_every_writer_read_is_a_known_write_path(self):
         import ast

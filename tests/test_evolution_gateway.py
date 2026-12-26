@@ -129,6 +129,49 @@ class EvolutionGatewayTests(unittest.TestCase):
                        sources=[moved], approval='standing', standing_rule={'rule_id': made, 'evidence': {'notice': moved}})
         self.assertEqual(changed['approval'], 'standing')
 
+    def test_contract_additions_are_added_on_write_and_unattended_and_reviewed_only_attended(self):
+        from core import Core
+        from test_evolution import owner_word
+        tools = {'add_to_contract', 'review_contract_additions'}
+        self.assertLessEqual(tools, self.names(writable=True))
+        self.assertLessEqual(tools, self.names(writable=True, unattended=True))
+        self.assertFalse(tools & self.names())
+        self.assertFalse(tools & self.names(evolution_worker_id='fixture-worker'))
+        core = Core(self.root, writable=True)
+        saved = core.capture_input(operation_id='fixture-source', title='Fictional source', input_type='observation',
+            content='Tidal Atlas is requested.', author='Fixture source', captured='2026-12-03', coverage='full',
+            tags=['fixture'], expected_revision=core.discover()['revision'])
+        source = {'source_id': saved['result']['source_id'], 'revision': saved['revision'], 'locator': 'line 1'}
+        approval = owner_word(core)
+        def call(server, name, **arguments):
+            async def run():
+                revision = (await server.call_tool('discover_evolution', {'include_details': False}))[1]['revision']
+                return (await server.call_tool(name, {**arguments, 'expected_revision': revision}))[1]['result']
+            return asyncio.run(run())
+        operator = gateway.build_server(self.root, True, True)
+        agent = gateway.build_server(self.root, True, False)
+        unattended = gateway.build_server(self.root, True, False, unattended=True)
+        call(operator, 'bootstrap_domain', operation_id='fixture-boot', domain='library', reason='Fictional contract',
+             contract={'predicates': {'loan': {'value_type': 'object', 'cardinality': 'one', 'temporal': False,
+                                               'fields': {'stage': 'string'}, 'required': ['stage']}}})
+        claim = call(agent, 'capture_claim', operation_id='fixture-claim', domain='library', subject='Tidal Atlas',
+                     predicate='loan', value={'stage': 'requested'}, sources=[source])['claim_id']
+        with self.assertRaisesRegex(Exception, 'add_to_contract'):
+            call(agent, 'update_claim', operation_id='fixture-early', claim_id=claim, sources=[source],
+                 reason='Fictional', changes={'shelf': 'B2'})
+        added = call(unattended, 'add_to_contract', operation_id='fixture-add', domain='library', predicate='loan',
+                     fields={'shelf': 'string'}, reason='Loans keep a shelf mark', sources=[source],
+                     existing=['stage'])
+        self.assertEqual(added['status'], 'provisional')
+        updated = call(unattended, 'update_claim', operation_id='fixture-shelf', claim_id=claim, sources=[source],
+                       reason='Fictional', changes={'shelf': 'B2'})
+        self.assertEqual(updated['changed_fields'], ['shelf'])
+        review = {'operation_id': 'fixture-review', 'reason': 'Fictional owner said yes', **approval,
+                  'decisions': [{'addition_id': added['added'][0]['addition_id'], 'decision': 'confirm'}]}
+        with self.assertRaisesRegex(Exception, 'user present'):
+            call(unattended, 'review_contract_additions', **review)
+        self.assertEqual(call(agent, 'review_contract_additions', **review)['versions'], {'library': 2})
+
     def test_stdio_discovery_and_cli_share_separate_revision(self):
         async def check():
             params = StdioServerParameters(command=sys.executable, args=[

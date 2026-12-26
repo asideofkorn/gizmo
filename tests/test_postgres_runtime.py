@@ -39,6 +39,8 @@ from test_evolution_batch import SealedBatchTests
 from test_evolution_repair import RepairTests
 import test_claim_evidence_work
 import test_claim_history
+import test_contract_additions
+from test_contract_additions import LINK
 import test_claim_updates
 import test_standing_approval
 import test_source_trust
@@ -138,6 +140,42 @@ class PostgresClaimUpdateTests(PostgreSQLFixture, test_claim_updates.ClaimUpdate
         self.withdraw(source); self.core.store.purge_withdrawn()
         with self.assertRaisesRegex(ValueError, 'erased'):
             self.e.rollback_claim_repair(self.op(), repair, 'Undo', self.rev())
+
+
+class PostgresContractAdditionTests(PostgreSQLFixture, test_contract_additions.ContractAdditionTests):
+    def test_erasing_the_owners_yes_keeps_the_confirmed_field_in_force(self):
+        approval = owner_word(self.core, 'Fictional owner: yes, keep the private-notice field.')
+        self.review([{'addition_id': self.add()['added'][0]['addition_id'], 'decision': 'confirm'}], **approval)
+        self.core.withdraw_input(self.op(), approval['approval_sources'][0]['source_id'], 'Fictional withdrawal',
+                                 self.core.discover()['revision'])
+        self.core.store.purge_withdrawn()
+        state = self.e.store.read()[1]
+        self.assertEqual(state.get('contract_approvals', {}), {})
+        self.assertEqual([row['status'] for row in state['contract_additions'].values()], ['confirmed'])
+        contract = self.contract()
+        self.assertEqual((contract['version'], contract['approval'], contract['approval_evidence']), (2, 'explicit', 'withdrawn'))
+        self.assertIn('notice', contract['contract']['predicates']['loan']['fields'])
+        with self.e.store._connect() as conn:
+            rows = conn.execute('SELECT version, active FROM gizmo_pg_contract_versions WHERE workspace=%s AND domain=%s '
+                                'ORDER BY version', (self.e.store.workspace, 'library')).fetchall()
+            kept = conn.execute('SELECT payload::text FROM gizmo_pg_records WHERE workspace=%s',
+                                (self.e.store.workspace,)).fetchall()
+        self.assertEqual([tuple(row) for row in rows], [(1, False), (2, True)])
+        self.assertNotIn('private-notice', str(kept))
+        self.assertEqual(self.update({'notice': self.notice()})['version'], 2)
+
+    def test_provisional_additions_are_one_record_each(self):
+        self.add({'notice': LINK, 'desk_note': {'type': 'string', 'nullable': True}})
+        with self.e.store._connect() as conn:
+            rows = conn.execute("SELECT kind FROM gizmo_pg_records WHERE workspace=%s AND collection='contract_additions'",
+                                (self.e.store.workspace,)).fetchall()
+        self.assertEqual([row[0] for row in rows], ['extension', 'extension'])
+
+
+# The Git store runs the whole state table and every order; PostgreSQL runs the slice on_postgres picks.
+for _name in dir(test_contract_additions.ContractAdditionTests):
+    if _name.startswith('test_') and not test_contract_additions.on_postgres(_name):
+        setattr(PostgresContractAdditionTests, _name, None)
 
 
 class PostgresClaimHistoryTests(PostgreSQLFixture, test_claim_history.ClaimHistoryTests):

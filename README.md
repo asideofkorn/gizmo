@@ -112,7 +112,7 @@ These tools run on the owner's installation. They are described in [docs/OPERATI
 | People, places and things | Resolve or create handles (`resolve_entity`, `capture_entity`), flag possible duplicates and merge them only when the user confirms. | No automatic merges; merge undo is not implemented. |
 | Commitments and decisions | Tasks with priority, due dates and status (`capture_task`, `list_tasks`), decisions and feedback with their sources. | No goals or workstreams yet. |
 | Domains | Inventory (add, capture, move, lend and more; a report that fits no item yet is kept as a pending observation) and a recipe catalog with ratings and cooking history; agents preview changes and apply them once the user confirms. | Domain rules ship with Core today. |
-| Knowledge evolution | Source-bound claims, nominated domain changes, versioned contracts, and leased workers that extract, reconcile, repair and draft. Promotion needs separate review; workers cannot promote. See [docs/EVOLUTION.md](docs/EVOLUTION.md). | Schema validation is not semantic verification. |
+| Knowledge evolution | Source-bound claims, nominated domain changes, versioned contracts, and leased workers that extract, reconcile, repair and draft. An agent can add an optional field to a declared predicate, usable at once as provisional and reviewed by the owner later; other contract changes need separate review, and workers cannot promote. See [docs/EVOLUTION.md](docs/EVOLUTION.md). | Schema validation is not semantic verification. |
 | Reference-first work | A separate SQLite profile (`gizmo-context`) that keeps source references and short cited findings instead of copies. See [docs/REFERENCE-FIRST.md](docs/REFERENCE-FIRST.md). | Source checks are agent-reported. |
 
 ### Permission levels

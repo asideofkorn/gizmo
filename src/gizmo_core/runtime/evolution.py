@@ -12,6 +12,8 @@ import json
 import re
 import time
 import threading
+from contextvars import ContextVar
+import functools
 from typing import Any, Literal
 
 import provenance
@@ -34,7 +36,8 @@ READ_TOOLS = ('discover_evolution', 'query_domain', 'get_evolution_worker_skill'
               'get_extraction_coverage', 'get_claim_history')
 WRITE_TOOLS = ('capture_claim', 'update_claim', 'correct_claim', 'create_standing_rule',
                'remove_standing_rule', 'confirm_standing_rule', 'answer_claim_proposal', 'relabel_claims', 'retire_claims',
-               'undo_claim_change', 'nominate_domain', 'enqueue_evolution_work', 'enqueue_identity_reconciliation',
+               'undo_claim_change', 'add_to_contract', 'review_contract_additions', 'nominate_domain',
+               'enqueue_evolution_work', 'enqueue_identity_reconciliation',
                'enqueue_evolution_batch')
 REVIEW_TOOLS = ('bootstrap_domain', 'review_domain_change', 'rollback_domain', 'requeue_evolution_work', 'request_claim_repair', 'rollback_claim_repair', 'close_evolution_batch')
 WORKER_TOOLS = ('list_evolution_work', 'claim_evolution_work', 'get_evolution_work',
@@ -270,7 +273,8 @@ def reference_candidate_evidence(candidate, evidence):
 
 
 SUMMARY_KEYS = ('claim_id', 'subject', 'predicate', 'original_predicate', 'version', 'value', 'effective_from', 'effective_to',
-                'approval', 'approval_trust', 'cited_trust', 'reason', 'closed_on', 'closed_by', 'retired', 'missing_terms')
+                'approval', 'approval_trust', 'cited_trust', 'reason', 'closed_on', 'closed_by', 'retired', 'missing_terms',
+                'provisional_fields', 'cardinality_conflict')
 SUMMARY_NOTE = (
     'Short rows for scanning a domain. Counts, paging, conflicts and the reason a claim is provisional are as in full. '
     'row_fields_left_out names every field the full rows have and these do not, such as sources, evidence and '
@@ -406,6 +410,16 @@ def projected(claim, contract):
     return result, None
 
 
+
+class Withdrawn:
+    """Source IDs a withdrawal took, by membership: `source_id in Withdrawn(core)`."""
+    def __init__(self, core):
+        self.core, self.direct = core, withdrawn_support.withdrawn_ids(core)
+
+    def __contains__(self, source_id):
+        return source_id in self.direct or bool(self.direct) and (
+            withdrawn_support.record_status(self.core, source_id) != withdrawn_support.SUPPORTED)
+
 class EvolutionStore(Store):
     follow_head = False
     ref = 'refs/heads/gizmo-evolution-state'
@@ -422,6 +436,32 @@ class EvolutionStore(Store):
             guards = ''.join(f'verify {ref} {oid}\n' for ref, oid in self.source_guards.items())
             kwargs['data'] = kwargs.get('data', b'') + guards.encode()
         return super()._git(*args, **kwargs)
+
+
+_READ_SCOPE = ContextVar('gizmo_evolution_read', default=None)
+
+
+def one_read(method):
+    """Run a read call on one Core snapshot, computing each domain's provisional overlay once.
+
+    Reads already share one consistent view per request through read_session when served; this keeps a direct
+    call to the same number of Core loads, whether or not the workspace holds provisional additions. Never
+    entered by a write, whose Core snapshot is pinned instead."""
+    @functools.wraps(method)
+    def call(self, *args, **kwargs):
+        scope = _READ_SCOPE.get()
+        if self._core_pin is not None or (scope is not None and scope['engine'] is self):
+            return method(self, *args, **kwargs)
+        token = _READ_SCOPE.set({'engine': self, 'core': None, 'overlays': {}})
+        try:
+            return method(self, *args, **kwargs)
+        finally:
+            _READ_SCOPE.reset(token)
+    return call
+
+
+PROVISIONAL_NOTE = ("provisional_fields are not reviewed: an agent added them, and the owner has not confirmed them. "
+                    'Claims that hold one are listed under provisional with reason provisional_field, never in matches.')
 
 
 class Evolution:
@@ -520,9 +560,17 @@ class Evolution:
         return pin["inputs"][key]
 
     def _core_read(self):
-        """The Core snapshot pinned for the current write (and guarded at commit), else a fresh read."""
+        """The Core snapshot pinned for the current write (and guarded at commit), else the one read call's
+        snapshot (see one_read), else a fresh read."""
         pin = self._core_pin
-        return pin["read"] if pin is not None else read_session.hold('core_read', self._core_key(), self.core_store.read)
+        if pin is not None:
+            return pin["read"]
+        scope = _READ_SCOPE.get()
+        if scope is None or scope['engine'] is not self:
+            return read_session.hold('core_read', self._core_key(), self.core_store.read)
+        if scope['core'] is None:
+            scope['core'] = read_session.hold('core_read', self._core_key(), self.core_store.read)
+        return scope['core']
 
     def _core_key(self):
         store = self.core_store
@@ -543,10 +591,55 @@ class Evolution:
                 self.core_store._blob(revision, Store.state_path))['data'].get('events', {})).get(source_id)
 
     @staticmethod
-    def _active(state, domain):
+    def _reviewed(state, domain):
+        """The reviewed contract version in force, without provisional additions.
+
+        Whatever carries the owner's or an operator's authority reads this one: drafting, evaluation and its
+        contract_diff, promotion, and the scope of standing rules. A provisional addition gains that authority only
+        through the owner's own review of it (review_contract_additions)."""
         row = state.get('domains', {}).get(domain, {})
         version = row.get('active_version')
         return row.get('versions', {}).get(str(version)) if version is not None else None
+
+    def _active(self, state, domain):
+        """The contract version claims are checked against: the reviewed one with the provisional additions in force
+        laid over it (see evolution_additions). Use _reviewed where authority depends on it."""
+        found = self._reviewed(state, domain)
+        if found is None or not (any(row['domain'] == domain and row['status'] != 'confirmed'
+                                     for row in state.get('contract_additions', {}).values())
+                                 or any(row['domain'] == domain for row in state.get('retired_contract_fields', {}).values())):
+            return found
+        scope = _READ_SCOPE.get()
+        cache = scope['overlays'] if scope is not None and scope['engine'] is self and self._core_pin is None else None
+        if cache is not None and domain in cache and cache[domain][0] is state:
+            return cache[domain][1]
+        import evolution_additions
+        result = evolution_additions.overlaid(state, domain, found, self._withdrawn())
+        if cache is not None:
+            cache[domain] = (state, result)  # Holding state keeps its identity from being reused.
+        return result
+
+    def _withdrawn(self):
+        """What a withdrawal took in the Core snapshot this call reads: withdrawn inputs and records, and any derived
+        record whose support a withdrawal reached, even partly (withdrawn_support), so an addition citing one is out
+        of force as a claim citing it is affected. Membership is checked per cited ID, never listed."""
+        _, core = self._core_read()
+        return Withdrawn(core)
+
+    def _worker_contract(self, state, domain):
+        """What a worker drafts from: the reviewed contract, with the owner's rollbacks listed beside it. Provisional
+        additions are not shown: drafting reads owner-only (see _view), so an addition never changes an assignment."""
+        import evolution_additions
+        reviewed = self._reviewed(state, domain)
+        active = evolution_additions.owner_only(state, domain, reviewed)
+        if reviewed is None or active is reviewed:
+            return reviewed
+        shown = copy.deepcopy(reviewed)
+        # The owner's rollback is a decision too: drafting is told, so it doesn't propose undoing it.
+        listed = {key: copy.deepcopy(active[key]) for key in ('rolled_back_fields',) if key in active}
+        if listed:
+            shown.update(listed, provisional_note=evolution_additions.WORKER_NOTE)
+        return shown
 
     @staticmethod
     def _latest(row):
@@ -684,10 +777,34 @@ class Evolution:
                      'fingerprint':digest(current.get('entities',{}).get(ref))} for ref in sorted(references)}
 
     @request_metrics.measured('retrieval', None)
-    def _view(self, state, domain, contract=None):
-        active = self._active(state, domain)
-        contract = contract if contract is not None else (active or {}).get('contract')
-        matches, provisional, gaps = [], [], []
+    def _view(self, state, domain, contract=None, overlay=None, owner_only=False):
+        """Claims read against the contract in force (or contract, with overlay: the version it comes from).
+
+        Provisional additions are kept out of authority entirely, and this is where that is enforced: a claim that
+        holds a value in a field the owner hasn't reviewed (provisional, by the predicate it was saved under or the
+        one it reads under) is listed under provisional with reason provisional_field, whatever its approval, and
+        one holding a rolled-back field with reason rolled_back_field. Neither is ever in matches; both take part
+        in their cardinality group (closing earlier dated claims, and held back in any conflict), so adding,
+        rolling back or withdrawing an addition never takes another claim out of matches by conflict. Only the
+        owner's confirmation, which writes a reviewed version, brings such a claim into matches.
+
+        owner_only=True reads against the reviewed version (or contract) with only the owner's rollbacks laid over
+        it, as if no provisional addition existed: drafting, evaluation and promotion use it, so an agent's addition
+        can neither block nor change them. A claim holding a provisional field reads there as it would without the
+        addition (object_fields, a model gap a draft may resolve)."""
+        import evolution_additions
+        if owner_only:
+            base = self._reviewed(state, domain) if contract is None else {'version': None, 'contract': contract}
+            overlay = evolution_additions.owner_only(state, domain, base)
+            contract = (overlay or {}).get('contract')
+            unconfirmed = {key: row['addition_id'] for key, row in evolution_additions.retired(state, domain).items()}
+        else:
+            active = self._active(state, domain)
+            if contract is None:
+                contract, overlay = (active or {}).get('contract'), active
+            unconfirmed = evolution_additions.unsettled(state, domain)
+            types = evolution_additions.unsettled_types(state, domain)
+        matches, provisional, gaps, labelled = [], [], [], []
         rule_status, restricted = {}, None
         for claim, evidence in self._with_evidence(self._claims(state, domain)):
             if any(s['availability'] != 'available' for s in evidence):
@@ -703,14 +820,35 @@ class Evolution:
                 gaps.append(gap)
                 continue
             item, issue = self._read_claim(state, claim, contract, evidence, rule_status)
+            # Whether the claim takes part in its cardinality group: only if it fits, apart from unsettled fields that
+            # hold what they were added to hold. No withdrawal or rollback changes the answer.
+            fits = issue is None or (issue == 'object_fields' and not owner_only
+                                     and evolution_additions.only_unsettled(types, contract, claim, item))
+            if overlay is not None and (state.get('contract_additions') or state.get('retired_contract_fields')):
+                item.update(evolution_additions.marked(overlay, item))
+                issue = evolution_additions.rolled_back(overlay, item, issue) or issue
+                if not issue and evolution_additions.unreviewed(unconfirmed, overlay, claim, item):
+                    # In the owner-only view the only unsettled names are rolled back (reached through a rename).
+                    issue = 'rolled_back_field' if owner_only else evolution_additions.PROVISIONAL_FIELD
+                elif issue == 'object_fields' and fits:
+                    # A provisional field out of force (what it cites was withdrawn) keeps its label, so a
+                    # withdrawal doesn't move the claim in or out of its cardinality group.
+                    issue = evolution_additions.PROVISIONAL_FIELD
             if any(row['canonical'] is None for row in self._entity_status(claim).values()):
                 issue = 'unknown_entity'
-            if issue:
+            if issue in evolution_additions.NOT_GAPS and fits and not owner_only:
+                labelled.append(item | {'reason': issue})
+            elif issue:
                 provisional.append(item | {'reason': issue})
             else:
                 matches.append(item)
-        groups = {}
-        for item in matches:
+        # For readers, a provisional or rolled-back field changes how a claim is labelled, never whether it takes
+        # part in cardinality and temporal closing: it closes its predecessor and is closed by a later claim. In a
+        # conflict it is the one held back, never the claim it disagrees with. It is listed under provisional with
+        # its label, never in matches. Drafting and evaluation (owner_only) read it as without the addition:
+        # object_fields, outside every group.
+        groups, unsettled_ids = {}, {item['claim_id'] for item in labelled}
+        for item in matches + labelled:
             groups.setdefault((item['subject'], item['predicate']), []).append(item)
         conflicted = set()
         for (_, predicate), items in groups.items():
@@ -724,13 +862,20 @@ class Evolution:
                 for right in items[index + 1:]:
                     if evolution_succession.overlap(left, right) and left['value'] != right['value']:
                         ranks = evolution_approval.rank(left), evolution_approval.rank(right)
-                        if ranks[0] > ranks[1]:
+                        held = [item['claim_id'] for item in (left, right) if item['claim_id'] in unsettled_ids]
+                        if len(held) == 1:
+                            # An unreviewed field never takes a claim out of matches: its holder is held back,
+                            # whatever its approval, as it would be without the addition.
+                            conflicted.add(held[0])
+                        elif ranks[0] > ranks[1]:
                             conflicted.add(right['claim_id'])
                         elif ranks[1] > ranks[0]:
                             conflicted.add(left['claim_id'])
                         else:
                             conflicted.update((left['claim_id'], right['claim_id']))
         provisional.extend(item | {'reason': 'cardinality_conflict'} for item in matches if item['claim_id'] in conflicted)
+        provisional.extend(item | ({'cardinality_conflict': True} if item['claim_id'] in conflicted else {})
+                           for item in labelled)
         return [item for item in matches if item['claim_id'] not in conflicted], provisional, gaps
 
     def _restricted(self):
@@ -780,12 +925,15 @@ class Evolution:
 
     def _fingerprint(self, state, domain):
         claims = self._claims(state, domain)
-        return digest({'claims': claims, 'active': self._active(state, domain),
+        # The reviewed version, not the overlay: an addition, a withdrawal of what it cites or the owner's rollback
+        # leaves a draft waiting for the operator valid. Promotion re-runs declared_by against the additions then.
+        return digest({'claims': claims, 'active': self._reviewed(state, domain),
                        'sources': [evidence for _, evidence in self._with_evidence(claims)],
                        'entities':[self._entity_status(c) for c in claims]})
 
     def _draft_version(self, state, domain):
-        active_contract = (self._active(state, domain) or {}).get('contract')
+        # The reviewed version, never the overlay: a provisional nested field must not change a draft's spec.
+        active_contract = (self._reviewed(state, domain) or {}).get('contract')
         if active_contract and uses_nested_fields(active_contract):
             return 4
         return 4 if any(
@@ -965,7 +1113,7 @@ class Evolution:
         return None
 
     def _nominate(self, state, domain, reason):
-        matches, provisional, gaps = self._view(state, domain)
+        matches, provisional, gaps = self._view(state, domain, owner_only=True)
         fingerprint = self._fingerprint(state, domain)
         draft_version = self._draft_version(state, domain)
         legacy_predecessor = None
@@ -987,10 +1135,15 @@ class Evolution:
             if stale_sources:
                 return {'status': 'deferred', 'batch_id': batch['batch_id'],
                         'blockers': {**evolution_batch.blockers(state, batch), 'sources': stale_sources}}
-        if not provisional:
+        import evolution_additions
+        if not evolution_additions.model_gaps(provisional):
             if batch and not gaps:
                 evolution_batch.close(state, batch, 'no_model_gap', reason, now())
-            return {'status': 'no_model_gap', 'domain': domain, 'source_gaps': len(gaps)}
+            return {'status': 'no_model_gap', 'domain': domain, 'source_gaps': len(gaps),
+                    'next_step': ('Every saved claim fits the contract in force, so there is nothing to draft. To add '
+                                  'an optional field to a predicate the contract declares, use add_to_contract: it is '
+                                  'usable at once as provisional, and the owner reviews it later. A new predicate starts '
+                                  'with claims that use it, which nominate_domain then drafts.')}
         identity = [domain, fingerprint]
         if batch:
             identity.append(batch['batch_id'])
@@ -1001,7 +1154,7 @@ class Evolution:
         if candidate_id not in candidates:
             candidates[candidate_id] = {'candidate_id': candidate_id, 'domain': domain,
                 'status': 'nominated', 'reason': reason, 'base_fingerprint': fingerprint,
-                'base_version': (self._active(state, domain) or {}).get('version'), 'created_at': now(),
+                'base_version': (self._reviewed(state, domain) or {}).get('version'), 'created_at': now(),
                 'source_bindings':[copy.deepcopy(s) for c in self._claims(state,domain) for s in c['sources']]}
             work_id = self._job(state, 'domain-draft', domain, {'candidate_id':candidate_id}, candidate_id)
             candidates[candidate_id]['work_id'] = work_id
@@ -1019,20 +1172,49 @@ class Evolution:
         return {k:candidate[k] for k in ('candidate_id','domain','status')}|{'source_status':'unavailable','details_withheld':True}
 
     @request_metrics.measured('contract_inspection', None)
-    def _public_contract(self, state, contract):
+    def _public_contract(self, state, contract, trust=False):
         if contract is None:return None
         candidate=state.get('candidates',{}).get(contract.get('candidate_id'))
         if candidate and not self._candidate_available(candidate):
             return {'version':contract['version'],'candidate_id':candidate['candidate_id'],'source_status':'unavailable','details_withheld':True}
-        return copy.deepcopy(contract)
+        shown=copy.deepcopy(contract)
+        if contract.get('authority')=='owner_addition_review':
+            # Who said yes is kept apart (contract_approvals), so withdrawn words never hide or end a version.
+            record=next((r for r in state.get('contract_approvals',{}).values() if r.get('version')==contract['version']
+                         and r.get('addition_ids')==contract.get('confirmed_additions')),None)
+            if record and all(s['availability']=='available' for s in self._sources(record['approval_sources'])):
+                shown.update(approved_by=record['approved_by'],approval_sources=copy.deepcopy(record['approval_sources']))
+            else:
+                shown['approval_evidence']='withdrawn'
+        for row in shown.get('rolled_back_additions',{}).values():
+            # A rollback retires the name for good, so whose word it rests on reads back as a confirmation's does.
+            record=state.get('contract_approvals',{}).get(row.pop('approval_record',None) or '')
+            if record and all(s['availability']=='available' for s in self._sources(record['approval_sources'])):
+                row.update(approved_by=record['approved_by'],approval_sources=copy.deepcopy(record['approval_sources']))
+            else:
+                row['approval_evidence']='withdrawn'
+        if shown.get('provisional_fields'):
+            # Not reviewed, and who added it is an agent: everyone sees that. Readers (trust=True: discover_evolution
+            # and query_domain) also see how far the words it cites may direct Gizmo; workers get no level, so a raise
+            # or a withdrawal never changes an assignment. Adding grants nothing, so the level is shown, not judged.
+            core = self._core_read()[1] if trust else None
+            for fields in shown['provisional_fields'].values():
+                for row in fields.values():
+                    row['reviewed'] = False
+                    if trust:
+                        row['cited_trust'] = source_trust.lowest(
+                            source_trust.of_source(core, source['source_id']) for source in row['sources'])
+            shown.setdefault('provisional_note', PROVISIONAL_NOTE)
+        return shown
 
+    @one_read
     def discover_evolution(self, domain: str | None = None, include_details: bool = True) -> dict[str, Any]:
         """List domain names/revision cheaply, or include source-checked contracts and candidates."""
         return self._discovered(*self.store.read(), domain, include_details)
 
     def _discovered(self, revision, state, domain, include_details):
-        domains = sorted(d for d in state.get('domains', {}) if self._active(state, d))
-        contracts = ({d: self._public_contract(state,self._active(state, d)) for d in domains if domain is None or d == domain}
+        domains = sorted(d for d in state.get('domains', {}) if self._reviewed(state, d))
+        contracts = ({d: self._public_contract(state,self._active(state, d),trust=True) for d in domains if domain is None or d == domain}
                      if include_details else {})
         provisional = sorted({c['domain'] for c in state.get('claims', {}).values()} - set(domains))
         capabilities = [*READ_TOOLS]
@@ -1058,6 +1240,55 @@ class Evolution:
         for row in claim_proposals.waiting(self, state):
             waiting[row['domain']] = waiting.get(row['domain'], 0) + 1
         return {'rules': standing_rules.listed(self, state), 'waiting': waiting}
+
+    def add_to_contract(self, operation_id: str, domain: str, predicate: str, reason: str,
+                        sources: list[dict[str, str]], existing: list[str], expected_revision: str,
+                        fields: dict[str, Any], not_same_as: list[str] | None = None) -> dict[str, Any]:
+        """Add optional fields to an object predicate of the domain's reviewed contract when claims need a field it
+        doesn't declare (update_claim refuses an undeclared field): fields={name: type}, at most 8, never required.
+        They are in force at once and provisional: capture_claim, update_claim and query_domain use them in the next
+        call, readers see them under the contract's provisional_fields and on the claims that hold them, and the
+        owner reviews them later. First read the contract with query_domain(domain, include_contract=True) and use
+        what already fits. Pass in existing every field name the predicate has now (provisional ones included); an
+        exact duplicate is refused, a name the owner rolled back is retired, and a name close to an existing one
+        needs it in not_same_as. reason says why the claims need it; sources cites an available source showing
+        that, [{source_id, revision, locator}]. Only fields on a declared predicate: a new predicate, or removing,
+        renaming, retyping or requiring a field, goes through nominate_domain and operator review. Refused while the
+        contract in force is withheld. Uses the evolution revision."""
+        import evolution_additions
+        if self.worker_id: raise PermissionError('Workers contribute through their fenced assignments.')
+        if not self.writable: raise PermissionError('Read-only evolution connection.')
+        domain_name(domain)
+        evolution_additions.checked(predicate, fields, reason, existing, not_same_as)
+        return self._write(operation_id, {'method': 'add_to_contract', 'domain': domain, 'predicate': predicate,
+                                          'fields': fields, 'reason': reason, 'sources': sources,
+                                          'existing': existing, 'not_same_as': not_same_as},
+                           expected_revision,
+                           lambda state, _: evolution_additions.add(self, state, domain, predicate, fields, reason,
+                                                                    sources, existing, not_same_as))
+
+    def review_contract_additions(self, operation_id: str, decisions: list[dict[str, str]], reason: str,
+                                  approved_by: str, approval_sources: list[dict[str, str]],
+                                  expected_revision: str) -> dict[str, Any]:
+        """Record the owner's review of provisional contract additions, up to 16 at once: decisions=[{addition_id,
+        decision: 'confirm' or 'roll_back'}]. discover_evolution(domain) lists them, with their addition_id, under
+        each contract's provisional_fields. Save your question and the owner's answer with capture_input(trust='trusted') first, then
+        pass approved_by (their entity handle) and approval_sources=[{source_id, revision, locator}]. Confirming
+        writes a new contract version declaring the fields. Rolling back retires the name for good and changes no
+        claim: claims holding a value in it keep it and stay readable, listed under provisional with reason
+        rolled_back_field. Confirming is refused if a claim holding the field would take a claim out of matches;
+        the refusal names them. All decisions apply or none. Refused while the contract in force is withheld. Needs
+        an attended local connection."""
+        import evolution_additions
+        if self.worker_id: raise PermissionError('Workers contribute through their fenced assignments.')
+        if not self.writable: raise PermissionError('Read-only evolution connection.')
+        evolution_additions.decisions_checked(decisions, reason, approved_by, approval_sources)
+        return self._write(operation_id, {'method': 'review_contract_additions', 'decisions': decisions,
+                                          'reason': reason, 'approved_by': approved_by,
+                                          'approval_sources': approval_sources},
+                           expected_revision,
+                           lambda state, _: evolution_additions.review(self, state, decisions, reason, approved_by,
+                                                                       approval_sources))
 
     def bootstrap_domain(self, operation_id: str, domain: str, contract: dict[str, Any], reason: str,
                          expected_revision: str) -> dict[str, Any]:
@@ -1138,6 +1369,9 @@ class Evolution:
                 **({'standing_rule':standing_rule} if standing_rule is not None else {})}
 
     def _save_claim(self, state, claim_id, claim, stamp):
+        if stamp.get('approval') == evolution_approval.EXPLICIT:
+            import evolution_additions
+            evolution_additions.refuse_held(self, state, claim['domain'], claim['predicate'], claim['value'])
         self._put_claim(state, claim_id, **claim, approval=stamp)
         evolution_succession.refuse_approved_dates(self, state, state['claims'][claim_id])
         claim_proposals.settle_capture(state, self._latest(state['claims'][claim_id]))
@@ -1169,6 +1403,8 @@ class Evolution:
         approval='proposed' leaves the claim as it is and saves the change to wait for the user, listed by
         query_domain under proposed. An explicit update to the same values settles it as accepted.
         When they answer, record it with answer_claim_proposal.
+        A field the contract does not declare is refused: add it as an optional field first with
+        add_to_contract on a local Gizmo connection; it is usable at once.
         """
         import evolution_updates
         if self.worker_id: raise PermissionError('Workers contribute through their fenced assignments.')
@@ -1389,6 +1625,7 @@ class Evolution:
                                   'remove standing rules, answer proposals, or relabel, retire or restore claims; '
                                   'leave it for the user.')
 
+    @one_read
     def query_domain(self, domain: str, subject: str | None = None, predicate: str | None = None,
                      at: str | None = None, query: str | None = None,
                      evidence_format: Literal['full','compact_v1'] = 'full',
@@ -1468,7 +1705,7 @@ class Evolution:
                     and (not dated or at is None or evolution_succession.holds_on(item, at))
                     and (not query or query_selects_subject or query_selects_exact_item or bool(matched)))
         active = self._active(state,domain)
-        result = {'revision':revision,'domain':domain,'contract':self._public_contract(state,active) if include_contract else None, 'version':(active or {}).get('version'),
+        result = {'revision':revision,'domain':domain,'contract':self._public_contract(state,active,trust=True) if include_contract else None, 'version':(active or {}).get('version'),
                 'matches':[x for x in matches if (at is not None or 'closed_by' not in x) and selected(x)],
                 'history':[x for x in [*(m for m in matches if 'closed_by' in m), *self._retired(state, domain)]
                            if selected(x, dated=False)],
@@ -1768,7 +2005,7 @@ class Evolution:
         if (candidate.get('base_fingerprint')!=pinned['base_fingerprint']
                 or type(candidate.get('base_version')) is not type(pinned['base_version'])
                 or candidate.get('base_version')!=pinned['base_version']
-                or (self._active(state,job['domain']) or {}).get('version')!=pinned['base_version']
+                or (self._reviewed(state,job['domain']) or {}).get('version')!=pinned['base_version']
                 or 'contract' not in candidate or digest(candidate['contract'])!=pinned['candidate_contract_sha256']):
             raise ValueError('Pinned evaluation candidate identity or contract changed.')
         if not self._candidate_available(candidate):
@@ -1780,6 +2017,7 @@ class Evolution:
                     'all current claims and source evidence. No semantic judgement or promotion is delegated. '
                     'The server rechecks these pins, source availability and all validation rules at submission.'}
 
+    @one_read
     def get_evolution_work(self, work_id: str, attempt: int) -> dict[str, Any]:
         _,state=self.store.read();job=state.get('jobs',{}).get(work_id)
         if not job:raise ValueError('Unknown work item.')
@@ -1809,7 +2047,7 @@ class Evolution:
             if job['type']=='domain-draft' and job['spec'].get('context_format')=='claim_evidence_refs_v3':
                 return self._sampled_draft(state,job,claims)
             raise ValueError('Domain exceeds the bounded 128-claim drafting slice; narrow the evidence before retrying.')
-        matches,provisional,gaps=self._view(state,domain)
+        matches,provisional,gaps=self._view(state,domain,owner_only=True)
         sources=inputs.get('sources') or [s for c in claims for s in c['sources']]
         evidence=[]
         for source in sources:
@@ -1818,7 +2056,7 @@ class Evolution:
         # Never send retained values whose support has since been withdrawn.
         safe_ids={c['claim_id'] for c in matches+provisional}
         inputs.update(domain=domain,claims=[c for c in claims if c['claim_id'] in safe_ids],
-                      active_contract=self._public_contract(state,self._active(state,domain)),model_gaps=provisional,
+                      active_contract=self._public_contract(state,self._worker_contract(state,domain)),model_gaps=__import__('evolution_additions').model_gaps(provisional),
                       source_evidence=evidence,source_gaps=gaps)
         if 'candidate_id' in inputs:inputs['candidate']=self._public_candidate(state['candidates'][inputs['candidate_id']])
         context_format=job['spec'].get('context_format')
@@ -1880,13 +2118,13 @@ class Evolution:
     def _sampled_draft(self, state, job, claims):
         """A drafting assignment for a domain too large to send whole: see evolution_sample."""
         domain = job['domain']
-        matches, provisional, gaps = self._view(state, domain)
+        matches, provisional, gaps = self._view(state, domain, owner_only=True)
         # Never send retained values whose support has since been withdrawn.
         safe = {claim['claim_id'] for claim in matches + provisional}
         usable = [claim | {'approval': evolution_approval.level(claim)} for claim in claims if claim['claim_id'] in safe]
         inputs = copy.deepcopy(job['inputs']) | {'domain': domain}
         contract, history = select_active_contract_context(
-            self._public_contract(state, self._active(state, domain)), state.get('candidates', {}), domain)
+            self._public_contract(state, self._worker_contract(state, domain)), state.get('candidates', {}), domain)
         if contract and contract.pop('validation', None) is not None: history = {'omitted_fields': ['validation']}
         inputs['active_contract'] = contract
         if history is not None: inputs['active_contract_context'] = history
@@ -1910,12 +2148,19 @@ class Evolution:
     def _validate_candidate(self,state,candidate):
         domain=candidate['domain']
         if candidate['base_fingerprint']!=self._fingerprint(state,domain):raise ValueError('Candidate evidence or active contract changed; nominate again.')
-        before,old_missing,old_gaps=self._view(state,domain)
-        after,new_missing,new_gaps=self._view(state,domain,candidate['contract'])
+        import evolution_additions
+        # Both sides are read owner-only: the reviewed version and the draft, each with the owner's rollbacks and
+        # no provisional addition. So evaluation, the promotion-time re-check and the lost-claims report are what
+        # they would be without any addition, and promotion supersedes the provisional fields the draft declares,
+        # leaving claims read exactly as evaluated (see evolution_additions.supersede_declared).
+        before,old_missing,old_gaps=self._view(state,domain,owner_only=True)
+        after,new_missing,new_gaps=self._view(state,domain,candidate['contract'],owner_only=True)
+        new_missing=evolution_additions.model_gaps(new_missing)
         old_ids={c['claim_id'] for c in before};new_ids={c['claim_id'] for c in after}
         lost=sorted(old_ids-new_ids);resolved=sorted(new_ids-old_ids)
-        valid=not lost and bool(resolved) and not new_gaps
-        before_contract = (self._active(state, domain) or {}).get('contract')
+        declared=evolution_additions.declared_by(state,domain,self._reviewed(state,domain),candidate['contract'])
+        valid=not lost and bool(resolved) and not new_gaps and not declared
+        before_contract = (self._reviewed(state, domain) or {}).get('contract')
         changed = sorted(set((before_contract or {}).get('predicates',{})) | set(candidate['contract']['predicates']))
         changed = [p for p in changed if (before_contract or {}).get('predicates',{}).get(p) != candidate['contract']['predicates'].get(p)]
         return {'passed':valid,'preserved_claim_ids':sorted(new_ids & old_ids),'lost_claim_ids':lost,
@@ -1926,7 +2171,9 @@ class Evolution:
                 'semantic_verification':'not_established','baseline_fingerprint':candidate['base_fingerprint'],
                 'contract_diff':{'before':copy.deepcopy(before_contract),'after':copy.deepcopy(candidate['contract']),'changed_predicates':changed},
                 'migration_preview':[{'claim_id':c['claim_id'],'from_predicate':c.get('original_predicate',c['predicate']),
-                                      'to_predicate':c['predicate'],'canonical_claim_unchanged':True} for c in after]}
+                                      'to_predicate':c['predicate'],'canonical_claim_unchanged':True} for c in after],
+                **({'provisional_additions_declared':declared,'provisional_additions_note':evolution_additions.DECLARED_NOTE}
+                   if declared else {})}
 
     def submit_evolution_result(self, operation_id: str, work_id: str, attempt: int, result: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(result,dict):raise ValueError('Expected structured result.')
@@ -2083,6 +2330,8 @@ class Evolution:
                 candidate.update(status='rejected',review_reason=reason)
                 return {'candidate_id':candidate_id,'status':'rejected',**({'repairs':repairs} if repairs else {})}
             validation=self._validate_candidate(state,candidate)
+            if validation.get('provisional_additions_declared'):raise ValueError(validation['provisional_additions_note'])
+            import evolution_additions
             if not validation['passed']:raise ValueError('Candidate failed server-side preservation/coverage checks.')
             if batch and validation['remaining_model_gaps']:
                 raise ValueError('Batch activation requires no remaining model gaps.')
@@ -2091,8 +2340,12 @@ class Evolution:
             entry['versions'][str(version)]={'version':version,'contract':copy.deepcopy(candidate['contract']),
                 'candidate_id':candidate_id,'reason':reason,'reviewed_at':now(),'authority':'operator_review','validation':validation}
             entry['active_version']=version;entry['history'].append({'action':'promote','version':version,'candidate_id':candidate_id})
+            evolution_additions.record_renames(state, domain, candidate['contract'].get('migrations'), version)
+            # The operator's reviewed version now decides any provisional field it declares or migrates away.
+            superseded=evolution_additions.supersede_declared(state, domain, candidate['contract'], version)
             candidate.update(status='promoted',promoted_version=version,review_reason=reason)
-            result = {'candidate_id':candidate_id,'domain':domain,'version':version,'status':'promoted','validation':validation}
+            result = {'candidate_id':candidate_id,'domain':domain,'version':version,'status':'promoted','validation':validation,
+                      **({'superseded_additions':superseded} if superseded else {})}
             if batch:
                 evolution_batch.close(state, batch, 'promoted', reason, now())
                 result['batch_id'] = batch['batch_id']
@@ -2105,6 +2358,10 @@ class Evolution:
         def apply(state,_):
             entry=state.get('domains',{}).get(domain)
             if not entry or str(version) not in entry['versions']:raise ValueError('Unknown reviewed contract version.')
+            import evolution_additions
+            # Never refused because of additions: it is the exit from a withheld contract. Fields waiting for the
+            # owner are superseded rather than carried onto a version they were never added to.
+            superseded = evolution_additions.supersede_waiting(state, domain, version)
             old=entry['active_version'];entry['active_version']=version
             entry['history'].append({'action':'rollback','from_version':old,'version':version,'reason':reason,'recorded_at':now()})
             matches,provisional,gaps=self._view(state,domain)
@@ -2112,7 +2369,7 @@ class Evolution:
                 self._nominate(state, domain, 'Reviewed contract rollback changed the batch baseline.')
             return {'domain':domain,'version':version,'status':'rolled_back','claim_count':len(self._claims(state,domain)),
                     'visible_claims':len(matches),'provisional_claims':len(provisional),'source_gaps':len(gaps),
-                    'canonical_claims_preserved':True}
+                    'canonical_claims_preserved':True,**({'superseded_additions':superseded} if superseded else {})}
         return self._write(operation_id,{'method':'rollback','domain':domain,'version':version,'reason':reason},expected_revision,apply,review=True)
 
     def get_evolution_worker_skill(self, expected_sha256: str | None = None) -> dict[str, Any]:

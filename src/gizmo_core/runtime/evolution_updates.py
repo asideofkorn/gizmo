@@ -83,6 +83,19 @@ def prepared(engine, state, claim, sources, changes, value, as_of, correction=Fa
             raise ValueError('This claim has named fields: supply changes={field: new value}.' if isinstance(before, dict)
                              else 'This claim is a single value: supply value.')
         after = {**before, **copy.deepcopy(changes)} if changes is not None else copy.deepcopy(value)
+        if changes is not None:
+            # Setting a provisional or rolled-back field to null removes it, so the claim can leave
+            # provisional_field or rolled_back_field (and an approval can leave the field out).
+            import evolution_additions
+            active = engine._active(state, claim['domain'])
+            if active:
+                predicate = projected(claim, active['contract'])[0]['predicate']
+                names = set(evolution_additions.unsettled(state, claim['domain']))
+                for field, new in changes.items():
+                    if new is None and (field in active.get('rolled_back_fields', {}).get(predicate, [])
+                                        or field in active.get('provisional_fields', {}).get(predicate, {})
+                                        or (predicate, field) in names or (claim['predicate'], field) in names):
+                        after.pop(field, None)
     fields = changed_fields(before, after)
     if not fields:
         raise ValueError('The claim already holds these values.')
@@ -90,12 +103,26 @@ def prepared(engine, state, claim, sources, changes, value, as_of, correction=Fa
         raise ValueError('Claim value is too large.')
     if any(entity['canonical'] is None for entity in engine._entity_status({'subject': claim['subject'], 'value': after}).values()):
         raise ValueError('Unknown entity handle; resolve or capture the entity before linking it.')
-    contract = (engine._active(state, claim['domain']) or {}).get('contract')
+    active = engine._active(state, claim['domain'])
+    contract = (active or {}).get('contract')
     later_event(claim, contract, as_of)
+    if not correction and isinstance(after, dict):
+        import evolution_additions
+        retired = evolution_additions.retired_change(active, claim['domain'],
+                                                     projected(claim, contract)[0]['predicate'],
+                                                     [field for field in fields if field in after])
+        if retired:
+            raise ValueError(retired)
     # A correction may not fit the contract; it asks for a model review of the contract instead.
     if contract and not correction and projected(claim, contract)[1] is None:
-        issue = projected(claim | {'value': after}, contract)[1]
+        shown, issue = projected(claim | {'value': after}, contract)
         if issue:
+            import evolution_additions
+            undeclared = evolution_additions.refusal(engine._active(state, claim['domain']), claim['domain'],
+                                                  shown['predicate'], contract['predicates'].get(shown['predicate']),
+                                                  shown['value'])
+            if undeclared:
+                raise ValueError(undeclared)
             raise ValueError(f"This change does not fit the {claim['domain']} contract ({ISSUES.get(issue, issue)}). "
                              'See query_domain(include_contract=True).')
     if not available(engine._sources(sources)):
@@ -159,6 +186,10 @@ def apply(engine, state, claim_id, sources, reason, changes, value, as_of, recor
                'contributor': engine.worker_id or 'local-client',
                'capture_method': CORRECTION if correction else UPDATE, 'recorded_at': recorded_at, **stamp,
                'writer': provenance.current()}
+    if version.get('approval') == approval_levels.EXPLICIT:
+        import evolution_additions
+        evolution_additions.refuse_held(engine, state, claim['domain'], claim['predicate'], after,
+                                        claim['value'] if approval_levels.level(claim) == approval_levels.EXPLICIT else None)
     row['versions'].append(version)
     claim_proposals.settle_update(state, claim_id, version, fields)
     nomination = (engine._nominate(state, claim['domain'], 'A correction requires a model review.') if correction

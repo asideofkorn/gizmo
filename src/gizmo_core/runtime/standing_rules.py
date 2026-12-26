@@ -183,7 +183,8 @@ def recorded(reference):
 
 def _fits_contract(engine, state, rule):
     """A rule for a registered domain names real predicates and fields, so a typo cannot pass for a safe scope."""
-    contract = (engine._active(state, rule['domain']) or {}).get('contract')
+    # The reviewed contract: a provisional addition is not the owner's until they review it, so no rule names it.
+    contract = (engine._reviewed(state, rule['domain']) or {}).get('contract')
     if not contract:
         return
     declared = contract['predicates']
@@ -328,11 +329,19 @@ def applied(engine, state, reference, action, claim, after, fields, sources):
                               "not trusted words the user wrote. " + _restore(rule['rule_id']))
     scope, outside = rule['scope'], "This change is outside the standing rule's scope"
     ask = " Ask the user, or save it with approval='proposed'."
-    contract = (engine._active(state, claim['domain']) or {}).get('contract')
-    predicate = projected({**claim, 'value': after}, contract)[0]['predicate']
+    active = engine._active(state, claim['domain'])
+    predicate = projected({**claim, 'value': after}, (active or {}).get('contract'))[0]['predicate']
     _, core = engine._core_read()
     if claim['domain'] != rule['domain'] or predicate not in scope['predicates']:
         raise PermissionError(f'{outside}: it covers another domain or predicate.{ask}')
+    reviewed = engine._reviewed(state, claim['domain'])
+    if reviewed is not None:
+        import evolution_additions
+        reviewed_as = projected({**claim, 'value': after}, reviewed['contract'])[0]
+        unreviewed = evolution_additions.standing_refusal(reviewed, reviewed_as['predicate'], reviewed_as['value'],
+                                                          evolution_additions.retired(state, claim['domain']))
+        if unreviewed:
+            raise PermissionError(f'{unreviewed}{ask}')
     if action not in scope['actions']:
         raise PermissionError(f'{outside}: it does not cover this tool.{ask}')
     if 'subjects' in scope and _subject(core, claim['subject']) not in {_subject(core, s) for s in scope['subjects']}:
