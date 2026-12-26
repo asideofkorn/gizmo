@@ -76,7 +76,7 @@ DESCRIPTIONS = {
         "requested_capture to check whether stored coverage meets the intended outcome."
     ),
     "capture_image": (
-        "Retain authorized PNG, JPEG or HEIC/HEIF original bytes up to 20 MiB. Send the original file as "
+        "Retain authorized PNG, JPEG, GIF (animated too) or HEIC/HEIF original bytes up to 20 MiB. Send the original file as "
         "uploaded: don't resize, compress or convert it first. Prefer path (an absolute local path, such "
         "as a chat upload): the local relay reads the file and sends its bytes, so they never pass through you. "
         "Otherwise supply inline standard base64. Give the declared MIME and an operation ID. Keep interpretations "

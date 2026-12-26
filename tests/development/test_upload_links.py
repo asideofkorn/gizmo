@@ -66,6 +66,13 @@ def png(exif=None):
     return out.getvalue()
 
 
+def gif():
+    first, second = (Image.new("RGB", (5, 2), color) for color in ("red", "blue"))
+    out = io.BytesIO()
+    first.save(out, "GIF", save_all=True, append_images=[second])
+    return out.getvalue()
+
+
 def heic(exif=None):
     """A structurally complete HEIC with an optional Exif item located through iinf and iloc."""
     ispe = box(b"ispe", b"\0\0\0\0" + (640).to_bytes(4, "big") + (480).to_bytes(4, "big"))
@@ -134,9 +141,10 @@ class UploadCase(unittest.TestCase):
 
 
 class LinkTests(UploadCase):
-    def test_a_png_jpeg_heic_and_pdf_are_saved_through_one_link(self):
+    def test_a_png_jpeg_heic_gif_and_pdf_are_saved_through_one_link(self):
         files = [("screen.png", "image/png", png()), ("IMG_0042.jpg", "image/jpeg", jpeg(exif_block())),
-                 ("IMG_0043.heic", "image/heic", heic(exif_block())), ("manual.pdf", "application/pdf", PDF)]
+                 ("IMG_0043.heic", "image/heic", heic(exif_block())), ("manual.pdf", "application/pdf", PDF),
+                 ("steps.gif", "image/gif", gif())]
         made, secret = self.link(title="Valve and adapter", why="photos of the cylinder valve, to match an adapter",
                                  tags=["workshop"], sensitivity="sensitive")
         self.assertEqual(made["status"], "waiting")
@@ -144,7 +152,7 @@ class LinkTests(UploadCase):
         self.assertNotIn(made["upload_id"][7:], made["link"])
         status, _, page = self.request(secret, files)
         self.assertEqual(status, 200)
-        self.assertIn("4 of 4 saved", page)
+        self.assertIn("5 of 5 saved", page)
         self.assertIn("safe to close", page)
         self.assertIn("IMG_0042.jpg: saved, with its date and location", page)
         self.assertIn("screen.png: saved, without a date or location", page)
@@ -152,7 +160,7 @@ class LinkTests(UploadCase):
         self.assertEqual(record["status"], "complete")
         self.assertEqual(record["why_given_by"], "assistant")
         self.assertEqual([f["mime_type"] for f in record["files"]],
-                         ["image/png", "image/jpeg", "image/heic", "application/pdf"])
+                         ["image/png", "image/jpeg", "image/heic", "application/pdf", "image/gif"])
         for entry, (name, _, raw) in zip(record["files"], files):
             self.assertEqual((entry["result"], entry["original_filename"], entry["size_bytes"]),
                              ("saved", name, len(raw)))

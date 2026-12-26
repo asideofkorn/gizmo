@@ -12,6 +12,7 @@ import sys
 from tempfile import TemporaryDirectory
 import time
 import unittest
+from unittest import mock
 
 import gizmo_core
 
@@ -34,6 +35,23 @@ def heif(width=4032, height=3024, brand=b"heic", extra=b""):
     return box(b"ftyp", brand + b"\0\0\0\0" + b"mif1" + brand) + meta + box(b"mdat", b"\x01" * 64) + extra
 
 
+def gif(frames=3, size=(6, 4)):
+    colors = [(40 * n % 256, 90, 200 - n) for n in range(frames)]
+    first, *rest = [Image.new("RGB", size, color) for color in colors]
+    out = io.BytesIO()
+    first.save(out, "GIF", **({"save_all": True, "append_images": rest, "duration": 50, "loop": 0} if rest else {}))
+    return out.getvalue()
+
+
+def gif_blocks(width=6, height=4, frames=1, frame=None, tail=b"\x3b"):
+    """A hand-built GIF: a valid header and color table, then the same frame block repeated."""
+    left, top, wide, high = frame or (0, 0, width, height)
+    numbers = b"".join(n.to_bytes(2, "little") for n in (left, top, wide, high))
+    block = b"\x2c" + numbers + b"\x00" + b"\x02\x02\x4c\x01\x00"
+    return (b"GIF89a" + width.to_bytes(2, "little") + height.to_bytes(2, "little") + b"\x80\0\0" + b"\0" * 6
+            + block * frames + tail)
+
+
 def noisy_jpeg(side=1400):
     rng = random.Random(7)
     image = Image.frombytes("RGB", (side, side), bytes(rng.getrandbits(8) for _ in range(side * side * 3)))
@@ -53,6 +71,34 @@ class ImageLimitTests(unittest.TestCase):
                             (heif()[:-10], "truncated"), (heif(width=12000, height=9000), "dimensions")):
             with self.subTest(reason), self.assertRaises(ValueError):
                 image_capture.inspect(raw, "image/heic")
+
+    def test_a_gif_keeps_its_animation_and_reports_its_frames(self):
+        for count in (1, 3):
+            with self.subTest(frames=count):
+                info = image_capture.inspect(gif(count), "image/gif")
+                self.assertEqual((info["width"], info["height"], info["frames"]), (6, 4, count))
+        self.assertNotIn("frames", image_capture.inspect(noisy_jpeg(8), "image/jpeg"))
+
+    def test_malformed_gif_is_refused(self):
+        good = gif()
+        for raw, reason in ((good + b"junk", "trailing data"), (good[:-1], "no trailer"), (good[:-9], "truncated"),
+                            (good[:10], "short header"), (gif_blocks(frames=0), "no frame"),
+                            (gif_blocks(tail=b"\x99\x3b"), "unknown block"),
+                            (gif_blocks(frame=(1, 0, 6, 4)), "frame outside the canvas"),
+                            (gif_blocks(), "pixels missing from a frame"), (b"GIF88a" + good[6:], "signature")):
+            with self.subTest(reason), self.assertRaises(ValueError):
+                image_capture.inspect(raw, "image/gif")
+        with self.assertRaisesRegex(ValueError, "signature"):
+            image_capture.inspect(good, "image/png")
+
+    def test_a_small_gif_that_expands_too_far_is_refused_before_decoding(self):
+        cases = ((gif_blocks(12000, 10), "dimensions"), (gif_blocks(9000, 9000), "dimensions"),
+                 (gif_blocks(frames=image_capture.MAX_FRAMES + 1), "frames"),
+                 (gif_blocks(5000, 5000, frames=21), "frames"))
+        with mock.patch.object(image_capture.Image, "open", side_effect=AssertionError("decoded")):
+            for raw, reason in cases:
+                with self.subTest(reason, size=len(raw)), self.assertRaisesRegex(ValueError, reason):
+                    image_capture.inspect(raw, "image/gif")
 
     def test_a_whole_phone_photo_fits(self):
         raw = noisy_jpeg()

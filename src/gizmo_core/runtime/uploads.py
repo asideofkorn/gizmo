@@ -74,7 +74,7 @@ PDF_PATH_REFUSED = (f"{NO_PATHS} Send the PDF as data_base64 when it fits in one
                     f"{USE_A_LINK}. {SAME_MACHINE}")
 TEXT_PATH_REFUSED = f"{NO_PATHS} Send the file's text as content. {SAME_MACHINE}"
 HASH_PATH_REFUSED = f"{NO_PATHS} Send content_sha256. {SAME_MACHINE}"
-PDF_NOT_AN_IMAGE = (f"capture_image keeps PNG, JPEG and HEIC/HEIF photos. For a PDF, {USE_A_LINK}; a connection "
+PDF_NOT_AN_IMAGE = (f"capture_image keeps PNG, JPEG, GIF and HEIC/HEIF images. For a PDF, {USE_A_LINK}; a connection "
                     "that offers capture_file can save it with that instead.")
 REQUEST_TOO_LARGE = ("The request is larger than this connection takes ({limit} KiB). Don't shrink or split a "
                      "photo or PDF to fit: if this connection can save (it lists create_upload_link), "

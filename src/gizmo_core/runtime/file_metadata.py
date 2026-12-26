@@ -194,6 +194,8 @@ def _heif_exif(raw):
 
 
 def _exif(raw, mime_type):
+    if mime_type == "image/gif":  # the format has no Exif
+        return None
     if mime_type in ("image/heic", "image/heif"):
         data = _heif_exif(raw)
         if not data:
@@ -238,7 +240,7 @@ def read(raw, mime_type, filename=None, width=None, height=None):
 
 def _read(raw, mime_type, filename, width, height):
     found = {"format": "HEIF" if mime_type in ("image/heic", "image/heif") else
-             "PNG" if mime_type == "image/png" else "JPEG"}
+             "PNG" if mime_type == "image/png" else "GIF" if mime_type == "image/gif" else "JPEG"}
     if width and height:
         found["dimensions"] = {"width": width, "height": height}
     try:

@@ -19,7 +19,7 @@ import uploads
 ORIGINS = ("camera", "screenshot", "received_or_saved", "unknown")
 WhyGivenBy = Literal["assistant", "person"]
 _LOCAL_PATH = re.compile(r"(?:^|[\s:=])(?:~/|/(?:Users|home|tmp|var|private|Volumes)/|file:/)|^/")
-ACCEPTS = {"types": ["image/jpeg", "image/png", "image/heic", "image/heif", "application/pdf"],
+ACCEPTS = {"types": ["image/jpeg", "image/png", "image/gif", "image/heic", "image/heif", "application/pdf"],
            "max_files": uploads.MAX_FILES, "max_file_bytes": 20 * 1024 * 1024, "submissions": 1}
 # Client names the operator gave verified OAuth clients (serve-http --client-name ID=NAME).
 CLIENT_NAMES = {}
@@ -57,12 +57,14 @@ def _ids(values, name):
 
 
 def sniff(raw):
-    """The type the bytes are, by their content: image/png, image/jpeg, image/heic, image/heif,
-    application/pdf, or None."""
+    """The type the bytes are, by their content: image/png, image/jpeg, image/gif, image/heic,
+    image/heif, application/pdf, or None."""
     if raw.startswith(b"\x89PNG\r\n\x1a\n"):
         return "image/png"
     if raw.startswith(b"\xff\xd8\xff"):
         return "image/jpeg"
+    if raw.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
     if raw.startswith(b"%PDF-"):
         return "application/pdf"
     if len(raw) >= 12 and raw[4:8] == b"ftyp":
@@ -449,7 +451,7 @@ class UploadTools:
         if len(raw) > ACCEPTS["max_file_bytes"]:
             return {**entry, "result": "failed", "reason": "The file is larger than 20 MiB."}
         if actual is None:
-            return {**entry, "result": "failed", "reason": "Gizmo keeps JPEG, PNG, HEIC/HEIF photos and PDFs only."}
+            return {**entry, "result": "failed", "reason": "Gizmo keeps JPEG, PNG, GIF, HEIC/HEIF images and PDFs only."}
         declared = (declared or "").split(";")[0].strip().lower()
         if declared == "image/jpg":
             declared = "image/jpeg"
