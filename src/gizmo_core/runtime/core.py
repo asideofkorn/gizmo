@@ -719,7 +719,9 @@ class Core(UploadTools):
                      priority_evidence: str | None = None,
                      due_evidence: str | None = None) -> dict[str, Any]:
         """Record a commitment from a pinned source. Use locator (a timestamp or line) for each of
-        several commitments in one input. Priority and due date require the source's exact words."""
+        several commitments in one input. Priority and due date require the source's exact words.
+        For an input, source_revision is the input's own revision (from its capture_input, or expansion.revision
+        in its get_context match), not the workspace revision passed as expected_revision."""
         payload = {"tool": "capture_task", "source_id": source_id, "source_revision": source_revision,
                    "title": title, "context": context, "priority": priority, "due_date": due_date}
         for key, value in (("locator", locator), ("priority_evidence", priority_evidence),

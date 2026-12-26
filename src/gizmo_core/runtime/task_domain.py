@@ -173,7 +173,9 @@ def capture(core, state, revision, op, source_id, source_revision, title, contex
     if source_id in inputs:
         source, = core._raw_inputs(state, source_id)
         if source["revision"] != source_revision:
-            raise ValueError("Input revision does not match its receipt.")
+            raise ValueError(f"source_revision must be this input's own revision, {source['revision']} (the revision "
+                             "its capture_input returned, or expansion.revision in its get_context match), not the "
+                             "workspace revision.")
         path = source["path"]
         text = source["content"]
     else:  # an inventory observation
