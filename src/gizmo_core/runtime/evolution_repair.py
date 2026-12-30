@@ -5,8 +5,10 @@ Application is one fenced transaction; original claim versions never disappear.
 """
 import copy
 import jsonschema
+import provenance
 from evolution_evidence import preserve_repair_date
 from evolution import digest, text, locator_span, now, worker_value_checked
+import evolution_approval
 import evolution_batch
 
 MAX_ROUNDS = 2
@@ -40,7 +42,10 @@ def request(engine,state,claim_id,reason,sources=None,candidate_id=None):
     row=state.get('claims',{}).get(claim_id)
     if not row:raise ValueError('Unknown repair claim.')
     claim=engine._latest(row)
-    if claim.get('protected'):raise ValueError('Protected user corrections cannot be automatically repaired.')
+    if evolution_approval.held(claim):raise ValueError('A value the user approved cannot be automatically repaired.')
+    # A worker sees the whole claim, so it must still stand on its own evidence, not only on the repair's.
+    if any(s['availability']!='available' for s in engine._evidence(claim)):
+        raise ValueError("The claim's own evidence is withdrawn or changed; it cannot be repaired.")
     sources=copy.deepcopy(sources if sources is not None else claim['sources'])
     if any(s['availability']!='available' for s in engine._sources(sources)):
         raise ValueError('Repair requires available authorized source evidence.')
@@ -74,8 +79,11 @@ def request(engine,state,claim_id,reason,sources=None,candidate_id=None):
 def current(engine,state,case):
     if fingerprint(engine,state,case['claim_id'],case['sources'])!=case['fingerprint']:
         raise ValueError('Repair claim, entities or source evidence changed; request a new repair.')
-    if engine._latest(state['claims'][case['claim_id']]).get('protected'):
-        raise ValueError('Protected user corrections cannot be overwritten.')
+    claim=engine._latest(state['claims'][case['claim_id']])
+    if evolution_approval.held(claim):
+        raise ValueError('A value the user approved cannot be overwritten by a repair.')
+    if any(s['availability']!='available' for s in engine._evidence(claim)):
+        raise ValueError('Repair claim evidence is unavailable.')
     if any(s['availability']!='available' for s in engine._sources(case['sources'])):
         raise ValueError('Repair source is unavailable.')
     if case['status']=='awaiting_review' and case['proposal']['action']=='replace':
@@ -191,15 +199,18 @@ def accept(engine,state,job,result):
 def rollback(engine,state,repair_id,reason):
     case=state.get('repairs',{}).get(repair_id)
     if not case or case['status']!='applied':raise ValueError('Only an applied repair can be rolled back.')
-    row=state['claims'][case['claim_id']];latest=row['versions'][-1]
-    if latest['version']!=case['applied_version'] or latest.get('repair_id')!=repair_id or latest.get('protected'):
+    row=state['claims'].get(case['claim_id'])
+    if not row:raise ValueError('The repaired claim was retired or erased; reconcile explicitly.')
+    latest=row['versions'][-1]
+    if latest['version']!=case['applied_version'] or latest.get('repair_id')!=repair_id or evolution_approval.held(latest):
         raise ValueError('Later claim writes prevent rollback; reconcile explicitly.')
     previous=copy.deepcopy(row['versions'][-2])
+    if 'value' not in previous:raise ValueError('The version before the repair was erased; reconcile explicitly.')
     scoped(engine,previous['sources'],previous['sources'])
     if any(v['canonical'] is None for v in engine._entity_status(engine._latest({**row,'versions':[previous]})).values()):
         raise ValueError('Previous claim references unavailable entities.')
     previous.update(version=latest['version']+1,recorded_at=now(),rollback_of=repair_id,
-                    rollback_reason=reason)
+                    rollback_reason=reason,writer=provenance.current())
     row['versions'].append(previous);case['status']='rolled_back'
     engine._nominate(state,case['domain'],'Repair rollback requires contract reevaluation.')
     return {'repair_id':repair_id,'claim_id':case['claim_id'],'version':previous['version'],'disposition':'rolled_back'}

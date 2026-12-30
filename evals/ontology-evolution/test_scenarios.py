@@ -14,6 +14,7 @@ sys.path.insert(0, str(RUNTIME))
 from core import Core
 from evolution import Evolution
 import evolution_worker
+from test_evolution import owner_word
 
 spec = importlib.util.spec_from_file_location('ontology_scenarios', HERE / 'scenario.py')
 scenario = importlib.util.module_from_spec(spec); spec.loader.exec_module(scenario)
@@ -98,8 +99,9 @@ class Scenarios(unittest.TestCase):
         self.draft(case,worker)
         candidate=[c for c in reviewer.discover_evolution()['candidates'] if c['status']=='awaiting_review'][0]
         claim=seed['claim_ids'][1]
+        approval=owner_word(Core(workspace,writable=True))
         reviewer.correct_claim(scenario.op(),claim,{'organization':'Quartz Works','role':'reviewer'},
-                               'Explicit fictional user correction',reviewer.discover_evolution()['revision'])
+                               'Explicit fictional user correction',reviewer.discover_evolution()['revision'],**approval)
         with self.assertRaises(ValueError):
             reviewer.review_domain_change(scenario.op(),candidate['candidate_id'],True,'Stale review',reviewer.discover_evolution()['revision'])
         core=Core(workspace,writable=True)
@@ -109,8 +111,10 @@ class Scenarios(unittest.TestCase):
         self.assertEqual([c['claim_id'] for c in visible],[claim])
         corrected=visible[0]
         self.assertEqual(corrected['value']['role'],'reviewer')
-        self.assertEqual(corrected.get('evidence'),[])
-        self.assertNotIn('Fictional source publisher',corrected.get('original_authors',[]))
+        # Only the user's saved words support the corrected value; the earlier source and author stay as history.
+        self.assertEqual([e['source_id'] for e in corrected['evidence']],[approval['approval_sources'][0]['source_id']])
+        self.assertEqual((corrected['approval'],corrected['approved_by']),('explicit',approval['approved_by']))
+        self.assertIn('Fictional source publisher',corrected['original_authors'])
 
     def test_duplicate_nomination_is_one_live_job_and_expired_worker_is_fenced(self):
         case=CASES[0]; workspace,seed,reviewer,_=self.create(case)

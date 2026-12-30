@@ -286,6 +286,14 @@ class Session(unittest.TestCase):
         for path in ("tools/gizmo_feature.py", "tools/gizmo_review.py", "tools/gizmo_fix.py", "tools/privacy_check.py"):
             self.assertEqual(gft.gate_files([path]), [path])
 
+    def test_permission_and_approval_code_stays_held_for_the_builder(self):
+        import gizmo_fix
+        prompt = gft.Builder(root=Path("/nonexistent")).command({"feature": FEATURE})[-1]
+        for path in gr.RISK_SENSITIVE:
+            self.assertIn(path, gft.HELD)
+            self.assertEqual(gizmo_fix.held_files([path]), [path])
+            self.assertIn(f"`{path}`", prompt)
+
     def test_budget_is_separate_from_the_fixer(self):
         import gizmo_fix
         self.assertEqual((gft.DAILY_CAP, gizmo_fix.DAILY_CAP), (1, 8))

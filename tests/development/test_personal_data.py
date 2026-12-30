@@ -75,8 +75,11 @@ class WithdrawalTests(Workspace):
         self.assertEqual([(m["source_id"], m["status"]) for m in exact], [(source, "withdrawn")])
         self.assertNotIn("content", exact[0])
         self.assertEqual(fresh.get_context("zephyrine", "inputs")["matches"], [])
+        # A task on the withdrawn input is listed as affected, its title withheld (withdrawn_support).
         pinned, = fresh.get_context(task["result"]["task_id"], "tasks")["matches"]
-        self.assertEqual(pinned["evidence"], {"withdrawn": True})
+        self.assertEqual((pinned["affected_by_withdrawal"], pinned["content_withheld"], pinned["support"]["status"]),
+                         (True, True, "support_withdrawn"))
+        self.assertNotIn("Follow up", str(pinned))
 
         retry = self.core.capture_input(**args)
         self.assertEqual(retry["result"]["status"], "withdrawn")
@@ -163,6 +166,17 @@ class CommitmentTests(Workspace):
         dated = self.core.capture_task("p5", source, rev, "Plumber", self.rev(), locator="[00:30]",
                                        due_date="2026-12-05", due_evidence="by 2026-12-05")
         self.assertEqual(dated["result"]["due_date"], "2026-12-05")
+
+    def test_evidence_matches_despite_typographic_punctuation(self):
+        # Apps retype curly quotes and dashes as plain ones; the words are still the source's.
+        _, receipt = self.capture("typed", content="[00:10] Speaker A: It’s due Dec 5–6 — “firm”.\n")
+        source, rev = receipt["result"]["source_id"], receipt["revision"]
+        dated = self.core.capture_task("t1", source, rev, "Hand in", self.rev(), due_date="2026-12-05",
+                                       due_evidence="It's due Dec 5-6 - \"firm\"")
+        self.assertEqual(dated["result"]["due_evidence"], "It's due Dec 5-6 - \"firm\"")
+        with self.assertRaisesRegex(ValueError, "does not appear"):
+            self.core.capture_task("t2", source, rev, "Hand in", self.rev(), locator="[00:10]",
+                                   due_date="2026-12-05", due_evidence="It's due Dec 7")
 
 
 class DecisionTests(Workspace):
@@ -333,7 +347,8 @@ class CorrectionTests(Workspace):
         entity = self.core.capture_entity("e1", "Maple Lane", [self.source], self.rev(), kind="place")
         handle = entity["result"]["entity_id"]
         for record_id, tool in ((task["result"]["task_id"], "update_task"), (handle, "correct_entity"),
-                                (self.source, "version_of_source_id"), ("no-such-record", "get_context")):
+                                (self.source, "version_of_source_id"), ("cl-" + "0" * 24, "update_claim"),
+                                ("no-such-record", "get_context")):
             with self.assertRaisesRegex(ValueError, tool):
                 self.core.correct_record("c9", record_id, "Fix", self.rev(), text="Other")
 

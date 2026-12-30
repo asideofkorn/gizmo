@@ -215,7 +215,7 @@ def run(args):
                   finished_at=datetime.now(timezone.utc).isoformat(),
                   dispatches_this_run=dispatch.dispatches_in_run(Path(config['worker_ledger']), run_id),
                   status='completed' if code == 0 and summary['model_pin_honoured'] else 'failed')
-    if not summary['model_pin_honoured']:
+    if summary['model_pin_honoured'] is False:
         record['violation'] = 'reported model differs from the pin'
     (folder / 'run.json').write_text(json.dumps(record, indent=2) + '\n')
     log(runs, {k: record.get(k) for k in ('run_id', 'started_at', 'status', 'exit_code', 'model_pin_honoured',

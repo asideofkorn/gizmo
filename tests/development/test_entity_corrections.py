@@ -4,6 +4,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 import unittest
 
+import fixtures
 from core import Core
 
 
@@ -74,8 +75,10 @@ class RenameTests(Base):
 
     def test_a_merged_handles_wrong_names_can_be_removed(self):
         right = self.entity("op-right", "Parcel Locker, Elm St", kind="place", distinct_from=[self.wrong])
+        yes = fixtures.approval(self.core)
         self.core.confirm_identity(operation_id="op-merge", expected_revision=self.rev(), basis="the user said so",
-                                   answers=[{"entity_id": right, "other_id": self.wrong, "answer": "same"}])
+                                   answers=[{"entity_id": right, "other_id": self.wrong, "answer": "same"}],
+                                   **yes)
         merged = self.core.get_context(right, domain="entities")["matches"][0]
         self.assertIn("Parcel Locker at Fixture Grocer", merged["aliases"])
         # The old ID stands for the merged handle, so either ID can be corrected.
@@ -114,6 +117,7 @@ class RetireTests(Base):
             relations=[{"from": self.wrong, "type": "located in", "to": self.grocer}], expected_revision=self.rev())
 
     def test_retire_hides_the_handle_lists_linked_records_and_restores(self):
+        yes = fixtures.approval(self.core)
         result = self.correct("op-r1", self.wrong, status="retired", reason="Created by mistake.")["result"]
         self.assertEqual(result["status"], "retired")
         self.assertEqual(result["linked_records"], ["op-obs"])
@@ -127,7 +131,7 @@ class RetireTests(Base):
         with self.assertRaisesRegex(ValueError, "was retired"):
             self.correct("op-r2", self.wrong, label="Something")
         with self.assertRaisesRegex(ValueError, "was retired"):
-            self.core.confirm_identity(operation_id="op-merge", expected_revision=self.rev(),
+            self.core.confirm_identity(operation_id="op-merge", **yes, expected_revision=self.rev(),
                                        answers=[{"entity_id": self.grocer, "other_id": self.wrong, "answer": "same"}])
         restored = self.correct("op-r3", self.wrong, status="active", label="Parcel Locker, Elm St")["result"]
         self.assertEqual((restored["status"], restored["label"]), ("active", "Parcel Locker, Elm St"))

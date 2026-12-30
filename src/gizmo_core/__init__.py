@@ -25,6 +25,11 @@ def load(name):
 
 def gateway():
     """gizmo-core: stdio MCP server and CLI over the same capabilities."""
+    # `gizmo-core quickstart` needs no existing workspace, so it is routed before the gateway's parser,
+    # which requires --workspace.
+    if sys.argv[1:2] == ["quickstart"]:
+        load("quickstart").main(sys.argv[2:])
+        return
     load("gateway").main()
 
 
@@ -46,6 +51,11 @@ def seed():
 def guidance():
     """gizmo-core-guidance: install the routing instruction in a client project."""
     load("client_guidance").main()
+
+
+def watch():
+    """gizmo-core-watch: alert on unexpected remote access from serve-http's audit log."""
+    load("remote_watch").main()
 
 
 def postgres():

@@ -27,7 +27,7 @@ def _reference_line(line):
 
 
 def original(row):
-    """The receipt (MIME type, SHA-256, size) of the original bytes an input keeps: an image or a document."""
+    """The receipt (MIME type, SHA-256, size) of the original bytes an input keeps: an image, a document or a video."""
     return row.get("original_image") or row.get("original_file")
 
 
@@ -49,9 +49,11 @@ def input_body(state, row):
     return body.decode("utf-8")
 
 
-def describe(row, content, requested=None):
+def describe(row, content, requested=None, state=None):
     actual = kind(row, content)
-    result = {**row, "capture_kind": actual}
+    import source_trust
+    result = {**{k: v for k, v in row.items() if k not in ("trust", "trust_recorded", "provenance", "trust_raises")},
+              "capture_kind": actual, **source_trust.shown(row, state)}
     if requested is not None:
         result["requested_capture"] = requested
         result["satisfies_requested_capture"] = actual == requested

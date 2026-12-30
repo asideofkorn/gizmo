@@ -13,6 +13,7 @@ from unittest.mock import patch
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 import experiment
+from test_evolution import legacy_correction
 import graph_adapter
 import source_adapter
 
@@ -212,7 +213,9 @@ class GraphTests(unittest.TestCase):
         engine = self.candidate
         designer = next(r for r in self.rows(engine) if r['value']['role'] == 'designer')
         value = {**designer['value'], 'role': 'researcher'}
-        engine.correct_claim('user-correction', designer['claim_id'], value, 'Explicit fictional user correction', engine.discover_evolution()['revision'])
+        # This harness reads sources from a frozen archive, not saved inputs, so it can't cite the user's words:
+        # use a correction stored as before approval levels, which must keep its protection.
+        legacy_correction(engine, 'user-correction', designer['claim_id'], value, 'Explicit fictional user correction')
         # Drive an actual leased schema change through deterministic injected output.
         engine.capture_claim('new-fact', 'people', designer['subject'], 'note', 'Fictional note', [self.bound(4)], engine.discover_evolution()['revision'])
         contract = copy.deepcopy(PEOPLE_SEED)

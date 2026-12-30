@@ -16,11 +16,11 @@ class RecipeOperationTests(Base):
         self.core = Core(self.root, writable=True, can_execute=True)
         source = self.capture_recipe()["result"]["source_id"]
         proposal = self.propose("op-create", source)
-        self.core.execute_operation("op-create-x", "op-create", proposal["revision"], True)
+        self.core.execute_operation("op-create-x", "op-create", proposal["revision"], True, **self.yes)
 
     def run_op(self, op, action, arguments):
         proposal = self.core.propose_operation(op, action, arguments, self.rev())
-        done = self.core.execute_operation(op + "-x", op, proposal["revision"], True)
+        done = self.core.execute_operation(op + "-x", op, proposal["revision"], True, **self.yes)
         return proposal["result"]["preview"], done
 
     def recipe(self):

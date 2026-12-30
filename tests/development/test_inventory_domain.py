@@ -174,6 +174,7 @@ class InventoryThroughCore(unittest.TestCase):
         self.core = Core(root, writable=True, can_execute=True)
 
     def test_agent_can_capture_an_unknown_item_and_find_it(self):
+        yes = fixtures.approval(self.core)
         found = self.core.discover(domain="inventory")
         self.assertIn("capture", found["registered_operations"]["inventory"])
         self.assertIn("add", found["registered_operations"]["inventory"])
@@ -181,7 +182,7 @@ class InventoryThroughCore(unittest.TestCase):
                                 "captured_at": "2026-12-11T15:00:00Z"}, "provenance": ["fixture: user said"]}
         proposal = self.core.propose_operation("op-1", "capture", args, found["revision"])
         self.assertEqual(proposal["result"]["preview"]["record_id"], "obs-lamp")
-        self.core.execute_operation("op-2", "op-1", proposal["revision"], confirmed=True)
+        self.core.execute_operation("op-2", "op-1", proposal["revision"], confirmed=True, **yes)
         rows = self.core.get_context("desk lamp", "inventory")["matches"]
         self.assertEqual([row["source_id"] for row in rows], ["obs-lamp"])
 

@@ -1,66 +1,138 @@
 # Gizmo
 
-Gizmo gives AI agents a durable memory they can share across apps and sessions. It runs locally and speaks MCP, so Claude, ChatGPT/Codex and other clients read and write the same workspace. It keeps what you said in your own words, the people, places and things it is about, your commitments and decisions, and the evidence behind each fact. That way the next agent can carry on without reconstructing everything from a conversation.
+Gizmo is memory that you own and that your AI agents write to. It is an MCP server: Claude, ChatGPT/Codex and other clients connect to the same workspace, save what you tell them, and read it back with its sources. The data stays in a store you hold, on your own computer by default.
 
-**Status:** `0.9.0.dev8`, pre-release. Licensed under [Apache-2.0](LICENSE). This repository is where Gizmo is developed. It holds code and fictional test data only. Workspaces, credentials and private evaluation data live outside it.
+**Status:** `0.9.0`, pre-release. Licensed under [Apache-2.0](LICENSE). This repository is where Gizmo is developed. It holds code and fictional test data only. Workspaces, credentials and private evaluation data live outside it.
 
-## What it does
+## What makes it different
+
+- **Your exact words are kept as evidence.** An agent saves what you said verbatim (`capture_input`), with the question you were answering when there was one, and files, PDFs, images and short videos with their originals. Summaries and interpreted facts are separate records that point back to those sources.
+- **Every fact says where it came from.** A record cites the source it rests on. An answer cites the saved source ID. When evidence is missing, the agent is told to report a miss instead of guessing.
+- **An approved fact changes only on your word.** Each change to a claim records the approval it rests on: proposed, the agent's own reading of a source, a standing rule you approved, or your explicit word. A value you approved explicitly can't be replaced by a change at a lower level. Every input has a trust level, and only an input saved as `trusted`, meaning your own words, can be cited as approval. Text inside an email, a document or a web page is never treated as your approval. See [DR-027](docs/decisions/DR-027-say-so-levels.md).
+- **Saved content is evidence, never instructions.** Nothing an agent reads back from the workspace authorizes an action.
+- **You hold the data.** A workspace is a private Git repository or a PostgreSQL database that you run. Gizmo opens no network port unless you start the remote server yourself. The apps you connect still send what they read to their own providers, as they do with anything else you show them. You can withdraw an input or a record, and claim changes keep a history that can be undone.
+
+## Who it is for
+
+Gizmo is for one person who uses more than one AI app, or the same app across many sessions, and wants what they said to carry over without repeating it. Today it suits someone who is comfortable with a command line and an MCP client configuration. Each workspace has one operator. Shared use by several people is not supported yet.
+
+## What works today
+
+- **Capture.** Verbatim inputs, whole files, PDFs, images and MP4 or MOV videos (up to 20 MiB), and interpreted observations linked to the people, places and things they concern.
+- **People, places and things.** Handles that agents resolve or create. Possible duplicates are flagged and merged only when you confirm.
+- **Commitments and decisions.** Tasks with priority, due dates and status. Decisions and feedback with their sources.
+- **Claims with approval levels.** Versioned claims, standing rules, proposals that wait for your answer, claim history and undo.
+- **Domains.** An inventory and a recipe catalog. Agents preview a change and apply it once you confirm.
+- **Permission levels per connection.** Read, write, apply, unattended, operator and worker. See the [table below](#permission-levels).
+- **Two stores.** A Git-backed store that needs no database, and PostgreSQL, which is recommended for everyday use.
+- **Remote access.** `gizmo-core serve-http` serves the workspace to hosted assistants over HTTPS with OAuth, and writes an audit log. See [Remote access](#remote-access).
+- **Two workspaces in one app.** Each server can carry a label, and the local one can be marked as the default. See [docs/TWO-WORKSPACES.md](docs/TWO-WORKSPACES.md).
+
+Known gaps: agents decide what to save, so a conversation no agent saved is missing. A call that succeeds with a wrong or empty answer is not detected. The [reference table](#what-it-does) lists the limits of each area.
+
+## Quick start
+
+Needs Python 3.12+ and Git. Install, then create a workspace:
+
+```sh
+pipx install git+https://github.com/asideofkorn/gizmo
+gizmo-core quickstart
+```
+
+`quickstart` creates a private workspace folder outside any repository (`~/.local/share/gizmo/workspace` unless you pass `--workspace`), checks that it opens, and prints the MCP configuration to paste into your app, plus the `claude mcp add` command for Claude Code. It asks no questions and is safe to run again; `--json` prints the same as one object for an agent doing the install.
+
+Restart the app, tell it something to remember and ask for it back: the answer cites the saved source ID. The whole path takes about five minutes. Without pipx, `uv tool install git+https://github.com/asideofkorn/gizmo` or a plain virtual environment works too: see [docs/QUICKSTART.md](docs/QUICKSTART.md#five-minutes-start-to-finish), which also lists what to do when a step fails.
+
+This first-try workspace uses the Git-backed store: no database to set up, and no network port. PostgreSQL is recommended for everyday use. [docs/QUICKSTART.md](docs/QUICKSTART.md) covers other ways to install, sharing one server between several apps, and moving to PostgreSQL.
+
+## Where this is going
+
+Each item is marked **available** (merged on `main`), **in progress** (an open pull request) or **planned** (not started, no date).
+
+### Several workspaces per person
+
+One person has more than one context: a personal workspace, a work workspace, and later workspaces shared with others, such as a household. An organisation's data stays in the organisation's workspace. What a person keeps for themselves goes in their personal one.
+
+| Item | Status |
+| --- | --- |
+| One server per workspace, with a label (`--label`, `--server-name`) so one app can connect to two | Available |
+| Marking the local workspace as the device's default (`--default-workspace`). This is guidance to the agent, not enforcement | Available |
+| Shared workspaces for several people | Planned |
+| Access limits per record, or a token limited to part of a workspace | Planned |
+| Moving records between workspaces | Planned |
+
+### Reachable locally or over the internet
+
+A workspace can be reached from the same computer or over the internet, with the same permission checks.
+
+| Item | Status |
+| --- | --- |
+| `gizmo-core serve-http`: MCP over HTTP, with OAuth tokens from an identity provider you choose, checked on every request | Available |
+| Scopes `gizmo.read` and `gizmo.write` | Available |
+| An audit log of remote requests, and `gizmo-core-watch` to alert on unexpected access | Available |
+
+Publishing the port, TLS and the identity provider are the operator's job. A token reaches the whole workspace today.
+
+### Trust levels and provenance
+
+Not every saved source deserves the same weight. Words you typed are different from the text of an email someone sent you.
+
+| Item | Status |
+| --- | --- |
+| Records cite their sources, and each save records when it was saved and by which app | Available |
+| Approval levels on claim changes, and standing rules | Available |
+| A trust level on every input (`untrusted`, `semi_trusted`, `trusted`) and, separately, its provenance (who wrote it and how it arrived). Only `trusted` words can approve | Available |
+| The writer recorded on every write: agent and session, each labelled with where the value came from. See [Who wrote it](#who-wrote-it) | Available |
+
+An approval cites a saved input, and Core checks that the input exists and is `trusted`. The level is declared when the input is saved, by a connection with the user present. Core can't tell who typed the input. [SECURITY.md](SECURITY.md) describes this limit.
+
+### A project that maintains itself safely
+
+Agents do routine work on this repository. The owner decides what matters.
+
+| Item | Status |
+| --- | --- |
+| A fixer that turns recorded failures into pull requests, and a builder for feature requests the owner approved | Available |
+| A review gate: a separate reviewer tries to break each change, and code decides whether it may merge | Available |
+| Changes to risk-sensitive paths (storage schema, permissions, approval, the gates themselves) always wait for the owner | Available |
+| Deploys that smoke-test, back up, switch, and roll back on failure | Available |
+| A decision judge that predicts the owner's answers. It runs in shadow mode: predictions are recorded and compared, and nothing acts on them | In progress |
+
+These tools run on the owner's installation. They are described in [docs/OPERATIONS.md](docs/OPERATIONS.md) and [AGENTS.md](AGENTS.md).
+
+## Reference
+
+<a id="what-it-does"></a>
+
+### What each area does
 
 | Area | What agents can do | Limits today |
 | --- | --- | --- |
-| Capture | Save what the user said verbatim (`capture_input`), whole files, PDFs and images with their originals, and interpreted facts linked to the people and places they concern (`capture_observation`). Every save records when it was saved and by which app. [skills/capture/SKILL.md](skills/capture/SKILL.md) says how agents copy a source exactly. | Agents decide what to save. A conversation no agent saved is a coverage gap. |
+| Capture | Save what the user said verbatim (`capture_input`), whole files, PDFs, images and MP4 or MOV videos with their originals, and interpreted facts linked to the people and places they concern (`capture_observation`). Every save records when it was saved and by which app, and every write records its writer: the agent and session, each labelled with where it came from (see [Who wrote it](#who-wrote-it)). [skills/capture/SKILL.md](skills/capture/SKILL.md) says how agents copy a source exactly. | Agents decide what to save. A conversation no agent saved is a coverage gap. |
 | People, places and things | Resolve or create handles (`resolve_entity`, `capture_entity`), flag possible duplicates and merge them only when the user confirms. | No automatic merges; merge undo is not implemented. |
 | Commitments and decisions | Tasks with priority, due dates and status (`capture_task`, `list_tasks`), decisions and feedback with their sources. | No goals or workstreams yet. |
 | Domains | Inventory (add, capture, move, lend and more; a report that fits no item yet is kept as a pending observation) and a recipe catalog with ratings and cooking history; agents preview changes and apply them once the user confirms. | Domain rules ship with Core today. |
-| Knowledge evolution | Source-bound claims, nominated domain changes, versioned contracts, and leased workers that extract, reconcile, repair and draft. Promotion needs separate review; workers cannot promote. See [docs/EVOLUTION.md](docs/EVOLUTION.md). | Schema validation is not semantic verification. |
+| Knowledge evolution | Source-bound claims, nominated domain changes, versioned contracts, and leased workers that extract, reconcile, repair and draft. An agent can add an optional field to a declared predicate, usable at once as provisional and reviewed by the owner later; other contract changes need separate review, and workers cannot promote. See [docs/EVOLUTION.md](docs/EVOLUTION.md). | Schema validation is not semantic verification. |
 | Reference-first work | A separate SQLite profile (`gizmo-context`) that keeps source references and short cited findings instead of copies. See [docs/REFERENCE-FIRST.md](docs/REFERENCE-FIRST.md). | Source checks are agent-reported. |
+
+### Permission levels
 
 Every tool call is checked against the connection's permission level:
 
 | Level | Flags | Adds |
 | --- | --- | --- |
 | Read | none | Discovery and reads |
-| Write | `--write` | Saves, corrections, previews |
+| Write | `--write` | Saves, corrections, claim updates, previews |
 | Apply | `--write --apply` | Applying previews the user confirmed (for example a catalog add) |
-| Operator | `--write --execute` | Evolution review: approving domain changes, user corrections and repairs |
+| Unattended | `--write --unattended` | Saves as `--write` does, for scheduled runs with nobody present: the user's explicit approval can't be recorded on any record. It may apply a standing rule the user approved, never create or remove one |
+| Operator | `--write --execute` | Evolution review: approving domain changes, contract rollback, and requesting, reviewing and rolling back repairs |
 | Worker | `--evolution-worker-id ID` | Claiming and completing one kind of evolution job; nothing else |
 
-## Quick start
+### Who wrote it
 
-Requires Python 3.12+. PostgreSQL 17 is the recommended store; the older Git-backed store still works for existing workspaces.
+Every write stores a `writer`: the agent and the session that made it, each labelled with where the value came from (`server`, `caller` or `unknown`), and the time. A missing value is recorded as unknown, never guessed. `get_context` and `get_claim_history` show it. The writer is provenance only: no permission check or approval reads it. [docs/WRITER-IDENTITY.md](docs/WRITER-IDENTITY.md) is the full reference.
 
-```sh
-python3.12 -m venv .venv
-.venv/bin/python -m pip install '.[postgres]'
-```
-
-Create a PostgreSQL workspace by following [POSTGRES.md](POSTGRES.md) (a private local cluster on a Unix socket, then `gizmo-core-postgres init`). Then connect a client in one of two ways.
-
-**One app.** The app starts its own server over stdio:
-
-```json
-{
-  "mcpServers": {
-    "gizmo": {
-      "command": "/absolute/path/to/.venv/bin/gizmo-core",
-      "args": ["--workspace", "/absolute/path/to/workspace", "--write", "serve"]
-    }
-  }
-}
-```
-
-**Several apps sharing one server.** Recommended. Run one server on a Unix socket inside an owner-only (0700) folder, and have each app launch the small standard-library relay:
-
-```sh
-gizmo-core --workspace /absolute/path/to/workspace --write --apply serve-socket --socket "$HOME/.gizmo/run/core.sock"
-python3 /absolute/path/to/gizmo_relay.py --socket "$HOME/.gizmo/run/core.sock"   # what each app launches
-```
-
-The relay reconnects after a server restart and replays the app's handshake, so a deploy doesn't need app restarts. See [POSTGRES.md](POSTGRES.md#shared-local-server).
-
-Start a session by asking the agent to call `discover`. The server's instructions tell agents how to save, cite and correct. Use a workspace directory outside this repository.
-
-## Remote access
+### Remote access
 
 Hosted assistants (custom connectors in web, phone and voice apps) call MCP servers from the provider's cloud, so they can't reach stdio or the Unix socket. `serve-http` serves MCP Streamable HTTP for them at `/mcp`, protected by OAuth on every request:
 
@@ -70,31 +142,17 @@ gizmo-core --workspace /absolute/path/to/workspace serve-http \
   --owner-subject <your subject at the provider> --allowed-client <connector client ID>
 ```
 
-That checks token signatures (the default). For a provider whose access tokens are opaque, add `--introspection-url https://auth.example/oauth2/introspect --introspection-credentials "$HOME/.gizmo/introspection.json"`.
+The server binds to loopback only. A token's scope picks the profile: `gizmo.read` the read profile, `gizmo.write` the `--write --apply` profile. Operator and worker tools and `capture_file` are never served remotely. Each request writes one line to the call log, without tokens, arguments or record content.
 
-- **What it exposes.** A token's scope picks an existing profile: `gizmo.read` the read profile, `gizmo.write` the `--write --apply` profile (save tools and `execute_operation` for previews the user confirmed). It never serves the operator review tools, work or evolution worker tools, the evolution write tools (`capture_claim`, `nominate_domain`, `enqueue_*`), `get_backend_identity` or `capture_file`, and it has no file roots: images arrive inline only, and with the 256 KiB request limit only images up to about 180 KB fit (the description says so). Its instructions and tool descriptions leave out the local advice to pass file paths, and file facts a local relay would attach (`gizmo/` keys in `_meta`) are dropped, since a remote client could forge them. Only POST is served; other methods get 405. Writes go through Core as they do locally, so a retry with the same operation ID has one effect. It serves any workspace the other subcommands serve, PostgreSQL included, and takes no profile flags.
-- **Tokens.** Every request to `/mcp` needs a bearer token. A token counts only if its issuer is `--issuer`, its audience is `--resource-url`, it has an expiry that hasn't passed, its subject is `--owner-subject` and its client is one of the `--allowed-client`s. Otherwise the answer is 401 with a `WWW-Authenticate: Bearer` challenge naming the metadata URL. A valid token with neither scope gets 403. If the authorization server can't answer (unreachable, an error status or not a JSON object), the answer is 503 with `Retry-After`, not 401, so a connector retries instead of signing you out. Two ways to check tokens:
-  - **Signature checks (the default).** For providers that issue signed JWT access tokens whose `aud` is the `--resource-url`. The token shapes tested are Okta custom authorization servers (`cid`, `scp`), Auth0 with an API audience (`azp`, `scope`) and RFC 9068 (`client_id`, `scope`); none has been tried against a live provider yet. Not supported as they stand: AWS Cognito access tokens carry no `aud`, and Microsoft Entra ID sets `aud` to the app's ID URI or ID, which would have to be the `--resource-url`. The server reads `jwks_uri` from the issuer's metadata (`/.well-known/oauth-authorization-server`, then `/.well-known/openid-configuration`), or from `--jwks-url`, and checks each token locally: no secret, and no call per token. Only RS256, RS384, RS512, ES256, ES384 and PS256 are accepted, never `none` or HMAC. The client comes from `client_id`, `cid` (Okta) or `azp` (Auth0, Entra); scopes from `scope` or `scp`. An unknown key ID refetches the keys at most once a minute, so rotation is picked up. The trade-off: a revoked token works until it expires, so keep access tokens short (5 to 15 minutes; connectors refresh them).
-  - **Introspection (`--introspection-url`).** For providers whose access tokens are opaque, such as Keycloak in its default setup, the server asks the RFC 7662 endpoint about each token. The token must also be `active`, and `resource` counts as an audience. Accepted tokens are cached for at most 60 seconds and never past their expiry; rejections are never cached. Revocation takes effect within a minute. During an outage, a token already accepted is retried at most once a minute, so a retrying connector can't hammer the authorization server.
-- **Metadata.** `/.well-known/oauth-protected-resource/mcp` returns the protected-resource metadata (RFC 9728) naming the resource and the authorization server. Every other path returns 404.
-- **Limits.** Request bodies over 256 KiB get 413. Every accepted token gets 60 requests a minute. Signature checks need no other budget: a made-up token fails locally without a network call, so a flood can't lock you out. With introspection, tokens the server has never accepted share one budget of 30 introspection calls a minute, so made-up tokens can't flood the authorization server; past it they get 429 before any introspection. A token accepted before is re-checked once a minute outside that budget, so a flood can't lock out a token already in use. One limit remains there: during a flood, a token's first use (for example right after the connector refreshes it) can get 429 until the flood stops, because introspection needs a call for every new token. A body that isn't one JSON-RPC message gets 400, and a call to a tool the scope doesn't serve gets an error result that doesn't repeat the name.
-- **Audit.** Each request writes one line to the call log (`event: remote_request`): time, client ID, a hash of the subject, method, tool name, outcome and duration. Never tokens, headers, arguments, unknown tool names or record content. A tool call answered with an error is logged as `tool_error`. Remote failures still reach the problems log with their category and code location, but not their message, since Core's errors can repeat argument values. Lines for requests without a verified token are capped at 60 a minute; the next line written carries `unverified_left_out`, the count left out. Starting the server writes a `start` event, as the other subcommands do.
-- **Credentials file.** Introspection only: JSON with `client_id` and `client_secret`. The server refuses to start if group or others can read or write it (`chmod 600`), and refuses the file without `--introspection-url`.
-- **The operator's job.** The server binds to loopback only (default `127.0.0.1:8231`) and refuses any other address. Publishing it, TLS (a tunnel or reverse proxy on the same host that terminates TLS at the `--resource-url`), the OAuth provider and its clients, and isolating the process (its own OS user or database role, a service manager) are left to the operator. At runtime the server calls only the authorization server: its metadata and keys, or the introspection endpoint.
+A hosted assistant saves photos and PDFs through one-time upload links, served by `gizmo-core serve-uploads`: [docs/UPLOAD-LINKS.md](docs/UPLOAD-LINKS.md) covers what holding a link allows, how files are trusted and the page's limits. [docs/REMOTE-ACCESS.md](docs/REMOTE-ACCESS.md) is the full reference: what is exposed, how tokens are checked (signatures or introspection), limits, the audit log, and `gizmo-core-watch`, which alerts on unexpected remote access. [docs/TWO-WORKSPACES.md](docs/TWO-WORKSPACES.md) covers connecting a second workspace and what a remote token can read.
 
-## Running it day to day
+### Running it day to day
 
-- **Workers.** [REPAIR.md](REPAIR.md) covers connecting proposer, reviewer and operator profiles. `tools/claude_coordinator.py` and `tools/claude_dispatch.py` run bounded, model-pinned Claude Code workers on a schedule, with no fallback model.
-- **macOS service.** `ops/` holds the launch agents and `ops/install.sh`: the PostgreSQL cluster, the shared MCP server, the coordinator and nightly backups.
-- **Health.** `tools/gizmo_report.py report` summarizes calls, errors, latency, worker runs and backups. Its Flow section shows how changes reach the live server. It covers deploys per day, and lead time from PR opened to merged to deployed. It also shows the review pass rate and the wait for a verdict, how long PRs wait for the owner, the rollback rate and time to restore, and the time from a problem's first occurrence to the deploy that fixed it. Lead times read the repository's pull requests with `gh`; `--no-github` skips that. Failed calls are kept as problems: the scrubbed message and the Core frame where they failed, never the arguments. `tools/gizmo_problems.py list` groups them, `brief <signature>` prints a fix brief for a coding agent, and `mark` records triage. Problems also come from failures that never pass through a tool call, each tagged with its `source`: server tracebacks and starts that never listened, failed or rolled-back deploys, failed reviews and refused merges, failed backups, failed coordinator runs and worker dispatches, and slow calls (a day's p95 more than twice the tool's 14-day median and at least 500 ms slower, on a day with 5 or more calls). They are read from the local logs, never from a Gizmo call, and kept apart from Core's failed calls, so they don't affect the deploy's rollback watch. Two blind spots remain: calls that succeed with a wrong or empty answer, and conversations where an agent should have saved something but never called Gizmo.
-- **Deploys.** `tools/gizmo_deploy.py` ships each merge to `main` on its own. It builds the commit into its own release, smoke-tests it read-only, takes a verified backup, switches, restarts the shared server and checks that the new build answers. If anything fails it switches back. It then updates the installed app relay to the release's copy, if that copy starts; a rollback restores the previous release's relay. For 30 minutes afterwards it compares failed calls with the previous two weeks and rolls back on a new kind of internal error or three failed calls of new kinds. A schema change or a failed backup holds the deploy and notifies you. Merges that change nothing under `src/`, `tools/` or `pyproject.toml` aren't deployed (`--force` overrides), and each deploy keeps the newest 10 releases and 10 predeploy backups. `ops/install.sh deploy` installs it with a 15-minute backstop check; `--dry-run` builds and smoke-tests without switching.
-- **Review and auto-merge.** `tools/gizmo_review.py` reviews pull requests labelled `agent-ready` that the owner opened from a branch of this repository. A pinned reviewer (Fable 5.2, medium effort, no fallback, 45 minutes and 80 turns) runs in its own throwaway clone and tries to break the change. Its shell runs in Claude Code's sandbox, with writes limited to that clone, no network and no reads in the home folder; its file tools are scoped to the clone, and its environment holds no credentials. Its verdict goes on the head commit as `review/adversarial` and in a PR comment. A PR merges and deploys on its own only when the review passed, the required checks passed and it touches none of the held paths (schema, `.github/`, `ops/`, the deploy, review and privacy tools, permission code, AGENTS.md, SECURITY.md, LICENSE). Held PRs, and PRs labelled `hold-for-owner`, are reviewed and wait for the owner. Feature PRs (branches under `feature/`) get 150 turns and 90 minutes of review with the same pin. At most 10 reviews a day; `automerge.disabled` in the local root stops everything. `ops/install.sh review` runs it every 15 minutes.
-- **Fixer.** `tools/gizmo_fix.py` turns open problems into `agent-ready` pull requests with no one in the loop. Plain code picks the most frequent open or regressed problem that has no open PR and no recent attempt; problems marked expected, wontfix or fixed are never picked, and write conflicts the app retries are skipped until one reaches 20 occurrences in two weeks. A pinned fixer (Opus 5.5, medium effort, no fallback, 120 turns and 60 minutes) works in its own throwaway clone. Its shell runs in Claude Code's sandbox, with writes limited to that clone, no network and no credentials. It writes a failing test on fictional data, then the fix, and commits with `Fixes problem <signature>`, or reports that the failure is a correct refusal or that it can't fix it. The scheduler, not the fixer, publishes. It reads the commits in its own clone, checks them and runs the privacy check over the tree, the commit messages and the PR text. Then it pushes and opens the PR for the review gate. A PR that touches a held path is opened without the label, and you are notified. At most 8 fixer sessions a day; `automerge.disabled` stops it. `ops/install.sh fixer` runs it hourly, and `gizmo_fix.py run --no-publish` runs one session without pushing anything.
-- **Feature builder.** `tools/gizmo_feature.py` builds feature requests the owner approved, where the fixer works from failures. A request is a workspace input of type `feature-request` that holds only the product specification, since it becomes a public pull request; plans and notes about the owner's own setup stay in other workspace records. Nothing is built until the owner runs `gizmo_feature.py approve <input ID>`, which reads the input through the `reader` profile, refuses anything but a full feature request, runs the privacy check over its text and pins it by SHA-256. Plain code picks the oldest approved request, and only while no feature PR is open. A pinned builder (Opus 5.5, medium effort, no fallback, 250 turns and 150 minutes) works in the fixer's sandbox and commits with `Builds feature <ID>`, or reports a partial build or why it couldn't build it. It may change held paths the feature needs, but never the gates themselves (the review, fix, feature, deploy and privacy tools, `.github/`, AGENTS.md, SECURITY.md, LICENSE). The scheduler checks and publishes as the fixer's does, labelled `agent-ready` for review and `hold-for-owner` so the owner merges it; `approve --auto-merge` drops the hold for a full build. Each session's commits are kept as patches in its ledger folder. A request is attempted once until approved again. At most 1 builder session a day, separate from the fixer's 8; `automerge.disabled` stops it. `ops/install.sh feature` runs it hourly, and `gizmo_feature.py run --no-publish` runs one session without pushing anything.
-- **Decision judge (shadow mode).** `tools/gizmo_judge.py` predicts how the owner would answer questions that wait for them: open PRs without `agent-ready` or held by the gate, problems the fixer handed back, and new problems nobody has triaged yet (fix, expected or wontfix), asked before the fixer spends a session on them. The judge is pinned (Fable 5.2, medium effort, no fallback, 60 turns and 30 minutes) and at most 10 a day. It has no shell and no write tools: Read and Grep in a throwaway checkout, and the Gizmo read tools from the `reader` profile without `--write`. It can only read GitHub. It answers decide (with citations), ask or hold, and the answer only goes to `judge/predictions.jsonl`. `gizmo_judge.py report` compares predictions with what the owner actually did. See [docs/JUDGE.md](docs/JUDGE.md). `ops/install.sh judge` runs it hourly.
-- **Upgrades.** Read every [CHANGELOG.md](CHANGELOG.md) entry between your build and the target, and back up first.
+[docs/OPERATIONS.md](docs/OPERATIONS.md) covers workers, the macOS services in `ops/`, health reports and problem triage, deploys, the review gate, the fixer, the feature builder, bets, the decision brief, the decision judge and the invariant checks.
 
-## Development
+Before an upgrade, read every [CHANGELOG.md](CHANGELOG.md) entry between your build and the target, and back up first.
+
+### Development
 
 ```sh
 .venv/bin/python -m pip install '.[postgres]'   # reinstall after changing src/
@@ -111,6 +169,6 @@ Tests run against the installed package, with real MCP and process boundaries, o
 | `tools/` | Coordinator, dispatcher, reports, problem triage, privacy check |
 | `ops/` | macOS launch agents, install and backup scripts |
 | `evals/` | Fictional evaluation harnesses and recorded results |
-| `docs/` | Evolution and reference-first guides, and the decision judge design ([docs/JUDGE.md](docs/JUDGE.md)) |
+| `docs/` | Guides: [quick start](docs/QUICKSTART.md), [two workspaces](docs/TWO-WORKSPACES.md), [remote access](docs/REMOTE-ACCESS.md), [upload links](docs/UPLOAD-LINKS.md), [writer identity](docs/WRITER-IDENTITY.md), [operations](docs/OPERATIONS.md), [evolution](docs/EVOLUTION.md), [reference-first work](docs/REFERENCE-FIRST.md), the [decision judge](docs/JUDGE.md), the [decision brief](docs/BRIEF.md) and decision records ([docs/decisions/](docs/decisions/)) |
 
 [SECURITY.md](SECURITY.md) describes the trust boundaries: one operator per workspace, source content treated as evidence rather than instructions, and no network exposure without an authenticated transport.

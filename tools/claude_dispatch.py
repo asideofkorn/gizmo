@@ -64,10 +64,19 @@ def check_output_tokens(config):
         raise SystemExit('max_mcp_output_tokens must be an integer from 25000 to 200000.')
 
 
+# Claude Code settings a parent (a desktop app, another session) may export that add calls on a small default
+# model or choose that model.
+HELPER_VARIABLES = ('CLAUDE_CODE_EMIT_TOOL_USE_SUMMARIES', 'ANTHROPIC_SMALL_FAST_MODEL')
+
+
 def session_env(config, base, extra=None):
-    """Child environment: no inherited GIZMO_* except the DSN variable, plus the pinned MCP output limit."""
-    env = {k: v for k, v in base.items() if not k.startswith('GIZMO_') or k == config['dsn_env']}
+    """Child environment: no inherited GIZMO_* except the DSN variable, the pinned MCP output limit, and the
+    pinned model for Claude Code's own background calls (labels, titles), which otherwise use a small default
+    model and fail the pin check."""
+    env = {k: v for k, v in base.items()
+           if k not in HELPER_VARIABLES and (not k.startswith('GIZMO_') or k == config['dsn_env'])}
     env['MAX_MCP_OUTPUT_TOKENS'] = str(config['max_mcp_output_tokens'])
+    env['ANTHROPIC_DEFAULT_HAIKU_MODEL'] = config['model']
     env.update(extra or {})
     return env
 
@@ -148,9 +157,11 @@ def summarize(stream, model):
     calls = [block['name'].split('__')[-1] for block in blocks if block.get('type') == 'tool_use']
     errors = sum(1 for block in blocks if block.get('type') == 'tool_result' and block.get('is_error'))
     used = sorted((final.get('modelUsage') or {}).keys())
+    # None when no session reported any model: it failed before starting, which is not a pin violation.
+    honoured = None if init.get('model') is None and not used else init.get('model') == model and used in ([], [model])
     return {'client_version': init.get('claude_code_version'), 'session_id': init.get('session_id'),
             'init_model': init.get('model'), 'model_usage_models': used,
-            'model_pin_honoured': init.get('model') == model and used in ([], [model]),
+            'model_pin_honoured': honoured,
             'permission_mode': init.get('permissionMode'), 'tool_sequence': calls, 'tool_errors': errors,
             'result_subtype': final.get('subtype'), 'num_turns': final.get('num_turns'),
             'permission_denials': final.get('permission_denials'), 'final_text': (final.get('result') or '')[:4000],
@@ -277,7 +288,7 @@ def run(args):
                   finished_at=datetime.now(timezone.utc).isoformat(),
                   status='needs_receipt_verification' if code == 0 and summary['model_pin_honoured'] else 'failed',
                   note='Verify the committed job receipt in Gizmo before treating this dispatch as complete.')
-    if not summary['model_pin_honoured']:
+    if summary['model_pin_honoured'] is False:
         record['violation'] = 'reported model differs from the pin; result must not be accepted'
     (folder / 'dispatch.json').write_text(json.dumps(record, indent=2) + '\n')
     print(json.dumps({k: record[k] for k in ('dispatch_id', 'work_id', 'status', 'exit_code', 'init_model',

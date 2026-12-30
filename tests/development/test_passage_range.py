@@ -27,10 +27,23 @@ class PassageRangeTests(unittest.TestCase):
         passage = self.core.get_input_passage(self.source, self.revision, 251, 450)
         self.assertIn("Fictional row 450.", passage["content"])
 
-    def test_too_long_a_span_says_the_limit_is_per_call_not_a_line_ceiling(self):
-        message = self.refusal(1, 450)
-        self.assertIn("at most 200 lines per call", message)
-        self.assertIn("successive calls", message)
+    def test_a_span_over_200_lines_returns_the_first_200_and_where_to_resume(self):
+        # Like the character budget, the line budget serves what fits instead of refusing the call.
+        passage = self.core.get_input_passage(self.source, self.revision, 31, 450)
+        self.assertTrue(passage["content"].startswith("Fictional row 31."))
+        self.assertTrue(passage["content"].endswith("Fictional row 230."))
+        self.assertEqual(passage["locator"], "lines 31-230")
+        self.assertTrue(passage["more_after"])
+        self.assertEqual(passage["truncated"], {"requested_end_line": 450, "next_start_line": 231,
+                                                "reason": "line_budget", "max_lines": 200})
+        rest = self.core.get_input_passage(self.source, self.revision, 231, 450)
+        self.assertEqual(rest["locator"], "lines 231-430")
+        last = self.core.get_input_passage(self.source, self.revision, 431, 450)
+        self.assertNotIn("truncated", last)
+        self.assertTrue(last["content"].endswith("Fictional row 450."))
+
+    def test_a_long_span_past_the_end_of_the_body_is_still_refused(self):
+        self.assertIn("outside the retained body", self.refusal(1, 451))
 
     def test_line_numbers_are_one_based(self):
         self.assertIn("1-based", self.refusal(0, 10))
@@ -39,7 +52,7 @@ class PassageRangeTests(unittest.TestCase):
         self.assertIn("end_line must be at or after start_line", self.refusal(20, 10))
 
     def test_refusals_do_not_echo_arguments(self):
-        for start, end in ((0, 17), (23, 17), (31, 450)):
+        for start, end in ((0, 17), (23, 17), (31, 451)):
             message = self.refusal(start, end)
             self.assertNotIn(str(start), message)
             self.assertNotIn(str(end), message)

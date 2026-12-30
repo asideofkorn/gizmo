@@ -15,10 +15,9 @@ class WorkStore(Store):
         # Old pilot versions wrote jobs into the same ref as general capabilities.
         # Fork from their original tip so the receipt's original commit stays in
         # the first-parent chain, even after later work commits and client retries.
-        legacy_ref = self._git("rev-parse", "--verify", Store.ref, check=False)
-        if legacy_ref.returncode:
+        tip = self._resolve(Store.ref)
+        if tip is None:
             return revision, None, state, receipts
-        tip = legacy_ref.stdout.decode().strip()
         try:
             legacy = _document(self._blob(tip, Store.state_path), Store.state_path, tip)
         except FileNotFoundError:

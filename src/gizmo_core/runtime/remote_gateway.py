@@ -5,8 +5,9 @@ proxy. Every MCP request carries a bearer token, checked one of two ways. Signat
 verifies a signed JWT access token locally against the issuer's published keys: no secret and no call
 per token. Introspection mode (--introspection-url) asks the authorization server about each token
 (RFC 7662), for providers whose access tokens are opaque. A token's scope selects an existing profile: gizmo.read the read profile,
-gizmo.write the --write --apply profile. Operator review, worker, evolution write, administrative and
-path-based file tools are never served. Only POST is accepted.
+gizmo.write the --write --apply profile. Operator review, worker, administrative and
+path-based file tools are never served; of the evolution writes, only update_claim and correct_claim
+are. Only POST is accepted.
 
 Abuse limits: in introspection mode, tokens the server has never accepted share one introspection
 budget, so made-up tokens can't flood the authorization server; accepted tokens are re-checked once a
@@ -15,21 +16,32 @@ with 429 there. Signature mode needs no budget: a made-up token fails locally wi
 and an unknown key ID refetches the keys at most once a minute. Every accepted token gets its own
 per-token limit.
 Each request leaves one content-free audit line in the call log, and lines for requests without a
-verified token are capped per minute, with a count of those left out. An unreachable authorization
-server gives 503, not 401, so connectors retry instead of signing the owner out.
+verified token are capped per minute, with a count of those left out. A genuine token for the wrong
+subject or client has its own cap, so a flood of junk can't hide it. A rejection names its reason
+from REJECTION_REASONS. Requests to other paths are logged too, under their own cap. With
+--audit-log, the same lines, a start, a stop and a heartbeat a minute also go to a group-readable file
+that remote_watch reads as another OS user. An unreachable authorization server gives 503, not 401,
+so connectors retry instead of signing the owner out.
 """
 import asyncio
 import collections
 import contextlib
+import contextvars
+from datetime import datetime, timezone
+import functools
 import hashlib
 import ipaddress
 import json
 import os
 from pathlib import Path
+import re
+import secrets
 import stat
+import sys
 import time
 from urllib.parse import urlsplit
 
+import anyio
 import httpx
 import jwt
 from mcp.server.auth.middleware.bearer_auth import BearerAuthBackend, RequireAuthMiddleware
@@ -39,13 +51,17 @@ from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
 from starlette.applications import Starlette
 from starlette.authentication import AuthenticationError
 from starlette.datastructures import Headers
+from starlette.middleware import Middleware
 from starlette.middleware.authentication import AuthenticationMiddleware
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
 import calllog
+import uploads
 import evolution
 import gateway
+import provenance
+from backend import is_postgres
 from core_version import VERSION
 
 
@@ -70,12 +86,40 @@ ADMIN_TOOLS = {"get_backend_identity"}
 PATH_FILE_TOOLS = {"capture_file"}
 KNOWN_METHODS = {"initialize", "notifications/initialized", "ping", "tools/list", "tools/call",
                  "resources/list", "resources/templates/list", "prompts/list", "notifications/cancelled"}
+IDENTITY_LOG_LIMIT = 60  # audit lines per RATE_WINDOW for genuine tokens that belong to someone else
+OTHER_PATH_LOG_LIMIT = 60  # audit lines per RATE_WINDOW for requests to paths that aren't served
+# Reads running at once, over all tokens; more wait their turn. Each may hold a loaded workspace and they share one
+# interpreter lock: with four, reads of a huge workspace ran into the 15-second statement timeout.
+READ_THREADS = 2
+# These run inside a read-only session (gateway._instrument), which refuses to publish anything.
+READ_TOOLS = set(gateway.READS) | set(evolution.READ_TOOLS)
+HEARTBEAT_SECONDS = 60  # how often the audit file shows the server is alive
+HTTP_METHODS = {"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"}
+# Why a request was refused. A watcher alerts on wrong_subject and wrong_client (a correctly signed,
+# unexpired token for someone else) but never on expired alone: connectors refresh tokens routinely.
+REJECTION_REASONS = ("missing_token", "malformed", "bad_algorithm", "unknown_key", "bad_signature", "expired",
+                     "not_yet_valid", "inactive", "wrong_issuer", "wrong_audience", "wrong_subject", "wrong_client",
+                     "missing_scope")
+IDENTITY_REASONS = {"wrong_subject", "wrong_client"}
+_rejection = contextvars.ContextVar("gizmo_rejection", default=None)
+
+
+def _reject(reason):
+    """Note why the request's token was refused, for its audit line; returns None, the verifier's refusal."""
+    holder = _rejection.get()
+    if holder is not None:
+        holder["reason"] = reason
+    return None
+
+
+# Evolution writes the write scope serves: changing a claim's value, with the user's approval when it needs it.
+REMOTE_CLAIM_TOOLS = {"update_claim", "correct_claim"}
 
 
 def withheld_tools():
-    """Tools no remote scope serves: operator review, workers, evolution writes, administration and
+    """Tools no remote scope serves: operator review, workers, other evolution writes, administration and
     path-based files."""
-    return (set(evolution.REVIEW_TOOLS) | set(evolution.WORKER_TOOLS) | set(evolution.WRITE_TOOLS)
+    return (set(evolution.REVIEW_TOOLS) | set(evolution.WORKER_TOOLS) | set(evolution.WRITE_TOOLS) - REMOTE_CLAIM_TOOLS
             | set(gateway.WORK_TOOLS) | ADMIN_TOOLS | PATH_FILE_TOOLS)
 
 
@@ -83,15 +127,18 @@ def withheld_tools():
 # change to the local wording fails the tests instead of leaving stale advice for hosted assistants.
 REMOTE_INSTRUCTIONS = (
     ("For a whole file, such as a contacts export, use capture_file once. ", ""),
-    ("Evolution mutations use their own evolution revision, not the Core revision. ", ""),
     (" capture_claim may nominate a genuine contract gap; promotion is a separate reviewed operation.", ""),
+    (" For a predicate the contract marks temporal, capture a later event as a new claim with effective_from "
+     "instead: it closes the earlier one.", ""),
 )
+REMOTE_FILES = (" For a photo too large to send inline, or any PDF, give the user a link with create_upload_link: "
+                "they send the file themselves.")
 REMOTE_DESCRIPTIONS = {
     "capture_image": (("original bytes up to 20 MiB. Send the original file as uploaded: don't resize, compress or "
                        "convert it first.",
                        "original bytes. A request over this connection carries at most 256 KiB, so only images up to "
-                       "about 180 KB fit; for a larger original, tell the user to save it through a local Gizmo "
-                       "connection rather than shrinking it."),
+                       "about 180 KB fit; for a larger original, give the user a link with create_upload_link "
+                       "rather than shrinking it. This tool doesn't take a PDF: use create_upload_link for one."),
                       ("Prefer path (an absolute local path, such as a chat upload): the local relay reads the "
                        "file and sends its bytes, so they never pass through you. Otherwise supply inline "
                        "standard base64.",
@@ -101,6 +148,14 @@ REMOTE_DESCRIPTIONS = {
                              "those bytes, so skip those.",
                              "Before importing files, look each one up by content_sha256 and skip those already "
                              "saved; this connection can't read local paths."),),
+    "update_claim": (("(capture_claim with effective_from)",
+                      "(capture_claim with effective_from, which this connection can't save; ask the user to "
+                      "save it through a local Gizmo connection)"),
+                     ("When they answer, record it with answer_claim_proposal.",
+                      "This connection can't record a no; that needs a local Gizmo connection."),),
+    "query_domain": (("Record their answer with answer_claim_proposal.",
+                      "Record a yes to an update with update_claim(approval='explicit') and the same values; a new "
+                      "claim, or a no, needs a local Gizmo connection."),),
 }
 
 
@@ -209,22 +264,26 @@ class IntrospectionVerifier:
         return data
 
     def _accept(self, token, data, now):
-        if data.get("active") is not True or not isinstance(data.get("iss"), str):
-            return None
-        if _trim(data["iss"]) != self.issuer:
-            return None
+        if data.get("active") is not True:
+            return _reject("inactive")
+        if not isinstance(data.get("iss"), str) or _trim(data["iss"]) != self.issuer:
+            return _reject("wrong_issuer")
         audience = data.get("aud")
         audiences = [audience] if isinstance(audience, str) else audience if isinstance(audience, list) else []
         resource = data.get("resource")
         if self.resource not in {_trim(a) for a in audiences if isinstance(a, str)} and not (
                 isinstance(resource, str) and _trim(resource) == self.resource):
-            return None
+            return _reject("wrong_audience")
         expires = data.get("exp")
-        if not isinstance(expires, int) or isinstance(expires, bool) or expires <= now:
-            return None
+        if not isinstance(expires, int) or isinstance(expires, bool):
+            return _reject("malformed")
+        if expires <= now:
+            return _reject("expired")
+        if data.get("sub") != self.owner:
+            return _reject("wrong_subject")
         client = data.get("client_id")
-        if data.get("sub") != self.owner or not isinstance(client, str) or client not in self.clients:
-            return None
+        if not isinstance(client, str) or client not in self.clients:
+            return _reject("wrong_client")
         scope = data.get("scope")
         scopes = [s for s in scope.split() if s in {READ_SCOPE, WRITE_SCOPE}] if isinstance(scope, str) else []
         return AccessToken(token=token, client_id=data["client_id"], scopes=scopes, expires_at=expires,
@@ -387,31 +446,45 @@ class JWTVerifier:
         try:
             header = jwt.get_unverified_header(token)
         except jwt.PyJWTError:
-            return None
+            return _reject("malformed")
         algorithm, kid = header.get("alg"), header.get("kid")
-        if algorithm not in SIGNING_ALGORITHMS or not isinstance(kid, str):
-            return None
+        if not isinstance(kid, str):
+            return _reject("malformed")
+        if algorithm not in SIGNING_ALGORITHMS:
+            return _reject("bad_algorithm")
         key = await self._key(kid, now)
-        if key is None or (key[1] is not None and key[1] != algorithm):
-            return None
+        if key is None:
+            return _reject("unknown_key")
+        if key[1] is not None and key[1] != algorithm:
+            return _reject("bad_algorithm")
         try:
             claims = jwt.decode(token, key[0].key, algorithms=[algorithm], leeway=CLOCK_LEEWAY,
                                 options={"verify_aud": False, "verify_iss": False,
                                          "require": ["exp", "iss", "sub"]})
+        except jwt.InvalidSignatureError:
+            return _reject("bad_signature")
+        except jwt.ExpiredSignatureError:  # checked after the signature, so the token is genuine
+            return _reject("expired")
+        except jwt.ImmatureSignatureError:
+            return _reject("not_yet_valid")
         except (jwt.PyJWTError, ValueError, TypeError):
-            return None
+            return _reject("malformed")
         if not isinstance(claims.get("iss"), str) or _trim(claims["iss"]) != self.issuer:
-            return None
+            return _reject("wrong_issuer")
         audience = claims.get("aud")
         audiences = [audience] if isinstance(audience, str) else audience if isinstance(audience, list) else []
         if self.resource not in {_trim(a) for a in audiences if isinstance(a, str)}:
-            return None
+            return _reject("wrong_audience")
         expires = claims.get("exp")
-        if not isinstance(expires, (int, float)) or isinstance(expires, bool) or expires <= now - CLOCK_LEEWAY:
-            return None
+        if not isinstance(expires, (int, float)) or isinstance(expires, bool):
+            return _reject("malformed")
+        if expires <= now - CLOCK_LEEWAY:
+            return _reject("expired")
+        if claims.get("sub") != self.owner:
+            return _reject("wrong_subject")
         client = _client(claims)
-        if claims.get("sub") != self.owner or client not in self.clients:
-            return None
+        if client not in self.clients:
+            return _reject("wrong_client")
         return AccessToken(token=token, client_id=client, scopes=_scopes(claims), expires_at=int(expires),
                            resource=self.resource, subject=claims["sub"], claims={"iss": self.issuer})
 
@@ -437,22 +510,152 @@ class RateLimiter:
         return True
 
 
-def build_servers(root):
-    """The read and write profiles keyed by scope, without file roots or withheld tools."""
+class AuditFile:
+    """Appends the content-free audit lines to a file a watcher reads as another OS user.
+
+    The file is set to 0640 whatever the umask, so a group the watcher belongs to can read it; it is
+    never rewritten or rotated, since the watcher treats a shrink or rewrite as tampering. Each line has a
+    random line_id, so no two are the same and the watcher, which skips lines it has already copied when a file
+    is replaced, can't take a new one for an old one. Writing never fails a request."""
+
+    def __init__(self, path, clock=None):
+        self.path = Path(path).expanduser()
+        self.clock = clock or (lambda: datetime.now(timezone.utc))
+        self._warned = self._mode_set = False
+
+    def write(self, event):
+        line = {"v": 1, "ts": self.clock().strftime("%Y-%m-%dT%H:%M:%SZ"), **event, "line_id": secrets.token_hex(8)}
+        try:
+            fd = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o640)
+            try:
+                # An empty file is a new one: someone may have moved the old one away while the server runs.
+                if not self._mode_set or not os.fstat(fd).st_size:
+                    self._mode_set = True
+                    try:
+                        os.fchmod(fd, 0o640)  # the umask may have removed the group's read permission
+                    except OSError as exc:  # someone else owns the file: its mode is theirs, the lines still count
+                        sys.stderr.write(json.dumps({"event": "audit_log_mode_unchanged",
+                                                     "error": type(exc).__name__}) + "\n")
+                os.write(fd, (json.dumps(line, ensure_ascii=True) + "\n").encode("ascii"))
+            finally:
+                os.close(fd)
+        except OSError as exc:
+            if not self._warned:
+                self._warned = True
+                sys.stderr.write(json.dumps({"event": "audit_log_unavailable", "error": type(exc).__name__}) + "\n")
+
+
+HEADER_NAME = re.compile(r"[A-Za-z0-9-]{1,64}")
+
+
+def check_proxy_header(name):
+    """A header name the operator's own proxy sets; never one that carries credentials."""
+    if name is None:
+        return None
+    if not HEADER_NAME.fullmatch(name) or name.lower() in {"authorization", "cookie", "proxy-authorization"}:
+        raise ValueError("--trusted-proxy-header must name the header your proxy sets, such as X-Forwarded-For.")
+    return name.lower()
+
+
+def _caller(scope, proxy_header):
+    """The caller's address from the trusted proxy header, or None.
+
+    Only the header the operator named counts, and only on a connection from this host (where the proxy
+    runs). The proxy appends the address it saw, so the last entry is the one it vouches for."""
+    peer = scope.get("client")
+    if not proxy_header or not peer:
+        return None
+    try:
+        if not ipaddress.ip_address(peer[0]).is_loopback:
+            return None
+    except ValueError:
+        return None
+    values = Headers(scope=scope).getlist(proxy_header)
+    if not values:
+        return None
+    last = values[-1].split(",")[-1].strip()
+    try:
+        address = ipaddress.ip_address(last)
+        # An IPv6 zone ID (fe80::1%zone) may be any text, so it never reaches a log.
+        return str(getattr(address, "ipv4_mapped", None) or address).partition("%")[0]
+    except ValueError:
+        return None
+
+
+class _NotedVerifier:
+    """Notes which tokens the verifier accepted, for the audit line's reason.
+
+    The SDK then refuses an accepted token for one cause only: it expired within CLOCK_LEEWAY."""
+
+    def __init__(self, verifier):
+        self.verifier = verifier
+
+    async def verify_token(self, token):
+        access = await self.verifier.verify_token(token)
+        holder = _rejection.get()
+        if access is not None and holder is not None:
+            holder["verified"] = True
+        return access
+
+
+class _OtherPaths:
+    """ASGI middleware that logs requests to paths the app doesn't serve before they get 404."""
+
+    def __init__(self, app, known, record):
+        self.app, self.known, self.record = app, known, record
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http" and scope["path"] not in self.known:
+            self.record(scope)
+        await self.app(scope, receive, send)
+
+
+def build_servers(root, *, label=None, server_name=None):
+    """The read and write profiles keyed by scope, without file roots or withheld tools. label and
+    server_name are the operator's --label and --server-name, the same for every token."""
+    naming = dict(label=label, server_name=server_name)
     servers = {
-        READ_SCOPE: gateway.build_server(root, False, False, client_label="remote-http"),
-        WRITE_SCOPE: gateway.build_server(root, True, True, client_label="remote-http", can_review=False),
+        READ_SCOPE: gateway.build_server(root, False, False, client_label="remote-http", **naming),
+        WRITE_SCOPE: gateway.build_server(root, True, True, client_label="remote-http", can_review=False, **naming),
     }
-    for server in servers.values():
+    for scope, server in servers.items():
         tools = server._tool_manager._tools
         for name in withheld_tools() & set(tools):
             server.remove_tool(name)
         server._mcp_server.instructions = _rewrite(server._mcp_server.instructions, REMOTE_INSTRUCTIONS)
+        if scope == WRITE_SCOPE:  # only a connection that can make a link is told to
+            server._mcp_server.instructions += REMOTE_FILES
         for name, changes in REMOTE_DESCRIPTIONS.items():
             if name in tools:
                 tools[name].description = _rewrite(tools[name].description, changes)
         _drop_problem_messages(server)
+    _off_the_loop(servers, root)
     return servers
+
+
+def _off_the_loop(servers, root):
+    """Run tools in worker threads, so a call that takes seconds holds up neither the HTTP server (sign-in
+    checks, initialize, ping, new connections) nor every other call.
+
+    Writes keep the order they arrived in, one at a time, as when the loop ran them. Reads run READ_THREADS at
+    a time beside them: a PostgreSQL read sees one database snapshot whatever is published meanwhile. A Git
+    workspace has no such snapshot and fails a read when a save lands during it, so there reads wait in the
+    writes' line. get_upload has its own thread already, since it may wait minutes."""
+    writes = anyio.CapacityLimiter(1)
+    reads = anyio.CapacityLimiter(READ_THREADS) if is_postgres(root) else writes
+    provenance.connection_id()  # made once per process, before any thread asks
+    for server in servers.values():
+        for name, tool in server._tool_manager._tools.items():
+            if not tool.is_async:
+                tool.fn = _threaded(tool.fn, reads if name in READ_TOOLS else writes)
+                tool.is_async = True
+
+
+def _threaded(function, line):
+    @functools.wraps(function)
+    async def call(*args, **kwargs):
+        return await anyio.to_thread.run_sync(functools.partial(function, *args, **kwargs), limiter=line)
+    return call
 
 
 def _drop_problem_messages(server):
@@ -529,25 +732,37 @@ def _jsonrpc(message_id, **fields):
 
 
 def build_app(root, *, resource_url, issuer, verifier, servers=None, limiter=None, introspections=None,
-              unverified_log=None, log=None):
+              unverified_log=None, log=None, audit=None, proxy_header=None, other_log=None, identity_log=None,
+              heartbeat_seconds=HEARTBEAT_SECONDS, label=None, server_name=None):
     """The Starlette app: metadata, the authenticated /mcp endpoint and 404 for anything else.
 
     limiter counts requests per verified token; introspections is the budget shared by tokens not
-    verified in the last minute; unverified_log caps audit lines for requests without a verified token."""
+    verified in the last minute; unverified_log caps audit lines for requests without a verified token
+    other_log those for other paths, and identity_log those for genuine tokens of someone else. audit, an AuditFile, gets a copy of every audit line;
+    proxy_header names the header that carries the caller's address."""
     resource_url = _check_url(resource_url, "--resource-url", path=MCP_PATH)
-    servers = servers or build_servers(root)
+    proxy_header = check_proxy_header(proxy_header)
+    servers = servers or build_servers(root, label=label, server_name=server_name)
     limiter = limiter or RateLimiter()
     introspections = introspections or RateLimiter(limit=INTROSPECTION_LIMIT)
     unverified_log = unverified_log or RateLimiter(limit=UNVERIFIED_LOG_LIMIT)
+    other_log = other_log or RateLimiter(limit=OTHER_PATH_LOG_LIMIT)
+    identity_log = identity_log or RateLimiter(limit=IDENTITY_LOG_LIMIT)
     log = log or calllog.CallLog(root, workspace=gateway.workspace_id(root), profile="remote-http",
                                  core_version=VERSION, client_label="remote-http")
+
+    def record(line):
+        log.write(line)
+        if audit is not None:
+            audit.write(line)
+
     managers = {scope: StreamableHTTPSessionManager(server._mcp_server, stateless=True, json_response=True,
                                                     max_request_body_size=MAX_BODY)
                 for scope, server in servers.items()}
     served = {scope: set(server._tool_manager._tools) for scope, server in servers.items()}
     tools = set().union(*served.values())
     metadata_url = build_resource_metadata_url(resource_url)
-    left_out = {"count": 0}
+    left_out = {"count": 0, "other": 0}
 
     async def dispatch(scope, receive, send):
         """Runs only for a verified token: per-token limit, scope, then checks the SDK shouldn't see."""
@@ -558,6 +773,7 @@ def build_app(root, *, resource_url, issuer, verifier, servers=None, limiter=Non
         granted = scope["auth"].scopes
         chosen = WRITE_SCOPE if WRITE_SCOPE in granted else READ_SCOPE if READ_SCOPE in granted else None
         if chosen is None:
+            _reject("missing_scope")
             challenge = (f'Bearer error="insufficient_scope", scope="{READ_SCOPE} {WRITE_SCOPE}", '
                          f'resource_metadata="{metadata_url}"')
             await JSONResponse({"error": "insufficient_scope"}, status_code=403,
@@ -582,7 +798,7 @@ def build_app(root, *, resource_url, issuer, verifier, servers=None, limiter=Non
         await managers[chosen].handle_request(scope, receive, send)
 
     authenticated = AuthenticationMiddleware(
-        RequireAuthMiddleware(dispatch, [], metadata_url), backend=BearerAuthBackend(verifier),
+        RequireAuthMiddleware(dispatch, [], metadata_url), backend=BearerAuthBackend(_NotedVerifier(verifier)),
         on_error=lambda _conn, _exc: JSONResponse({"error": "temporarily_unavailable"}, status_code=503,
                                                   headers={"retry-after": str(RETRY_SECONDS)}))
 
@@ -592,6 +808,8 @@ def build_app(root, *, resource_url, issuer, verifier, servers=None, limiter=Non
         body = b""
         answer = bytearray()
         audit = {"method": None, "tool": None}
+        rejection = {}
+        noted = _rejection.set(rejection)
 
         async def sent(message):
             if message["type"] == "http.response.start":
@@ -618,7 +836,10 @@ def build_app(root, *, resource_url, issuer, verifier, servers=None, limiter=Non
                 if too_large:
                     break
             if too_large:
-                await Response(status_code=413)(scope, receive, sent)
+                # Says where a large file goes instead. Nothing of the request is read or echoed.
+                message = uploads.REQUEST_TOO_LARGE.format(limit=MAX_BODY // 1024)
+                await JSONResponse({"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": message}},
+                                   status_code=413)(scope, receive, sent)
                 return
             parsed = _parse(body)
             audit["method"], audit["tool"] = _called(parsed, tools)
@@ -640,9 +861,11 @@ def build_app(root, *, resource_url, issuer, verifier, servers=None, limiter=Non
 
             await authenticated(scope, replay, sent)
         finally:
+            _rejection.reset(noted)
             user = scope.get("user")
             token = getattr(user, "access_token", None)
-            if token is not None or unverified_log.allow("log"):
+            identity = rejection.get("reason") in IDENTITY_REASONS
+            if token is not None or (identity_log if identity else unverified_log).allow("log"):
                 outcome = _outcome(status["code"])
                 if outcome == "ok" and audit["method"] == "tools/call" and _tool_failed(bytes(answer)):
                     outcome = "tool_error"  # answered with 200, but the tool refused or failed
@@ -651,23 +874,60 @@ def build_app(root, *, resource_url, issuer, verifier, servers=None, limiter=Non
                                          if token is not None and token.subject else None),
                         "method": audit["method"], "tool": audit["tool"], "outcome": outcome,
                         "status": status["code"], "duration_ms": round((time.monotonic() - started) * 1000, 1)}
+                if outcome in ("unauthorized", "forbidden"):
+                    line["reason"] = rejection.get("reason") or (
+                        "expired" if rejection.get("verified") else "malformed" if _bearer(scope) else "missing_token")
+                address = _caller(scope, proxy_header)
+                if address is not None:
+                    line["remote_addr"] = address
                 if left_out["count"]:
                     line["unverified_left_out"], left_out["count"] = left_out["count"], 0
-                log.write(line)
+                record(line)
             else:
                 left_out["count"] += 1
+
+    def other_path(scope):
+        if not other_log.allow("other"):
+            left_out["other"] += 1
+            return
+        method = scope.get("method")
+        line = {"event": "remote_other_path", "http_method": method if method in HTTP_METHODS else "other"}
+        address = _caller(scope, proxy_header)
+        if address is not None:
+            line["remote_addr"] = address
+        if left_out["other"]:
+            line["other_left_out"], left_out["other"] = left_out["other"], 0
+        record(line)
+
+    async def heartbeat():
+        while True:
+            await asyncio.sleep(heartbeat_seconds)
+            audit.write({"event": "heartbeat"})
 
     @contextlib.asynccontextmanager
     async def lifespan(_app):
         async with contextlib.AsyncExitStack() as stack:
             for manager in managers.values():
                 await stack.enter_async_context(manager.run())
-            yield
+            beating = None
+            if audit is not None:
+                audit.write({"event": "start", "mode": "serve-http"})
+                beating = asyncio.create_task(heartbeat())
+            try:
+                yield
+            finally:
+                if beating is not None:
+                    beating.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await beating
+                    audit.write({"event": "stop"})
 
     routes = [*create_protected_resource_routes(resource_url, [issuer], scopes_supported=[READ_SCOPE, WRITE_SCOPE],
                                                 resource_name="Gizmo"),
               Route(MCP_PATH, endpoint=_ASGI(endpoint))]
-    app = Starlette(routes=routes, lifespan=lifespan)
+    known = {route.path for route in routes}
+    app = Starlette(routes=routes, lifespan=lifespan,
+                    middleware=[Middleware(_OtherPaths, known=known, record=other_path)])
     app.router.redirect_slashes = False
     app.state.call_log = log
     return app
@@ -693,16 +953,43 @@ def build_verifier(args):
     return JWTVerifier(jwks_url=args.jwks_url, **common)
 
 
+def client_names(pairs, allowed):
+    """--client-name CLIENT_ID=NAME pairs: the app name an upload link records for a verified OAuth client."""
+    names = {}
+    for pair in pairs:
+        client, separator, name = pair.partition("=")
+        if not separator or client not in allowed or not name.strip() or len(name) > 80 \
+                or any(ord(c) < 32 for c in name):
+            raise ValueError("--client-name takes CLIENT_ID=NAME for one of the --allowed-client IDs.")
+        names[client] = name.strip()
+    return names
+
+
+def server_config(app, host, port):
+    """How serve runs uvicorn. proxy_headers must stay off: uvicorn would replace the connection's address
+    with whatever X-Forwarded-For says, and _caller trusts the header only on a connection from this host."""
+    import uvicorn
+    return uvicorn.Config(app, host=host, port=port, log_level="warning", access_log=False, server_header=False,
+                          proxy_headers=False)
+
+
 def serve(args):
     """Validate the configuration, then serve until interrupted."""
     import uvicorn
     host = require_loopback(args.host)
     _check_url(args.resource_url, "--resource-url", path=MCP_PATH)
     _check_url(args.issuer, "--issuer")
+    import upload_tools
+    upload_tools.CLIENT_NAMES.update(client_names(getattr(args, "client_name", None) or [], args.allowed_client))
     verifier = build_verifier(args)
-    app = build_app(args.workspace, resource_url=args.resource_url, issuer=args.issuer, verifier=verifier)
+    audit_log = getattr(args, "audit_log", None)
+    if audit_log and not Path(audit_log).expanduser().parent.is_dir():
+        raise ValueError("--audit-log must be a file in an existing folder the watcher's group can read.")
+    app = build_app(args.workspace, resource_url=args.resource_url, issuer=args.issuer, verifier=verifier,
+                    audit=AuditFile(audit_log) if audit_log else None,
+                    proxy_header=getattr(args, "trusted_proxy_header", None),
+                    label=getattr(args, "label", None), server_name=getattr(args, "server_name", None))
     app.state.call_log.write({"event": "start", "mode": "serve-http"})
     gateway._emit({"event": "start", "workspace": gateway.workspace_id(args.workspace), "profile": "remote-http",
                    "version": gateway.DESCRIPTION, "mode": "serve-http"})
-    asyncio.run(uvicorn.Server(uvicorn.Config(app, host=host, port=args.port, log_level="warning",
-                                              access_log=False, server_header=False)).serve())
+    asyncio.run(uvicorn.Server(server_config(app, host, args.port)).serve())

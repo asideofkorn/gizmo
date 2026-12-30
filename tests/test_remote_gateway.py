@@ -159,7 +159,17 @@ class RemoteGatewayTests(GatewayCase):
                 self.assertIn("discover", names)
         self.assertLessEqual({"capture_input", "capture_image", "propose_operation", "execute_operation"}, write)
         self.assertFalse(read & (calllog_writes() | set(evolution.WRITE_TOOLS) | {"capture_image"}))
-        self.assertFalse(write & set(evolution.WRITE_TOOLS), sorted(write & set(evolution.WRITE_TOOLS)))
+        # Of the evolution writes, only changing a claim's value is served, and only with the write scope.
+        self.assertEqual(write & set(evolution.WRITE_TOOLS), {"update_claim", "correct_claim"})
+        self.assertFalse(write & {"capture_claim", "bootstrap_domain", "review_domain_change", "request_claim_repair"})
+        # Adding a provisional contract field, and reviewing one, need a local connection; hosted assistants are told so.
+        self.assertFalse(write & {"add_to_contract", "review_contract_additions", "nominate_domain"})
+        listed = await self.rpc("tools/list", token="fixture-write-token")
+        update = next(t for t in listed.json()["result"]["tools"] if t["name"] == "update_claim")["description"]
+        self.assertIn("add_to_contract on a local Gizmo connection", update)
+        # Earlier versions are a read; relabelling, retiring and undoing need a local, attended connection.
+        self.assertIn("get_claim_history", read)
+        self.assertFalse(write & {"relabel_claims", "retire_claims", "undo_claim_change"})
 
     @served
     async def test_guidance_names_no_local_paths_or_withheld_tools(self):
@@ -175,6 +185,19 @@ class RemoteGatewayTests(GatewayCase):
         self.assertIn("256 KiB", descriptions["capture_image"])
         self.assertNotIn("20 MiB", descriptions["capture_image"])
         self.assertIn("content_sha256", descriptions["find_input_captures"])
+        for text in descriptions.values():
+            self.assertNotIn("answer_claim_proposal", text)
+        # Only a connection that can make an upload link is told to use one.
+        self.assertIn("any PDF, give the user a link with create_upload_link", instructions)
+        self.assertIn("doesn't take a PDF: use create_upload_link", descriptions["capture_image"])
+        reader = await self.rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
+                                               "clientInfo": {"name": "fixture-client", "version": "1"}},
+                                token="fixture-read-token")
+        self.assertNotIn("create_upload_link", reader.json()["result"]["instructions"])
+        listed = await self.rpc("tools/list", token="fixture-read-token")
+        read = {tool["name"]: tool["description"] for tool in listed.json()["result"]["tools"]}
+        self.assertNotIn("create_upload_link", read)
+        self.assertNotIn("capture_image", read)
 
     @served
     async def test_read_scope_cannot_write_and_write_scope_saves_once(self):
@@ -196,6 +219,36 @@ class RemoteGatewayTests(GatewayCase):
         self.assertTrue(image["isError"])
 
     @served
+    async def test_write_scope_changes_an_approved_claim_with_the_users_word(self):
+        from core import Core
+        from test_evolution import owner_word
+        core = Core(self.root, writable=True)
+        saved = core.capture_input(operation_id="fixture-remote-source", title="Fictional source",
+            input_type="observation", content="The fictional reading room opens at nine.", author="Fixture source",
+            captured="2026-12-03", coverage="full", tags=["fixture"], expected_revision=core.discover()["revision"])
+        source = {"source_id": saved["result"]["source_id"], "revision": saved["revision"], "locator": "line 1"}
+        local = evolution.Evolution(self.root, writable=True)
+        claim = local.capture_claim("fixture-remote-claim", "library", "Reading room", "opens_at", "09:00", [source],
+                                    local.discover_evolution(include_details=False)["revision"])["result"]["claim_id"]
+        first, second = owner_word(core), None
+        second = owner_word(core, "Fixture agent: Ten now? Fictional owner: Yes.", first["approved_by"])
+        revision = (await self.call("discover_evolution", {"include_details": False}))["structuredContent"]["revision"]
+        fix = {"operation_id": "fixture-remote-fix", "claim_id": claim, "value": "10:00", "reason": "Fictional owner",
+               "expected_revision": revision, **first}
+        self.assertTrue((await self.call("correct_claim", fix, "fixture-read-token"))["isError"])
+        fixed = await self.call("correct_claim", fix)
+        self.assertFalse(fixed.get("isError", False), fixed)
+        revision = fixed["structuredContent"]["revision"]
+        update = {"operation_id": "fixture-remote-update", "claim_id": claim, "value": "11:00", "reason": "Moved on",
+                  "sources": [source], "expected_revision": revision}
+        refused = await self.call("update_claim", update)
+        self.assertTrue(refused["isError"])
+        self.assertIn("approval_sources", json.dumps(refused["content"]))
+        approved = await self.call("update_claim", {**update, "approval": "explicit", **second})
+        self.assertFalse(approved.get("isError", False), approved)
+        self.assertEqual(local.query_domain("library")["provisional"][0]["value"], "11:00")
+
+    @served
     async def test_metadata_and_unknown_paths(self):
         response = await self.http.get("/.well-known/oauth-protected-resource/mcp")
         self.assertEqual(response.status_code, 200)
@@ -211,7 +264,14 @@ class RemoteGatewayTests(GatewayCase):
     async def test_body_limit_and_rate_limit(self):
         message = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
                    "params": {"name": "capture_input", "arguments": {"content": "A" * remote.MAX_BODY}}}
-        self.assertEqual((await self.rpc("tools/call", body=json.dumps(message).encode())).status_code, 413)
+        refused = await self.rpc("tools/call", body=json.dumps(message).encode())
+        self.assertEqual(refused.status_code, 413)
+        # The refusal says where a large file goes, promises a link only to a connection that can make one, and
+        # echoes nothing of the request.
+        said = refused.json()["error"]["message"]
+        self.assertIn("create_upload_link", said)
+        self.assertIn("if this connection can save", said)
+        self.assertNotIn("AAAA", refused.text)
         statuses = [(await self.rpc("ping", token="fixture-read-token")).status_code for _ in range(remote.RATE_LIMIT + 1)]
         self.assertEqual(statuses[:remote.RATE_LIMIT], [200] * remote.RATE_LIMIT)
         self.assertEqual(statuses[-1], 429)

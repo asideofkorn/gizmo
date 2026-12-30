@@ -58,7 +58,8 @@ class InstalledPackageTests(unittest.TestCase):
                     expected_revision=core.discover()["revision"], **arguments)["result"]
             source = write("capture_input", "fixture-source", title="Fictional identities",
                 input_type="observation", content="Two fictional records share an email.",
-                coverage="full", author="Fixture", captured="2026-12-03", tags=["synthetic"])["source_id"]
+                coverage="full", author="Fixture", captured="2026-12-03", tags=["synthetic"],
+                trust="trusted")["source_id"]
             first = write("capture_entity", "fixture-first", label="Synthetic Contact", kind="person",
                 sources=[source], keys=["email:synthetic-contact@example.invalid"])["entity_id"]
             second = write("capture_entity", "fixture-second", label="S. Contact", kind="person",
@@ -69,6 +70,7 @@ class InstalledPackageTests(unittest.TestCase):
             self.assertEqual(len(core.resolve_entity("synthetic-contact@example.invalid")["candidates"]), 2)
             self.assertTrue(core.identity_questions()["questions"])
             result = write("confirm_identity", "fixture-confirm", basis="Synthetic user explicitly confirmed.",
+                approved_by=first, approval_sources=[source],
                 answers=[{"entity_id": first, "other_id": second, "answer": "same"}])
             self.assertEqual(result["answers"][0]["status"], "merged")
             old_handle = core.get_context(second, domain="entities")["matches"][0]
