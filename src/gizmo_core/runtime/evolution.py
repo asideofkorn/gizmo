@@ -17,7 +17,7 @@ import functools
 from typing import Any, Literal
 
 import provenance
-from store import Store, Conflict
+from store import REVISION_CHANGED, Store, Conflict
 import entity_domain
 import input_capture
 import evolution_approval
@@ -523,6 +523,24 @@ class Evolution:
                     finally:
                         session.close()  # The evidence snapshot never outlives validation into the commit.
                 return self.store.transact(key, payload, expected_revision, versioned)
+            except Conflict as exc:
+                # As in Core._write: the store's bare refusals name no next step, and here an app may also have
+                # passed the Core revision its capture_input returned. The store already counted the conflict.
+                if getattr(exc, 'unknown_revision', False):
+                    raise Conflict(
+                        "expected_revision is not an evolution revision of this workspace. Claims and domains have "
+                        "their own revision, separate from the one capture_input and other Core saves return. Nothing "
+                        "was changed. If this is the workspace you meant, call discover_evolution(include_details="
+                        "False) for the current evolution revision, then retry with the same operation_id.") from None
+                if getattr(exc, 'write_conflict', None) and str(exc) == REVISION_CHANGED + '.':
+                    raise Conflict(
+                        REVISION_CHANGED + ": expected_revision is no longer the current evolution revision, and this "
+                        "write needs the current one. Nothing was changed. Claims and domains have their own revision, "
+                        "separate from the one capture_input and other Core saves return. Each claim save returns the "
+                        "new one: pass it to the next save, or call discover_evolution(include_details=False) for the "
+                        "current one, check with query_domain that what you meant to save still holds, then retry with "
+                        "the same operation_id.") from None
+                raise
             finally:
                 self.store.source_guards = None
                 self._core_pin = None
@@ -1342,6 +1360,8 @@ class Evolution:
         approved is refused; use a later date, or ask them. approval='explicit' with approved_by and
         approval_sources records that the user said so; approval='standing' with standing_rule applies a rule
         they approved; approval='proposed' saves nothing in force until they answer. All as for update_claim.
+        Uses the evolution revision from discover_evolution or query_domain, not the one capture_input returns.
+        Each claim save returns the next one: save several claims one after another, passing it along.
         """
         if self.worker_id: raise PermissionError('Workers contribute through their fenced assignments.')
         evolution_approval.checked(approval, approved_by, approval_sources, standing_rule)
