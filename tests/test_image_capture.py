@@ -88,8 +88,15 @@ class OriginalImageTests(unittest.TestCase):
         jpg = fixture_image("JPEG", progressive=True)
         index = remote.capture_image(**self.args(
             "fixture-image-inline", mime_type="image/jpeg", data_base64=inline(jpg)))
+        with BytesIO() as encoded:
+            first, second = (Image.new("RGB", (2, 3), color) for color in ("red", "blue"))
+            first.save(encoded, format="GIF", save_all=True, append_images=[second])
+            animated = encoded.getvalue()
+        moving = remote.capture_image(**self.args(
+            "fixture-image-gif", mime_type="image/gif", data_base64=inline(animated)))
+        self.assertEqual(moving["result"]["original_image"]["frames"], 2)
         reader = core_module.Core(self.root)
-        for capture, raw in ((receipt, self.raw), (index, jpg)):
+        for capture, raw in ((receipt, self.raw), (index, jpg), (moving, animated)):
             source = capture["result"]["source_id"]
             self.assertEqual(reader.get_image_original(source)["data_base64"], inline(raw))
             self.assertEqual(reader.get_capture_receipt(capture["operation_id"], "original_media")["status"],
@@ -156,7 +163,7 @@ class OriginalImageTests(unittest.TestCase):
                         arguments["expected_revision"] = self.core.discover()["revision"]
                         receipt = self.core.capture_image(**arguments)
                         self.assertEqual(receipt["result"]["original_image"]["size_bytes"], size)
-        with self.assertRaisesRegex(PermissionError, "doesn't read local paths"):
+        with self.assertRaisesRegex(PermissionError, "can't read local paths.*create_upload_link.*same machine"):
             core_module.Core(self.root, writable=True).capture_image(
                 **self.args("fixture-no-local-profile", path=str(file), data_base64=None))
         with self.assertRaises(PermissionError):
@@ -169,8 +176,14 @@ class OriginalImageTests(unittest.TestCase):
         transact = self.core.store.transact
 
         def interrupt_before_commit(_operation, _payload, _expected, apply):
-            revision, state = self.core.store.read()
-            apply(state, revision)
+            # Stands in for transact up to publication, so it sets the write's writer as transact does.
+            import provenance
+            token = provenance.WRITE.set(provenance.writer())
+            try:
+                revision, state = self.core.store.read()
+                apply(state, revision)
+            finally:
+                provenance.WRITE.reset(token)
             raise InterruptedError("synthetic interruption before Git publication")
 
         with patch.object(self.core.store, "transact", side_effect=interrupt_before_commit):

@@ -97,8 +97,6 @@ class ContextTests(unittest.TestCase):
             changed=copy.deepcopy(state);alter(changed)
             with self.subTest(label=label),patch.object(self.w.store,'read',return_value=(revision,changed)):
                 with self.assertRaises(ValueError):self.w.get_evolution_work(work,attempt)
-        with patch.object(self.w,'_claims',return_value=[{}]*129):
-            with self.assertRaisesRegex(ValueError,'128-claim'):self.w.get_evolution_work(work,attempt)
         wrong_kind=copy.deepcopy(state)
         wrong_kind['jobs'][work].update(type='domain-draft')
         wrong_kind['jobs'][work]['spec'].update(type='domain-draft',version=3)

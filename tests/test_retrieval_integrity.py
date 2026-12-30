@@ -65,6 +65,23 @@ class RetrievalIntegrityTests(unittest.TestCase):
                 self.assertNotIn('marker',self.core.store.read()[1])
         with read_session.scope():self.assertEqual(self.core.store.read()[1]['marker'],'new')
 
+    def test_only_pinned_entries_escape_the_cache_limits(self):
+        import read_session
+        with patch.multiple(read_session,MAX_BYTES=1000,MAX_ENTRIES=8),read_session.scope():
+            session=read_session.CURRENT.get()
+            state={'rows':['x'*5000]}
+            self.assertIs(read_session.memo('state','core',lambda:state),state)
+            self.assertIs(read_session.memo('state','core',lambda:self.fail('reloaded')),state)
+            self.assertEqual(session.bytes,0)  # the state leaves the whole budget to the bounded entries
+            for n in range(4):read_session.memo('blob',n,lambda:b'y'*400)
+            self.assertEqual(sum(key[0]=='blob' for key in session.cache),2)
+            self.assertLessEqual(session.bytes,1000)
+            for n in range(20):read_session.memo('source',n,lambda:1,clone=True)
+            self.assertEqual(len(session.cache),8)
+            read_session.memo('authorization','reader',lambda:frozenset())
+            self.assertIn(('authorization','reader'),session.cache)
+        self.assertIsNone(read_session.CURRENT.get())
+
     def test_workspace_isolation_and_no_persistent_index_authority(self):
         import read_session
         with TemporaryDirectory() as folder:
@@ -95,9 +112,12 @@ class RetrievalIntegrityTests(unittest.TestCase):
         claim=self.e.capture_claim('entity-claim','people',second,'employer','Example Labs',[self.source],self.rev())['result']['claim_id']
         before=self.read(query=second)
         self.assertIn(claim,[x['claim_id'] for x in before['matches']])
+        yes=self.core.capture_input(operation_id='yes',title='Fictional answer',input_type='observation',
+            content='Fixture agent: Same person? Fictional owner: Yes.',coverage='full',author='Fictional owner',captured=None,
+            tags=['fixture'],expected_revision=self.core.store.read()[0],trust='trusted')['result']['source_id']
         self.core.confirm_identity('merge',[{'entity_id':first,'other_id':second,'answer':'same'}],
                                    expected_revision=self.core.store.read()[0], basis='Fictional explicit confirmation',
-                                   approved_by=first, approval_sources=[source])
+                                   approved_by=first, approval_sources=[yes])
         after=self.read(subject='Avery Example')
         self.assertEqual(after['subject_scope']['entity_id'],first)
         self.assertIn(claim,[x['claim_id'] for x in after['matches']])

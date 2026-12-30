@@ -28,6 +28,7 @@ import collections
 import contextlib
 import contextvars
 from datetime import datetime, timezone
+import functools
 import hashlib
 import ipaddress
 import json
@@ -40,6 +41,7 @@ import sys
 import time
 from urllib.parse import urlsplit
 
+import anyio
 import httpx
 import jwt
 from mcp.server.auth.middleware.bearer_auth import BearerAuthBackend, RequireAuthMiddleware
@@ -55,8 +57,11 @@ from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
 import calllog
+import uploads
 import evolution
 import gateway
+import provenance
+from backend import is_postgres
 from core_version import VERSION
 
 
@@ -83,6 +88,11 @@ KNOWN_METHODS = {"initialize", "notifications/initialized", "ping", "tools/list"
                  "resources/list", "resources/templates/list", "prompts/list", "notifications/cancelled"}
 IDENTITY_LOG_LIMIT = 60  # audit lines per RATE_WINDOW for genuine tokens that belong to someone else
 OTHER_PATH_LOG_LIMIT = 60  # audit lines per RATE_WINDOW for requests to paths that aren't served
+# Reads running at once, over all tokens; more wait their turn. Each may hold a loaded workspace and they share one
+# interpreter lock: with four, reads of a huge workspace ran into the 15-second statement timeout.
+READ_THREADS = 2
+# These run inside a read-only session (gateway._instrument), which refuses to publish anything.
+READ_TOOLS = set(gateway.READS) | set(evolution.READ_TOOLS)
 HEARTBEAT_SECONDS = 60  # how often the audit file shows the server is alive
 HTTP_METHODS = {"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"}
 # Why a request was refused. A watcher alerts on wrong_subject and wrong_client (a correctly signed,
@@ -121,12 +131,14 @@ REMOTE_INSTRUCTIONS = (
     (" For a predicate the contract marks temporal, capture a later event as a new claim with effective_from "
      "instead: it closes the earlier one.", ""),
 )
+REMOTE_FILES = (" For a photo too large to send inline, or any PDF, give the user a link with create_upload_link: "
+                "they send the file themselves.")
 REMOTE_DESCRIPTIONS = {
     "capture_image": (("original bytes up to 20 MiB. Send the original file as uploaded: don't resize, compress or "
                        "convert it first.",
                        "original bytes. A request over this connection carries at most 256 KiB, so only images up to "
-                       "about 180 KB fit; for a larger original, tell the user to save it through a local Gizmo "
-                       "connection rather than shrinking it."),
+                       "about 180 KB fit; for a larger original, give the user a link with create_upload_link "
+                       "rather than shrinking it. This tool doesn't take a PDF: use create_upload_link for one."),
                       ("Prefer path (an absolute local path, such as a chat upload): the local relay reads the "
                        "file and sends its bytes, so they never pass through you. Otherwise supply inline "
                        "standard base64.",
@@ -598,22 +610,52 @@ class _OtherPaths:
         await self.app(scope, receive, send)
 
 
-def build_servers(root):
-    """The read and write profiles keyed by scope, without file roots or withheld tools."""
+def build_servers(root, *, label=None, server_name=None):
+    """The read and write profiles keyed by scope, without file roots or withheld tools. label and
+    server_name are the operator's --label and --server-name, the same for every token."""
+    naming = dict(label=label, server_name=server_name)
     servers = {
-        READ_SCOPE: gateway.build_server(root, False, False, client_label="remote-http"),
-        WRITE_SCOPE: gateway.build_server(root, True, True, client_label="remote-http", can_review=False),
+        READ_SCOPE: gateway.build_server(root, False, False, client_label="remote-http", **naming),
+        WRITE_SCOPE: gateway.build_server(root, True, True, client_label="remote-http", can_review=False, **naming),
     }
-    for server in servers.values():
+    for scope, server in servers.items():
         tools = server._tool_manager._tools
         for name in withheld_tools() & set(tools):
             server.remove_tool(name)
         server._mcp_server.instructions = _rewrite(server._mcp_server.instructions, REMOTE_INSTRUCTIONS)
+        if scope == WRITE_SCOPE:  # only a connection that can make a link is told to
+            server._mcp_server.instructions += REMOTE_FILES
         for name, changes in REMOTE_DESCRIPTIONS.items():
             if name in tools:
                 tools[name].description = _rewrite(tools[name].description, changes)
         _drop_problem_messages(server)
+    _off_the_loop(servers, root)
     return servers
+
+
+def _off_the_loop(servers, root):
+    """Run tools in worker threads, so a call that takes seconds holds up neither the HTTP server (sign-in
+    checks, initialize, ping, new connections) nor every other call.
+
+    Writes keep the order they arrived in, one at a time, as when the loop ran them. Reads run READ_THREADS at
+    a time beside them: a PostgreSQL read sees one database snapshot whatever is published meanwhile. A Git
+    workspace has no such snapshot and fails a read when a save lands during it, so there reads wait in the
+    writes' line. get_upload has its own thread already, since it may wait minutes."""
+    writes = anyio.CapacityLimiter(1)
+    reads = anyio.CapacityLimiter(READ_THREADS) if is_postgres(root) else writes
+    provenance.connection_id()  # made once per process, before any thread asks
+    for server in servers.values():
+        for name, tool in server._tool_manager._tools.items():
+            if not tool.is_async:
+                tool.fn = _threaded(tool.fn, reads if name in READ_TOOLS else writes)
+                tool.is_async = True
+
+
+def _threaded(function, line):
+    @functools.wraps(function)
+    async def call(*args, **kwargs):
+        return await anyio.to_thread.run_sync(functools.partial(function, *args, **kwargs), limiter=line)
+    return call
 
 
 def _drop_problem_messages(server):
@@ -691,7 +733,7 @@ def _jsonrpc(message_id, **fields):
 
 def build_app(root, *, resource_url, issuer, verifier, servers=None, limiter=None, introspections=None,
               unverified_log=None, log=None, audit=None, proxy_header=None, other_log=None, identity_log=None,
-              heartbeat_seconds=HEARTBEAT_SECONDS):
+              heartbeat_seconds=HEARTBEAT_SECONDS, label=None, server_name=None):
     """The Starlette app: metadata, the authenticated /mcp endpoint and 404 for anything else.
 
     limiter counts requests per verified token; introspections is the budget shared by tokens not
@@ -700,7 +742,7 @@ def build_app(root, *, resource_url, issuer, verifier, servers=None, limiter=Non
     proxy_header names the header that carries the caller's address."""
     resource_url = _check_url(resource_url, "--resource-url", path=MCP_PATH)
     proxy_header = check_proxy_header(proxy_header)
-    servers = servers or build_servers(root)
+    servers = servers or build_servers(root, label=label, server_name=server_name)
     limiter = limiter or RateLimiter()
     introspections = introspections or RateLimiter(limit=INTROSPECTION_LIMIT)
     unverified_log = unverified_log or RateLimiter(limit=UNVERIFIED_LOG_LIMIT)
@@ -794,7 +836,10 @@ def build_app(root, *, resource_url, issuer, verifier, servers=None, limiter=Non
                 if too_large:
                     break
             if too_large:
-                await Response(status_code=413)(scope, receive, sent)
+                # Says where a large file goes instead. Nothing of the request is read or echoed.
+                message = uploads.REQUEST_TOO_LARGE.format(limit=MAX_BODY // 1024)
+                await JSONResponse({"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": message}},
+                                   status_code=413)(scope, receive, sent)
                 return
             parsed = _parse(body)
             audit["method"], audit["tool"] = _called(parsed, tools)
@@ -908,6 +953,18 @@ def build_verifier(args):
     return JWTVerifier(jwks_url=args.jwks_url, **common)
 
 
+def client_names(pairs, allowed):
+    """--client-name CLIENT_ID=NAME pairs: the app name an upload link records for a verified OAuth client."""
+    names = {}
+    for pair in pairs:
+        client, separator, name = pair.partition("=")
+        if not separator or client not in allowed or not name.strip() or len(name) > 80 \
+                or any(ord(c) < 32 for c in name):
+            raise ValueError("--client-name takes CLIENT_ID=NAME for one of the --allowed-client IDs.")
+        names[client] = name.strip()
+    return names
+
+
 def server_config(app, host, port):
     """How serve runs uvicorn. proxy_headers must stay off: uvicorn would replace the connection's address
     with whatever X-Forwarded-For says, and _caller trusts the header only on a connection from this host."""
@@ -922,13 +979,16 @@ def serve(args):
     host = require_loopback(args.host)
     _check_url(args.resource_url, "--resource-url", path=MCP_PATH)
     _check_url(args.issuer, "--issuer")
+    import upload_tools
+    upload_tools.CLIENT_NAMES.update(client_names(getattr(args, "client_name", None) or [], args.allowed_client))
     verifier = build_verifier(args)
     audit_log = getattr(args, "audit_log", None)
     if audit_log and not Path(audit_log).expanduser().parent.is_dir():
         raise ValueError("--audit-log must be a file in an existing folder the watcher's group can read.")
     app = build_app(args.workspace, resource_url=args.resource_url, issuer=args.issuer, verifier=verifier,
                     audit=AuditFile(audit_log) if audit_log else None,
-                    proxy_header=getattr(args, "trusted_proxy_header", None))
+                    proxy_header=getattr(args, "trusted_proxy_header", None),
+                    label=getattr(args, "label", None), server_name=getattr(args, "server_name", None))
     app.state.call_log.write({"event": "start", "mode": "serve-http"})
     gateway._emit({"event": "start", "workspace": gateway.workspace_id(args.workspace), "profile": "remote-http",
                    "version": gateway.DESCRIPTION, "mode": "serve-http"})

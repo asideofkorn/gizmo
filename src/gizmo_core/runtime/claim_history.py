@@ -17,6 +17,8 @@ does not bring a retired claim back or hide the claims that replaced it.
 """
 import copy
 
+import provenance
+
 import claim_proposals
 import evolution_approval as approval_levels
 import evolution_batch
@@ -30,7 +32,7 @@ MISFITS = ('undeclared_predicate', 'value_type', 'object_fields', 'temporal_valu
 # What a reader sees of a version. Repair reviews and quoted date evidence stay internal.
 SHOWN = ('version', 'value', 'effective_from', 'effective_to', 'sources', 'field_updates', 'origin', 'contributor',
          'original_authors', 'capture_method', 'recorded_at', 'reason', 'approved_by', 'approval_sources',
-         'standing_rule', 'repair_id', 'rollback_of', 'rollback_reason', 'change_id', 'undo_of')
+         'standing_rule', 'repair_id', 'rollback_of', 'rollback_reason', 'change_id', 'undo_of', 'writer')
 
 
 def _fields(value):
@@ -189,7 +191,7 @@ def _field(entry):
 
 def _change(engine, change, readable):
     shown = {key: copy.deepcopy(change[key]) for key in ('change_id', 'action', 'claims', 'created', 'approval', 'contributor',
-                                                         'recorded_at', 'undoes', 'undone_by') if key in change}
+                                                         'writer', 'recorded_at', 'undoes', 'undone_by') if key in change}
     words = change.get('approval_sources')
     if words:
         readable = _available(engine, words) and readable
@@ -230,6 +232,7 @@ def _record(engine, state, change_id, action, claims, created, reason, approval,
     state.setdefault('claim_changes', {})[change_id] = {
         'change_id': change_id, 'action': action, 'claims': sorted(claims), 'created': created, 'reason': reason,
         'approval': approval, 'contributor': engine.worker_id or 'local-client', 'recorded_at': recorded_at, **own,
+        'writer': provenance.current(),
         **({'approved_by': approved_by, 'approval_sources': copy.deepcopy(approval_sources)}
            if approval == approval_levels.EXPLICIT else {})}
 
@@ -281,7 +284,7 @@ def relabel(engine, state, change_id, claims, reason, approved_by, approval_sour
             **retained, 'version': claim['version'] + 1, **fields, 'origin': first['origin'],
             'original_authors': sorted(authors | set(first['original_authors']) | set(claim['original_authors'])),
             'contributor': engine.worker_id or 'local-client', 'capture_method': RELABEL, 'reason': reason,
-            'recorded_at': recorded_at, 'change_id': change_id})
+            'recorded_at': recorded_at, 'change_id': change_id, 'writer': provenance.current()})
         domains.add(row['domain'])
         results.append({'claim_id': item['claim_id'], 'version': claim['version'] + 1, 'approval': fields['approval'],
                         'fields': {field: entry['approval'] for field, entry in support.items()}})
@@ -380,7 +383,8 @@ def _split(engine, state, change_id, row, claim, item, recorded_at):
         saved['split_from'] = {'claim_id': claim['claim_id'], 'version': claim['version'], 'change_id': change_id}
         # Where a source names no author, keep every author the claim had rather than drop one.
         known = [source.get('author') for source in _checked(engine, fields['sources'])]
-        saved['versions'][0].update(fields, capture_method='split', recorded_at=recorded_at, original_authors=sorted(
+        saved['versions'][0].update(fields, capture_method='split', recorded_at=recorded_at, writer=provenance.current(),
+                                    original_authors=sorted(
             set(filter(None, known)) | (set() if all(known) else set(claim['original_authors']))))
         claim_proposals.settle_capture(state, engine._latest(saved))
         ids.append(part_id)
@@ -464,7 +468,7 @@ def undo(engine, state, change_id, undone, claim_ids, reason, approval, approved
     _authorized(engine, touched, approval, approved_by, approval_sources)
     for claim_id, row in relabelled.items():
         row['versions'].append({**copy.deepcopy(row['versions'][-2]), 'version': row['versions'][-1]['version'] + 1,
-                                'capture_method': UNDO, 'recorded_at': recorded_at, 'undo_of': undone})
+                                'capture_method': UNDO, 'recorded_at': recorded_at, 'undo_of': undone, 'writer': provenance.current()})
     split = {row['split_from']['claim_id'] for row in parts.values()}
     for claim_id, row in retired.items():
         if claim_id in split and not evolution_updates.available(engine._evidence(engine._latest(row))):

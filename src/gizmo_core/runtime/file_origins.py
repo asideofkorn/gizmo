@@ -10,13 +10,14 @@ from pathlib import Path
 import tempfile
 
 import file_import
+import video_capture
 
-IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".heic", ".heif"}
+MEDIA_EXTENSIONS = {".png", ".jpg", ".jpeg", ".gif", ".heic", ".heif", *video_capture.EXTENSIONS}
 EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
 
 
 def fingerprint(row):
-    """SHA-256 of what a saved input holds: an image's or document's original bytes, otherwise its text."""
+    """SHA-256 of what a saved input holds: an image's, document's or video's original bytes, otherwise its text."""
     if row.get("capture_kind") == "original_media":
         return (row.get("original_image") or row.get("original_file") or {}).get("sha256")
     return row.get("content_sha256")
@@ -39,8 +40,8 @@ def origin(path, broad=None):
 
 
 def scan(folders, max_bytes=file_import.MAX_FILE_BYTES):
-    """{sha256: [paths]} for the text exports and images under these folders, skipping hidden ones."""
-    wanted = file_import.EXTENSIONS | IMAGE_EXTENSIONS
+    """{sha256: [paths]} for the text exports, images and videos under these folders, skipping hidden ones."""
+    wanted = file_import.EXTENSIONS | MEDIA_EXTENSIONS
     index = {}
     for folder in folders:
         folder = Path(folder).expanduser().resolve()

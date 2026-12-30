@@ -4,6 +4,8 @@ import hashlib
 import json
 import re
 
+import provenance
+
 OBSERVATIONS = "personal/inventory/observations.json"
 STATUS = {"open", "completed"}
 
@@ -43,8 +45,11 @@ def _observations(state):
     return rows
 
 
-def _history(status, revision, op, timestamp):
-    return {"status": status, "base_revision": revision, "operation_id": op, "at": timestamp}
+def _history(status, revision, op, timestamp, writer=None):
+    # Each change says who made it; a later change never inherits an earlier writer. A change no write
+    # made (an open entry derived from an older observation) passes provenance.unknown().
+    return {"status": status, "base_revision": revision, "operation_id": op, "at": timestamp,
+            "writer": writer or provenance.current()}
 
 
 def _row(source_id, revision, path, title, context, priority, due_date, history, locator=None, evidence=None):
@@ -73,11 +78,28 @@ def rows(state, revision):
         source_rev = source_rev or state.source_revision(OBSERVATIONS)
         tasks[_id(source_id)] = _row(source_id, source_rev, OBSERVATIONS, raw, None,
                                     obs.get("priority"), obs.get("due_date"),
-                                    [_history("open", source_rev, None, obs.get("captured_at"))])
+                                    [_history("open", source_rev, None, obs.get("captured_at"),
+                                              provenance.unknown())])
     return tasks
 
 
-def select(state, revision, query=None, status=None):
+SUMMARY_NOTE = (
+    "Every matching task is listed, each with task_id, title and status. due_date and priority appear only when recorded. "
+    "has_context marks a task with more to read. row_fields_left_out names every field not shown. "
+    "Read them with find_tasks(query=<task_id>) before citing a task or relying on its details.")
+
+
+def _summary(row):
+    short = {key: row[key] for key in ("task_id", "title", "status")}
+    short.update({key: row[key] for key in ("due_date", "priority") if row.get(key) is not None})
+    if row.get("context"):
+        short["has_context"] = True
+    return short
+
+
+def select(state, revision, query=None, status=None, detail="full"):
+    if detail not in ("full", "summary"):
+        raise ValueError("Expected detail full or summary.")
     if status is not None and status not in STATUS:
         raise ValueError("Expected open or completed.")
     candidates = list(rows(state, revision).values())
@@ -92,8 +114,13 @@ def select(state, revision, query=None, status=None):
             searchable = " ".join((row["title"], row["source_id"], row["context"] or ""))
             return len(tokens.intersection(re.findall(r"\w+", searchable.casefold())))
         candidates = exact or [r for r in sorted(candidates, key=score, reverse=True) if score(r)]
-    return {"revision": revision, "matches": candidates, "status": (
+    result = {"revision": revision, "matches": candidates, "status": (
         "no_match" if not candidates else "ambiguous" if query and len(candidates) > 1 else "candidates")}
+    if detail == "summary":
+        shown = {"task_id", "title", "status", "due_date", "priority"}
+        result.update(matches=[_summary(row) for row in candidates], detail="summary", total=len(candidates),
+                      detail_note=SUMMARY_NOTE, row_fields_left_out=sorted({key for row in candidates for key in row} - shown))
+    return result
 
 
 def evidence(state, task):
@@ -146,7 +173,9 @@ def capture(core, state, revision, op, source_id, source_revision, title, contex
     if source_id in inputs:
         source, = core._raw_inputs(state, source_id)
         if source["revision"] != source_revision:
-            raise ValueError("Input revision does not match its receipt.")
+            raise ValueError(f"source_revision must be this input's own revision, {source['revision']} (the revision "
+                             "its capture_input returned, or expansion.revision in its get_context match), not the "
+                             "workspace revision.")
         path = source["path"]
         text = source["content"]
     else:  # an inventory observation

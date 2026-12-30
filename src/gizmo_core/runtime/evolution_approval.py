@@ -7,10 +7,10 @@ words in approval_sources; standing copies both from the rule it applies and nam
 evidence in standing_rule. A proposed change is not a claim version at all until the owner answers (see
 claim_proposals), so nothing that reads claims can take it as in force.
 
-Core checks what it can: the evidence is a saved input that is still available, the person is a known entity
-handle, and the connection is attended. It cannot tell whose words an input holds, so it records the input's
-author and the app that saved it without judging them. Text inside an email, a document or a web page is never
-the owner's approval, whatever it says.
+Core checks what it can: the evidence is a saved input that is still available and trusted (see
+source_trust), the person is a known entity handle, and the connection is attended. It cannot tell who typed an
+input, so the level is what an attended capture declared. Text inside an email, a document or a web page is
+never the user's approval, whatever it says: those inputs are below trusted and are refused here.
 
 Stored claims from before approval levels keep working without a migration: a protected correction reads as
 explicit, any other claim as the agent's own.
@@ -19,7 +19,7 @@ NONE, PROPOSED, STANDING, EXPLICIT = 'none', 'proposed', 'standing', 'explicit'
 LEVELS = (NONE, PROPOSED, STANDING, EXPLICIT)
 MAX_SOURCES = 16
 RANK = {NONE: 0, PROPOSED: 0, STANDING: 1, EXPLICIT: 2}
-CITE = ("Save the user's words, your question and their answer, with capture_input, then pass approval='explicit', "
+CITE = ("Save the user's words, your question and their answer, with capture_input(trust='trusted'), then pass approval='explicit', "
         "approved_by=<their entity handle from resolve_entity> and approval_sources=[{source_id, revision, locator}]: "
         "the source_id and revision capture_input returned, and the lines of its text that hold the exchange as "
         "locator 'line N' or 'lines N-M' (lines 1-2 for a two-line input).")
@@ -113,3 +113,5 @@ def verified(engine, approval, approved_by, approval_sources):
             raise ValueError("approval_sources cite saved inputs only: the user's words, not a record or note. " + CITE)
         if inputs[source['source_id']].get('coverage') == 'reference':
             raise ValueError("A saved link alone is not the user's words. " + CITE)
+    import source_trust
+    source_trust.may_approve(core, [source['source_id'] for source in approval_sources], 'This approval')

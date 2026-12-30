@@ -35,6 +35,20 @@ class AdditiveSaveTests(unittest.TestCase):
         with self.assertRaises(Conflict):
             self.core.correct_record("op-add-fix", "op-add-obs2", "Wording", stale, text="After.")
 
+    def test_a_stale_edit_says_how_to_retry_and_the_retry_applies(self):
+        stale = self.core.discover()["revision"]
+        source = self.save("op-add-5", stale)["result"]["source_id"]
+        noted = self.core.capture_observation("op-add-obs3", "fiction", "Note", "Before.", [source], stale)
+        # The capture moved the workspace; a correction still naming the revision read before it is refused.
+        with self.assertRaises(Conflict) as caught:
+            self.core.correct_record("op-add-fix2", "op-add-obs3", "Wording", stale, text="After.")
+        message = str(caught.exception)
+        self.assertTrue(message.startswith("Workspace revision changed"))
+        for part in ("Nothing was changed", "revision your latest save returned", "discover", "same operation_id"):
+            self.assertIn(part, message)
+        fixed = self.core.correct_record("op-add-fix2", "op-add-obs3", "Wording", noted["revision"], text="After.")
+        self.assertEqual(fixed["result"]["text"], "After.")
+
     def test_retry_with_the_same_operation_id_still_applies_once(self):
         stale = self.core.discover()["revision"]
         first = self.save("op-add-4", stale)

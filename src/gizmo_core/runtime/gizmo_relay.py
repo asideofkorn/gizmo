@@ -55,8 +55,10 @@ META_FILE = "gizmo/file"
 META_FILES = "gizmo/files"
 # Hidden folders where chat apps keep files the user attached; allowed despite the hidden-folder rule.
 UPLOAD_FOLDERS = {(".claude", "uploads"), (".codex", "attachments")}
-EXTENSIONS = {"image/png": ".png", "image/jpeg": ".jpg", "image/heic": ".heic", "image/heif": ".heif",
-              "application/pdf": ".pdf"}
+EXTENSIONS = {"image/png": ".png", "image/jpeg": ".jpg", "image/gif": ".gif", "image/heic": ".heic", "image/heif": ".heif",
+              "application/pdf": ".pdf", "video/mp4": ".mp4", "video/quicktime": ".mov"}
+# Files capture_file keeps as original bytes. (Same names as document_capture.EXTENSIONS: the relay is stdlib-only.)
+BYTE_FILES = (".pdf", ".mp4", ".mov")
 
 
 def _roots():
@@ -98,7 +100,7 @@ def origin(resolved, raw):
 
 
 def resolve_paths(name, arguments, meta=None):
-    """Replace a local path with the file's bytes (images, PDFs) or text (other files) before forwarding.
+    """Replace a local path with the file's bytes (images, PDFs, videos) or text (other files) before forwarding.
     A name the chat gave is kept; the file's own name, folder and SHA-256 go in meta[META_FILE]."""
     if name in LOOKUP_TOOLS:
         return _resolve_lookup(arguments, meta)
@@ -106,14 +108,15 @@ def resolve_paths(name, arguments, meta=None):
         return arguments
     resolved, raw = read_local(arguments["path"])
     arguments = {k: v for k, v in arguments.items() if k != "path"}
-    # A PDF travels as bytes; Core checks it. (Same test as document_capture.is_document: the relay is stdlib-only.)
-    if name == "capture_image" or resolved.name.casefold().endswith(".pdf") or raw[:5] == b"%PDF-":
+    # A PDF or video travels as bytes; Core checks it.
+    if name == "capture_image" or resolved.name.casefold().endswith(BYTE_FILES) or raw[:5] == b"%PDF-":
         arguments["data_base64"] = base64.b64encode(raw).decode("ascii")
     else:
         try:
             arguments["content"] = raw.decode("utf-8")
         except UnicodeDecodeError:
-            raise ValueError("capture_file keeps text files and PDFs; save images with capture_image.") from None
+            raise ValueError("capture_file keeps text files, PDFs and MP4 or MOV videos; save images with "
+                             "capture_image.") from None
     arguments.setdefault("filename", resolved.name)
     if meta is not None:
         meta[META_FILE] = origin(resolved, raw)

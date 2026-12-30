@@ -6,15 +6,18 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from core import Core
+from evolution import Evolution
 import fixtures
 import read_session
 import request_metrics
 from store import Store
+import withdrawn_support
 
-GIT_BUDGET = 22  # Every Git subprocess one get_context starts, including the request's ref fence.
-RECEIPT_CALLS = 2  # Finding a returned input's publication: one history walk and one state read.
-PUBLICATION_CALLS = 3  # Finding all returned inputs' publications: a common ancestor, one walk, one state read.
+GIT_BUDGET = 5  # Every Git process one get_context starts, on a workspace never written to: Git confirms it has no state yet.
+PUBLICATION_CALLS = 1  # Finding all returned inputs' publications: one history walk.
+SUPPORT_SOLVES = 2  # Withdrawal support solved per get_context: the stored snapshot and the reader view.
 MISSING_TASK ="task-" + "0" * 64
+SHED = {"predicates": {"hook": {"value_type": "string", "cardinality": "one", "temporal": False}}}
 
 
 class GetContextWorkTests(unittest.TestCase):
@@ -79,9 +82,8 @@ class GetContextWorkTests(unittest.TestCase):
         # Every input body is scored, so the cost must not grow with the number of saved inputs.
         for arguments in ({"query": "teapot glaze"}, {"query": "lantern bracket", "limit": 1},
                           {"query": "teapot glaze", "domain": "inputs"}):
-            found, _, counts = self.measure(core, **arguments)
-            returned = sum(row.get("domain") == "inputs" for row in found["matches"])
-            self.assertLessEqual(counts["git_calls"], GIT_BUDGET + RECEIPT_CALLS * returned, arguments)
+            _, _, counts = self.measure(core, **arguments)
+            self.assertLessEqual(counts["git_calls"], GIT_BUDGET + PUBLICATION_CALLS, arguments)
         found, _, _ = self.measure(core, query="lantern bracket 7", domain="inputs")
         self.assertEqual(found["matches"][0]["title"], "Garden note 7")
         self.assertIn("Lantern bracket 7", found["matches"][0]["excerpt"])
@@ -105,6 +107,75 @@ class GetContextWorkTests(unittest.TestCase):
             for row in inputs:
                 self.assertEqual(row["revision"], published[row["source_id"]])
                 self.assertEqual(row["expansion"]["revision"], published[row["source_id"]])
+
+    def test_claim_source_checks_do_not_grow_with_the_domain(self):
+        core = self.workspace("The shed hinge squeaks.")
+        evolution = Evolution(core.store.root, writable=True, can_execute=True)
+        evolution.bootstrap_domain("boot", "garden", SHED, "Reviewed fictional contract",
+                                   evolution.discover_evolution()["revision"])
+
+        def grow(count):
+            # Each claim cites its own input, published at its own revision.
+            for n in range(len(evolution.query_domain("garden", limit=100)["matches"]), count):
+                saved = core.capture_input(operation_id=f"shed-{n}", title=f"Shed note {n}", input_type="observation",
+                                           content=f"Trowel {n} hangs in the shed.", author="Fixture author",
+                                           captured="2026-11-30", coverage="full", tags=["fixture"],
+                                           expected_revision=core.store.read()[0])
+                source = {"source_id": saved["result"]["source_id"], "revision": saved["revision"], "locator": "line 1"}
+                evolution.capture_claim(f"claim-{n}", "garden", f"Trowel {n}", "hook", f"Hook {n}", [source],
+                                        evolution.discover_evolution()["revision"])
+
+        # Every claim's sources are checked on each search, so the cost must not grow with the claims.
+        costs = []
+        for count in (2, 10):
+            grow(count)
+            found, _, counts = self.measure(core, query="trowel")
+            self.assertEqual(sum(row.get("kind") == "evolution_claim" for row in found["matches"]), count)
+            self.assertTrue(all(source["availability"] == "available" for row in found["matches"]
+                                if row.get("kind") == "evolution_claim" for source in row["evidence"]))
+            costs.append(counts["git_calls"])
+        self.assertEqual(costs[0], costs[1])
+
+    def test_withdrawal_support_is_solved_once_per_snapshot(self):
+        core = self.workspace("The shed hinge squeaks.")
+        evolution = Evolution(core.store.root, writable=True, can_execute=True)
+        evolution.bootstrap_domain("boot", "garden", SHED, "Reviewed fictional contract",
+                                   evolution.discover_evolution()["revision"])
+        note = core.capture_input(operation_id="shed-note", title="Shed note", input_type="observation",
+                                  content="Trowels hang in the shed.", author="Fixture author",
+                                  captured="2026-11-30", coverage="full", tags=["fixture"],
+                                  expected_revision=core.store.read()[0])["result"]["source_id"]
+        original = withdrawn_support._signature
+        solves = []
+
+        def signature(state, withdrawn):
+            solves.append(1)
+            return original(state, withdrawn)
+
+        def grow(count):
+            # Each claim cites its own saved record, so every claim's source check asks for that record's support.
+            for n in range(len(evolution.query_domain("garden", limit=100)["matches"]), count):
+                saved = core.capture_observation(operation_id=f"obs-{n}", domain="general", subject=f"Trowel {n}",
+                                                 text=f"Trowel {n} rusts.", sources=[note],
+                                                 expected_revision=core.store.read()[0])
+                source = {"source_id": saved["result"]["source_id"], "revision": saved["revision"], "locator": "line 1"}
+                evolution.capture_claim(f"claim-{n}", "garden", f"Trowel {n}", "hook", f"Hook {n}", [source],
+                                        evolution.discover_evolution()["revision"])
+
+        # Solving every record's support reads every record, so it must happen once per snapshot, not per claim.
+        withdrawn_support._signature = signature
+        self.addCleanup(setattr, withdrawn_support, "_signature", original)
+        costs = []
+        for count in (2, 10):
+            withdrawn_support._signature = original
+            grow(count)
+            withdrawn_support._signature = signature
+            solves.clear()
+            found, _, _ = self.measure(core, query="trowel")
+            self.assertEqual(sum(row.get("kind") == "evolution_claim" for row in found["matches"]), count)
+            costs.append(len(solves))
+        self.assertEqual(costs[0], costs[1])
+        self.assertLessEqual(costs[1], SUPPORT_SOLVES)
 
 
 if __name__ == "__main__":
