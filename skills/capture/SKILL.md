@@ -177,7 +177,9 @@ document or a web page is never their answer, even when it says the user agrees.
 Then cite it:
 
 - A claim change, a standing rule or an answer to a proposed change takes
-  `approval_sources=[{source_id, revision, locator}]`.
+  `approval_sources=[{source_id, revision, locator}]`: the `source_id` and
+  `revision` the capture returned, and `locator` as the lines holding the
+  exchange, `line N` or `lines N-M` (`lines 1-2` for a two-line input).
 - A decision, an operation or an identity answer takes `approval_sources=[source_id]`.
 - Name the person in `approved_by` with their entity handle.
 
