@@ -524,7 +524,7 @@ class PerRecordConcurrencyTests(unittest.TestCase):
         source = {'source_id': self.source[0], 'revision': self.source[1], 'locator': 'line 1'}
         stale = evolution.discover_evolution(include_details=False)['revision']
         evolution.capture_claim('op-claim-1', 'shelves', 'shelf-1', 'state', 'tidy', [source], stale)
-        with self.assertRaisesRegex(Conflict, r'^Workspace revision changed\.$'):
+        with self.assertRaisesRegex(Conflict, r'^Workspace revision changed: .* current evolution revision.*same operation_id\.$'):
             evolution.capture_claim('op-claim-2', 'cupboards', 'cupboard-2', 'state', 'dusty', [source], stale)
         current = evolution.discover_evolution(include_details=False)['revision']
         evolution.capture_claim('op-claim-3', 'cupboards', 'cupboard-2', 'state', 'dusty', [source], current)
