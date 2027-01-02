@@ -209,6 +209,7 @@ class Snapshot(dict):
         self._listing = None
         self._fetched = {}
         self.receipt_edits = {}
+        self.original_bytes = {}  # {source ID: (bytes, recorded original)} to commit with this state, on PostgreSQL
         self.published = None  # the revision this state was published as, once its own write commits
 
     def source_revision(self, path):
@@ -837,9 +838,8 @@ class Store:
         if original_ids:
             from image_capture import Originals
             vault = Originals(self)
-            with vault.write_lock():
-                for source_id in original_ids:
-                    vault.erase(source_id)
+            for source_id in original_ids:
+                vault.erase(source_id)
         if not needed:
             return report
         mapping = {}

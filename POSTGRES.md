@@ -137,7 +137,8 @@ gizmo-core-postgres --root /private/path/new-restored-root restore /private/path
 ```
 
 Backup takes one consistent workspace snapshot plus hash-checked referenced
-original images. It includes receipts, historical payloads, jobs/attempts,
+originals, written as files wherever the workspace keeps them. Restore puts them
+back where they were: in files or in the database. It includes receipts, historical payloads, jobs/attempts,
 contracts/evaluations, outbox and subscriber progress. It excludes unrelated
 workspaces, credentials and logs. Restore requires a new directory and workspace
 identity, verifies all hashes, preserves opaque revisions and durable progress,
@@ -150,6 +151,52 @@ After PostgreSQL accepts writes, switching to the old Git workspace loses those
 writes. Roll back to a compatible PostgreSQL runtime against the same state, or
 restore and reconcile every later receipt/event before resuming. If write
 preservation cannot be demonstrated, remain stopped and repair forward.
+
+## Where originals are kept
+
+The original bytes of images, PDFs and videos are files in the private originals
+folder by default. A workspace can keep them in its database instead. Choose that
+when a process that serves the workspace should have no access to any folder, or when
+you want one thing to back up and guard.
+
+```sh
+gizmo-core-postgres --root "$HOME/.local/share/gizmo-personal" move-originals --to database
+```
+
+- **The move.** It applies the current schema, copies every original a current record
+  names, checks each copy against its recorded size and SHA-256, then switches the
+  workspace in one transaction. The workspace stays in use while it copies; saves wait
+  only for the switch. A missing or damaged original stops it, and nothing is switched.
+  Running it again carries on. `--to files` moves everything back.
+- **The earlier copies stay** until you erase them. Check the workspace, take a new
+  backup, then run `clean-originals --unused-copies`, which first checks every original
+  in use. This cannot be undone.
+- **Every process agrees.** The location is a row in the database
+  (`gizmo_pg_original_location`), not a setting in `postgres.json`. Update every server
+  and worker to a version with this command before moving: an older one looks only in
+  the folder. Before rolling back to an older version, move back to files.
+- **Saves.** In the database, an original commits in the same transaction as its record.
+  The database itself checks each row's size and hash.
+- **Withdrawal** erases the bytes in both places. A connection that isn't allowed to
+  erase them still withdraws the record, so no read returns the file, and its answer says
+  the bytes remain. The operator's `clean-originals` erases those.
+- **Size.** The database grows by the size of the originals, at most 20 MiB each.
+
+### A login that can add originals but not erase them
+
+To run a server under its own database login, grant it only what it needs. For originals
+that is:
+
+```sql
+GRANT SELECT ON gizmo_pg_original_location TO example_server;
+GRANT SELECT, INSERT ON gizmo_pg_originals TO example_server;
+```
+
+Without `UPDATE` and `DELETE`, nothing that login runs can change or erase an original,
+and only the operator's `clean-originals` or `purge-withdrawn` erases what it withdrew.
+Row-level security keeps rows to the workspace the connection names, so a login meant for
+one workspace also needs a policy that fixes that name. Upload links still keep their link
+table in a folder beside the originals folder.
 
 ## Search index
 

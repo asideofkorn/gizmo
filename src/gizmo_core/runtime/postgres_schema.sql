@@ -145,3 +145,28 @@ END $policy$;
 -- domain; all roots settle before another batch can be admitted.
 CREATE UNIQUE INDEX IF NOT EXISTS gizmo_pg_workspace_active_batch ON gizmo_pg_batches(workspace,scope) WHERE status='active';
 CREATE UNIQUE INDEX IF NOT EXISTS gizmo_pg_workspace_active_batch_record ON gizmo_pg_records(workspace,scope) WHERE kind='batch' AND status='active';
+-- Where a workspace keeps the original bytes of its images, PDFs and videos. No row means files, in the private
+-- originals folder; gizmo-core-postgres move-originals changes it once every original is copied and verified.
+CREATE TABLE IF NOT EXISTS gizmo_pg_original_location (
+ workspace text PRIMARY KEY REFERENCES gizmo_pg_workspaces,
+ location text NOT NULL CHECK(location IN ('files','database')));
+-- The bytes, for a workspace that keeps them here. The database itself checks the size and hash of every row. A login
+-- with only SELECT and INSERT can read and add originals, never change or erase one.
+CREATE TABLE IF NOT EXISTS gizmo_pg_originals (
+ workspace text NOT NULL REFERENCES gizmo_pg_workspaces, source_id text NOT NULL,
+ sha256 text NOT NULL, size_bytes bigint NOT NULL CHECK(size_bytes>0), content bytea NOT NULL,
+ created_at timestamptz NOT NULL DEFAULT clock_timestamp(), PRIMARY KEY(workspace,source_id),
+ CHECK(octet_length(content)=size_bytes), CHECK(encode(sha256(content),'hex')=sha256));
+-- Images, PDFs and videos are already compressed.
+ALTER TABLE gizmo_pg_originals ALTER COLUMN content SET STORAGE EXTERNAL;
+DO $policy$
+DECLARE item text;
+BEGIN
+ FOREACH item IN ARRAY ARRAY['original_location','originals'] LOOP
+  EXECUTE format('ALTER TABLE gizmo_pg_%I ENABLE ROW LEVEL SECURITY',item);
+  EXECUTE format('ALTER TABLE gizmo_pg_%I FORCE ROW LEVEL SECURITY',item);
+  IF NOT EXISTS (SELECT FROM pg_policies WHERE tablename='gizmo_pg_'||item AND policyname='workspace_isolation') THEN
+   EXECUTE format('CREATE POLICY workspace_isolation ON gizmo_pg_%I USING (workspace = current_setting(''gizmo.workspace'',true)) WITH CHECK (workspace = current_setting(''gizmo.workspace'',true))',item);
+  END IF;
+ END LOOP;
+END $policy$;

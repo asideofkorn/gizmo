@@ -15,6 +15,8 @@ from typing import Literal
 
 from PIL import Image
 
+from store import Conflict
+
 
 ImageMime = Literal["image/png", "image/jpeg", "image/gif", "image/heic", "image/heif"]
 # Originals live in the private artifact folder, not in database rows, so a whole phone photo fits.
@@ -296,10 +298,16 @@ class OriginalUnavailable(ValueError):
 
 
 class Originals:
-    """Local sidecar for one Git workspace and its shared publication ref."""
+    """The original bytes of one workspace's images, PDFs and videos.
+
+    They are files in a private folder. A PostgreSQL workspace can keep them in its database instead
+    (postgres_originals): then this opens no file, and new bytes commit in the same transaction as their record."""
 
     def __init__(self, store):
-        if getattr(store, "is_postgres", False):
+        self.store = store
+        self.postgres = bool(getattr(store, "is_postgres", False))
+        self._in_database = False  # Fixed by write_lock for the writes made under it.
+        if self.postgres:
             self.root = store.artifact_root
             return
         common = store._git("rev-parse", "--path-format=absolute", "--git-common-dir")
@@ -312,6 +320,25 @@ class Originals:
 
     @contextmanager
     def write_lock(self):
+        """Hold this around a save that adds originals, and around its commit."""
+        if self.postgres:
+            import postgres_originals
+            if postgres_originals.location(self.store) == "database":
+                # The commit takes the workspace row lock and checks the location again, so no file lock is needed.
+                self._in_database = True
+                try:
+                    yield
+                finally:
+                    self._in_database = False
+                return
+        with self.files_lock():
+            # A move to the database holds the same lock while it changes the location.
+            if self.postgres and postgres_originals.location(self.store) == "database":
+                raise Conflict("This workspace's originals just moved into its database; retry with the same operation_id.")
+            yield
+
+    @contextmanager
+    def files_lock(self):
         self.root.mkdir(mode=0o700, exist_ok=True)
         _sync_directory(self.root.parent)
         if self.root.is_symlink() or self.root.stat().st_mode & 0o077:
@@ -325,10 +352,18 @@ class Originals:
                 partial.unlink()
             yield
 
-    def put(self, source_id, raw, original):
+    def put(self, source_id, raw, original, state):
+        """Keep the bytes of the record that state is about to commit."""
+        if self._in_database:
+            self._path(source_id)
+            state.original_bytes[source_id] = (raw, original)
+            return
+        self.put_file(source_id, raw, original)
+
+    def put_file(self, source_id, raw, original):
         target = self._path(source_id)
         if target.exists() or target.is_symlink():
-            self.read(source_id, original)
+            self.read_file(source_id, original)
             _sync_directory(self.root)
             return
         with NamedTemporaryFile(dir=self.root, prefix=".incoming-", delete=False) as temporary:
@@ -343,14 +378,53 @@ class Originals:
                 staged.unlink(missing_ok=True)
 
     def read(self, source_id, original):
+        self._path(source_id)
+        if self.postgres:
+            import postgres_originals
+            with self.store._connect() as conn:
+                if postgres_originals.location(self.store, conn) == "database":
+                    return self.verified(postgres_originals.read(self.store, conn, source_id), original)
+        return self.read_file(source_id, original)
+
+    def read_file(self, source_id, original):
         try:
             raw = read_file(self._path(source_id))
         except (OSError, ValueError):
             raise OriginalUnavailable("The stored image original is unavailable.") from None
+        return self.verified(raw, original)
+
+    @staticmethod
+    def verified(raw, original):
+        if raw is None:
+            raise OriginalUnavailable("The stored image original is unavailable.")
         if len(raw) != original["size_bytes"] or hashlib.sha256(raw).hexdigest() != original["sha256"]:
             raise OriginalUnavailable("The stored image original does not match its receipt.")
         return raw
 
     def erase(self, source_id):
+        """Erase a withdrawn original wherever a copy is, and say whether every copy is gone.
+
+        A move leaves the earlier copy in place until the operator removes it, so both places are erased. A
+        connection that may not erase (a login without DELETE, or without the folder) leaves the bytes, which no
+        read returns once the record is withdrawn, for gizmo-core-postgres clean-originals."""
+        self._path(source_id)
+        erased = True
+        in_database = False
+        if self.postgres:
+            import postgres_originals
+            in_database = postgres_originals.location(self.store) == "database"
+            erased = postgres_originals.erase(self.store, source_id)
+        try:
+            if in_database and not self.root.exists():
+                return erased
+            with self.files_lock():
+                self.erase_file(source_id)
+        except PermissionError:
+            if not in_database:
+                raise
+            return False
+        return erased
+
+    def erase_file(self, source_id):
         self._path(source_id).unlink(missing_ok=True)
         _sync_directory(self.root)

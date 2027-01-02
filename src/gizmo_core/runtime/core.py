@@ -1191,7 +1191,7 @@ class Core(UploadTools):
             same = _same_as(state, source_id, original["sha256"], source_ref)
             if upload:
                 upload["before"](state, source_id)
-            vault.put(source_id, raw, original)
+            vault.put(source_id, raw, original, state)
             row = _put_input(state, operation_id, {**metadata, "captured": capture_date}, b"", fields)
             if upload:
                 upload["apply"](state, row)
@@ -1392,7 +1392,7 @@ class Core(UploadTools):
                 upload["before"](state, source_id)
             if vault:
                 # Publish the bytes first: no reader can address them until the record commits.
-                vault.put(source_id, raw, original)
+                vault.put(source_id, raw, original, state)
             row = _put_input(state, operation_id, metadata, body, fields)
             if upload:
                 upload["apply"](state, row)
@@ -1611,6 +1611,8 @@ class Core(UploadTools):
         _required(source_id, "source ID")
         _required(reason, "reason")
 
+        tombs = []
+
         def apply(state, rev):
             if source_id in state.get("withdrawn_inputs", {}):
                 raise ValueError("This input was already withdrawn.")
@@ -1623,6 +1625,7 @@ class Core(UploadTools):
                     "writer": provenance.current()}  # who withdrew it, not who saved it
             if row.get("capture_kind") == "original_media":
                 tomb["capture_kind"] = "original_media"
+            tombs.append(tomb)
             tasks = sorted(t["task_id"] for t in task_domain.rows(state, rev).values() if t["source_id"] == source_id)
             records = sorted(e["source_id"] for e in state.get("events", {}).values() if source_id in e["sources"])
             entities = entity_domain.derived(state, source_id)
@@ -1659,10 +1662,15 @@ class Core(UploadTools):
         if include_dependents:
             payload["include_dependents"] = True
         receipt = self._write(operation_id, payload, expected_revision, apply)
-        if receipt["result"].get("capture_kind") == "original_media":
-            vault = image_capture.Originals(self.store)
-            with vault.write_lock():
-                vault.erase(source_id)
+        # Asked of the tombstone, not the receipt: PostgreSQL redacts a withdrawn source's details from the receipt it
+        # returns. A retry of a finished withdrawal runs no apply, so it reads the tombstone.
+        tomb = tombs[-1] if tombs else self._read()[1].get("withdrawn_inputs", {}).get(source_id, {})
+        if tomb.get("capture_kind") == "original_media":
+            if not image_capture.Originals(self.store).erase(source_id):
+                # In the answer only: the stored receipt says what was withdrawn, not who could erase.
+                receipt = {**receipt, "original_bytes": "No read returns this file any more, but this connection may "
+                                                        "not erase its stored bytes. The operator's clean-originals "
+                                                        "command erases them."}
         # The link table is outside the workspace: an upload with no file left keeps nothing there either.
         if uploads.Links(self.store, create=False).path.exists():
             uploads.forget_withdrawn(self.store, self._read()[1])

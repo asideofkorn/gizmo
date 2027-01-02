@@ -1241,6 +1241,9 @@ class PostgresStore:
                         raise PermissionError('Cannot overwrite a withdrawn or unauthorized source.')
                     conn.execute('INSERT INTO gizmo_pg_files VALUES (%s,%s,%s,%s,%s,%s)',
                                  (self.workspace,path,revision,seq,raw,hashlib.sha256(raw).hexdigest() if raw is not None else None))
+                if state.original_bytes:
+                    import postgres_originals
+                    postgres_originals.publish(self,conn,state.original_bytes)
                 self._sync_sources(conn,state,changes,revision,payload.get('tool') if isinstance(payload,dict) else None)
                 self._sync_lifecycle(conn,state,changes,revision)
                 if self.scope == 'core':
@@ -1581,9 +1584,8 @@ class PostgresStore:
         snapshot_cache.CACHE.clear()
         from image_capture import Originals
         vault=Originals(self)
-        with vault.write_lock():
-            for source_id in denied:
-                if source_id.startswith('input-') and len(source_id)==70:vault.erase(source_id)
+        for source_id in denied:
+            if source_id.startswith('input-') and len(source_id)==70:vault.erase(source_id)
         return {'purged_sources':len(denied),'verified_absent':False,
                 'verification':'Payload scrub completed; no claim of physical media or backup erasure.',
                 'backup_erasure':'Existing backups require separate retention enforcement.'}

@@ -31,6 +31,8 @@ from core import Core
 from evolution import Evolution
 from postgres_store import PostgresStore
 import postgres_store
+import postgres_originals
+import image_capture
 import read_session
 import request_metrics
 import evolution_identity
@@ -1694,6 +1696,193 @@ class PostgresEndToEndTests(unittest.TestCase):
                     listed = {tool.name for tool in (await session.list_tools()).tools}
                     self.assertNotIn('capture_input', listed)
         asyncio.run(run())
+
+
+class PostgresOriginalsTests(PostgreSQLFixture, unittest.TestCase):
+    """Originals kept in the database: saved with their record, movable both ways, erased where a login may."""
+
+    def setUp(self):
+        folder = TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name)
+        self.root = self.folder / "workspace"
+        super().setUp()
+        PostgresStore.initialize(self.root, os.environ["GIZMO_TEST_PG_DSN"], "synthetic-" + uuid4().hex,
+                                 dsn_env="GIZMO_TEST_PG_DSN")
+        self.core = Core(self.root, writable=True)
+        self.store = self.core.store
+        self.files = self.store.artifact_root
+
+    def image(self, operation):
+        from io import BytesIO
+        from PIL import Image
+        out = BytesIO()
+        Image.new("RGB", (2, 2), "#" + hashlib.sha256(operation.encode()).hexdigest()[:6]).save(out, format="PNG")
+        saved = self.core.capture_image(operation, self.store.read()[0], "image/png", title="Synthetic square",
+                                        data_base64=base64.b64encode(out.getvalue()).decode())
+        return saved["result"]["source_id"], out.getvalue()
+
+    def rows(self):
+        with self.store._connect() as conn:
+            return {key: bytes(raw) for key, raw in conn.execute(
+                "SELECT source_id,content FROM gizmo_pg_originals WHERE workspace=%s", (self.store.workspace,))}
+
+    def stored_files(self):
+        return {path.name for path in self.files.glob("input-*")}
+
+    def returned(self, source_id, core=None):
+        return base64.b64decode((core or self.core).get_image_original(source_id)["data_base64"])
+
+    def test_files_stay_the_default(self):
+        source, raw = self.image("one")
+        self.assertEqual((self.stored_files(), self.rows()), ({source}, {}))
+        self.assertEqual(self.returned(source), raw)
+
+    def test_a_move_keeps_every_original_readable_and_new_saves_need_no_folder(self):
+        first, raw = self.image("one")
+        moved = postgres_originals.move(self.store, "database")
+        self.assertEqual((moved["location"], moved["moved"], moved["originals"]), ("database", True, 1))
+        self.assertEqual(self.stored_files(), {first})  # The earlier copy waits for the operator.
+        self.assertFalse(postgres_originals.move(self.store, "database")["moved"])
+        self.assertEqual(postgres_originals.clean(self.store, unused_copies=True)["erased_files"], 1)
+        import shutil
+        shutil.rmtree(self.files)
+        second, other = self.image("two")
+        pdf = self.core.capture_file("pdf", self.store.read()[0], title="Synthetic document",
+                                     data_base64=PDF)["result"]["source_id"]
+        self.assertFalse(self.files.exists())
+        self.assertEqual(self.rows(), {first: raw, second: other, pdf: base64.b64decode(PDF)})
+        self.assertEqual([self.returned(key) for key in (first, second)], [raw, other])
+
+    def test_an_original_commits_only_with_its_record(self):
+        postgres_originals.move(self.store, "database")
+        with patch.object(PostgresStore, "_sync_sources", side_effect=RuntimeError("stop before commit")):
+            with self.assertRaises(RuntimeError):
+                self.image("one")
+        self.assertEqual(self.rows(), {})
+        source, raw = self.image("one")
+        self.assertEqual(self.image("one"), (source, raw))  # A retry has one effect.
+        self.assertEqual(self.rows(), {source: raw})
+
+    def test_a_save_that_races_a_move_is_refused_and_can_be_retried(self):
+        postgres_originals.move(self.store, "database")
+        original = PostgresStore._transact_once
+        def moved_meanwhile(store, *args):
+            with patch.object(PostgresStore, "_transact_once", original):
+                postgres_originals.move(store, "files")
+            return original(store, *args)
+        with patch.object(PostgresStore, "_transact_once", moved_meanwhile):
+            with self.assertRaisesRegex(Conflict, "retry with the same operation_id"):
+                self.image("one")
+        source, raw = self.image("one")
+        self.assertEqual((self.stored_files(), self.rows()), ({source}, {}))
+        self.assertEqual(self.returned(source), raw)
+
+    def test_a_move_back_to_files_restores_them(self):
+        first, raw = self.image("one")
+        postgres_originals.move(self.store, "database")
+        postgres_originals.clean(self.store, unused_copies=True)
+        second, _ = self.image("two")
+        self.assertEqual(self.stored_files(), set())
+        postgres_originals.move(self.store, "files")
+        self.assertEqual(self.stored_files(), {first, second})
+        self.assertEqual(postgres_originals.clean(self.store, unused_copies=True)["erased_from_database"], 2)
+        self.assertEqual(self.returned(first), raw)
+
+    def test_a_damaged_or_missing_original_stops_a_move(self):
+        source, _ = self.image("one")
+        (self.files / source).write_bytes(b"damaged")
+        with self.assertRaises(image_capture.OriginalUnavailable):
+            postgres_originals.move(self.store, "database")
+        self.assertEqual(postgres_originals.location(self.store), "files")
+
+    def test_cleanup_never_erases_the_last_good_copy(self):
+        source, raw = self.image("one")
+        postgres_originals.move(self.store, "database")
+        with self.store._connect() as conn:
+            conn.execute("DELETE FROM gizmo_pg_originals WHERE workspace=%s", (self.store.workspace,))
+        with self.assertRaises(image_capture.OriginalUnavailable):
+            postgres_originals.clean(self.store, unused_copies=True)
+        self.assertEqual((self.files / source).read_bytes(), raw)
+
+    def test_withdrawal_erases_the_file_and_a_retry_finishes_an_interrupted_one(self):
+        first, _ = self.image("one")
+        self.core.withdraw_input("withdraw-1", first, "fixture: user asked", self.store.read()[0])
+        self.assertEqual(self.stored_files(), set())
+        second, _ = self.image("two")
+        again = ("withdraw-2", second, "fixture: user asked", self.store.read()[0])
+        with patch.object(image_capture.Originals, "erase", side_effect=InterruptedError):
+            with self.assertRaises(InterruptedError):
+                self.core.withdraw_input(*again)
+        self.assertEqual(self.stored_files(), {second})
+        self.core.withdraw_input(*again)
+        self.assertEqual(self.stored_files(), set())
+
+    def test_withdrawal_erases_both_copies(self):
+        source, _ = self.image("one")
+        postgres_originals.move(self.store, "database")
+        receipt = self.core.withdraw_input("withdraw", source, "fixture: user asked", self.store.read()[0])
+        self.assertNotIn("original_bytes", receipt)
+        self.assertEqual((self.stored_files(), self.rows()), (set(), {}))
+
+    def test_a_login_that_may_only_read_and_add_cannot_erase_or_change(self):
+        import psycopg
+        postgres_originals.move(self.store, "database")
+        def grants(statement):
+            with psycopg.connect(self.store.dsn) as conn:
+                conn.execute(statement)
+        self.addCleanup(grants, "GRANT UPDATE, DELETE ON gizmo_pg_originals TO CURRENT_USER")
+        grants("REVOKE UPDATE, DELETE ON gizmo_pg_originals FROM CURRENT_USER")
+        source, raw = self.image("one")
+        self.assertEqual(self.returned(source), raw)
+        for statement in ("DELETE FROM gizmo_pg_originals", "UPDATE gizmo_pg_originals SET size_bytes=size_bytes"):
+            with self.assertRaises(psycopg.errors.InsufficientPrivilege), self.store._connect() as conn:
+                conn.execute(statement)
+        receipt = self.core.withdraw_input("withdraw", source, "fixture: user asked", self.store.read()[0])
+        self.assertIn("clean-originals", receipt["original_bytes"])
+        with self.assertRaises(ValueError):
+            self.core.get_image_original(source)
+        self.assertEqual(self.rows(), {source: raw})
+        grants("GRANT UPDATE, DELETE ON gizmo_pg_originals TO CURRENT_USER")
+        self.assertEqual(postgres_originals.clean(self.store)["erased_from_database"], 1)
+        self.assertEqual(self.rows(), {})
+
+    def test_the_database_refuses_bytes_that_do_not_match_their_hash(self):
+        import psycopg
+        with self.assertRaises(psycopg.errors.CheckViolation), self.store._connect() as conn:
+            conn.execute("INSERT INTO gizmo_pg_originals(workspace,source_id,sha256,size_bytes,content) "
+                         "VALUES (%s,'input-x',%s,3,%s)", (self.store.workspace, "0" * 64, b"abc"))
+
+    def test_another_workspace_cannot_see_an_original(self):
+        source, raw = self.image("one")
+        postgres_originals.move(self.store, "database")
+        other = PostgresStore.initialize(self.folder / "other", self.store.dsn, "synthetic-" + uuid4().hex,
+                                         dsn_env="GIZMO_TEST_PG_DSN")
+        with other._connect() as conn:
+            self.assertIsNone(postgres_originals.read(other, conn, source))
+            self.assertEqual(conn.execute("SELECT count(*) FROM gizmo_pg_originals").fetchone(), (0,))
+        self.assertEqual(postgres_originals.location(other), "files")
+
+    def test_a_backup_keeps_the_location_and_the_earlier_format(self):
+        from postgres_admin import backup, restore
+        source, raw = self.image("one")
+        postgres_originals.move(self.store, "database")
+        postgres_originals.clean(self.store, unused_copies=True)
+        archive = self.folder / "backup"
+        manifest = backup(self.store, archive)
+        self.assertEqual((manifest["format"], manifest["originals_location"]), (1, "database"))
+        self.assertEqual((archive / "originals" / source).read_bytes(), raw)
+        restore(archive, self.folder / "restored", self.store.dsn, "restored-" + uuid4().hex, dsn_env="GIZMO_TEST_PG_DSN")
+        restored = Core(self.folder / "restored")
+        self.assertEqual(postgres_originals.location(restored.store), "database")
+        self.assertEqual(list(restored.store.artifact_root.glob("input-*")), [])
+        self.assertEqual(self.returned(source, restored), raw)
+
+    def test_only_the_operator_moves_or_cleans(self):
+        reader = PostgresStore(self.root, role="reader")
+        for call in (lambda: postgres_originals.move(reader, "database"), lambda: postgres_originals.clean(reader)):
+            with self.assertRaises(PermissionError):
+                call()
 
 
 class PostgresRemoteConcurrencyTests(PostgreSQLFixture, test_remote_concurrency.ConcurrencyCase):
