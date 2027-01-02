@@ -1,7 +1,8 @@
 """Local PostgreSQL administration. Credentials are read only from environment.
 
 Backups contain one workspace's relational state and referenced image originals;
-they never sweep other workspaces, repository files, logs or credentials.
+they never sweep other workspaces, repository files, logs or credentials. Originals are
+written to a backup as files, whether the workspace keeps them as files or in its database.
 """
 import argparse
 import base64
@@ -13,6 +14,7 @@ from pathlib import Path
 import shutil
 import subprocess
 
+import postgres_originals
 from postgres_store import PostgresStore, _json
 
 TABLES = ('workspaces','revisions','scopes','records','record_versions','files','sources','receipts','events',
@@ -55,6 +57,7 @@ def backup(store,destination):
         for table in TABLES:
             cursor=conn.execute('SELECT * FROM gizmo_pg_'+table+' WHERE workspace=%s',(store.workspace,))
             tables[table]={'columns':[column.name for column in cursor.description], 'types':[column.type_code for column in cursor.description], 'rows':cursor.fetchall()}
+        where=postgres_originals.location(store,conn)
         revision=conn.execute('SELECT seq FROM gizmo_pg_workspaces WHERE workspace=%s',(store.workspace,)).fetchone()[0]
         images=[]
         for payload, in conn.execute("SELECT payload FROM gizmo_pg_records WHERE workspace=%s AND scope='core' AND collection='inputs'",(store.workspace,)):
@@ -66,7 +69,8 @@ def backup(store,destination):
         for row in images:
             source_id=row['source_id']
             original=row.get('original_image') or row['original_file']
-            raw=vault.read(source_id,original)
+            raw=(vault.verified(postgres_originals.read(store,conn,source_id),original) if where=='database'
+                 else vault.read_file(source_id,original))
             target=originals/source_id
             target.write_bytes(raw)
             target.chmod(0o600)
@@ -75,7 +79,7 @@ def backup(store,destination):
         data.write_text(json.dumps(tables,default=_encode,ensure_ascii=False,separators=(',',':'))+'\n')
         data.chmod(0o600)
     manifest={'format':1,'workspace':store.workspace,'event_position':revision,
-              'database_sha256':_sha(data),'originals':image_manifest,'table_counts':{t:len(v['rows']) for t,v in tables.items()}}
+              'database_sha256':_sha(data),'originals':image_manifest,'originals_location':where,'table_counts':{t:len(v['rows']) for t,v in tables.items()}}
     (destination/'manifest.json').write_text(json.dumps(manifest,indent=2)+'\n')
     (destination/'manifest.json').chmod(0o600)
     return manifest
@@ -105,10 +109,14 @@ def restore(archive,root,dsn,workspace,*,dsn_env='GIZMO_POSTGRES_DSN'):
         connection.execute("SELECT set_config('gizmo.workspace',%s,true)",(workspace,))
         if connection.execute('SELECT 1 FROM gizmo_pg_workspaces WHERE workspace=%s',(workspace,)).fetchone():
             raise ValueError('Restore requires a new workspace identity.')
+    # A backup from before this key kept its originals as files.
+    where=manifest.get('originals_location','files')
+    if where not in postgres_originals.LOCATIONS:
+        raise ValueError('Backup names an unknown place for its originals.')
     store=PostgresStore.initialize(root,dsn,workspace,dsn_env=dsn_env)
     # Copy and verify artifacts BEFORE making relational state visible. A failed
     # transaction leaves only an empty initialized identity and harmless files.
-    for name in manifest['originals']:
+    for name in manifest['originals'] if where=='files' else ():
         shutil.copyfile(archive/'originals'/name,store.artifact_root/name)
         (store.artifact_root/name).chmod(0o600)
     from psycopg import sql
@@ -145,6 +153,10 @@ def restore(archive,root,dsn,workspace,*,dsn_env='GIZMO_POSTGRES_DSN'):
                 query=sql.SQL('INSERT INTO {} ({}) VALUES ({})').format(sql.Identifier('gizmo_pg_'+table),
                         sql.SQL(',').join(map(sql.Identifier,columns)),sql.SQL(',').join(sql.Placeholder() for _ in columns))
                 conn.execute(query,row)
+        if where=='database':
+            conn.execute("INSERT INTO gizmo_pg_original_location(workspace,location) VALUES (%s,'database')",(workspace,))
+            for key,original in postgres_originals.current(store,conn).items():  # One at a time in memory.
+                postgres_originals.publish(store,conn,{key:((archive/'originals'/key).read_bytes(),original)})
     return {'workspace':workspace,'event_position':store.guard_token(),'verified_originals':len(manifest['originals']),
             'subscriber_leases':'released; durable positions preserved','revision_identity':'preserved'}
 
@@ -158,6 +170,10 @@ def main():
     save=commands.add_parser('backup');save.add_argument('destination',type=Path)
     recover=commands.add_parser('restore');recover.add_argument('archive',type=Path);recover.add_argument('workspace');recover.add_argument('--dsn-env',default='GIZMO_POSTGRES_DSN')
     commands.add_parser('reindex-search',help='Apply the current schema and rebuild the derived input search index.')
+    move=commands.add_parser('move-originals',help='Copy and check every original, then keep them in the database or in files.')
+    move.add_argument('--to',required=True,choices=postgres_originals.LOCATIONS)
+    clean=commands.add_parser('clean-originals',help='Erase stored originals no current record names.')
+    clean.add_argument('--unused-copies',action='store_true',help='Also erase the copies a move left behind. Cannot be undone.')
     args=parser.parse_args()
     if not args.root:
         parser.error('--root is required')
@@ -169,6 +185,10 @@ def main():
         dsn=os.environ.get(args.dsn_env)
         if not dsn:parser.error('DSN environment variable is unset')
         result=restore(args.archive,args.root,dsn,args.workspace,dsn_env=args.dsn_env)
+    elif args.command=='move-originals':
+        result=postgres_originals.move(PostgresStore(args.root),args.to)
+    elif args.command=='clean-originals':
+        result=postgres_originals.clean(PostgresStore(args.root),args.unused_copies)
     elif args.command=='reindex-search':
         store=PostgresStore(args.root)
         with store._connect() as conn:
